@@ -18,6 +18,23 @@ class ClientGate(unittest.TestCase):
             self.assertEqual(gate.trial_outcome(code, ok, 0), expected)
         self.assertEqual(gate.trial_outcome(0, True, 1), "grader-failure")
 
+    def test_cold_preflight_uses_the_engine_fit_verdict(self):
+        def run(args, **kwargs):
+            if args[0] == "ps":
+                return SimpleNamespace(stdout="")
+            self.assertEqual(args, [gate.MRUN, "show", "qwen3.6", "--json"])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(info))
+
+        with patch.object(gate.sys, "platform", "darwin"), patch.object(gate, "serving", return_value=False), patch.object(gate.subprocess, "run", side_effect=run):
+            info = {"status": "ready", "fit": {"fits": True, "budget": 30 * gate.GIB}}
+            gate.preflight("qwen3.6", 18484)
+            info["fit"]["fits"] = False
+            with self.assertRaisesRegex(SystemExit, "does not fit"):
+                gate.preflight("qwen3.6", 18484)
+            info["fit"] = None
+            with self.assertRaisesRegex(SystemExit, "no memory fit verdict"):
+                gate.preflight("qwen3.6", 18484)
+
     def test_structured_terminal_events(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "private.log"

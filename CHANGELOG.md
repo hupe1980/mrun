@@ -15,6 +15,7 @@ All notable changes to mrun are documented here. The format follows
 
 ### Fixed
 
+- The client test harness checks the engine’s memory fit before loading a model.
 - The coding-task grader now rejects timeouts and failed clients even when the file edit is correct.
 - Trace replay skips invalid arrival delays when scheduling concurrent requests.
 - Documentation navigation and search are accessible on narrow screens.

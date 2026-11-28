@@ -7,7 +7,7 @@ manifest. Use --manifest, --cell and --observations to collect and resume typed 
 
 A frozen trial requires a dedicated local server at the selected port. It verifies model,
 binary and fixture identity and checks per-API request outcomes. On macOS a preflight refuses
-another inference server; when starting a model it also checks available memory plus a margin.
+another inference server; before loading a model it checks the serving binary’s fit verdict.
 """
 import argparse
 import hashlib
@@ -49,7 +49,6 @@ def client_args(client, prompt):
 
 
 GIB = 1 << 30
-MARGIN = 6 * GIB
 
 
 def server_kind(command):
@@ -86,20 +85,6 @@ def servers_in(ps_text, own, serving_pid=None):
     return sorted(kinds)
 
 
-def available_from_vm_stat(text):
-    """free + inactive + purgeable + speculative pages, in bytes (as mrun's budget counts)."""
-    lines = text.splitlines()
-    page = int(lines[0].split("page size of ")[1].split()[0])
-    counts = {}
-    for line in lines[1:]:
-        key, _, value = line.partition(":")
-        value = value.strip().rstrip(".")
-        if value.isdigit():
-            counts[key.strip()] = int(value)
-    keys = ("Pages free", "Pages inactive", "Pages purgeable", "Pages speculative")
-    return sum(counts.get(k, 0) for k in keys) * page
-
-
 def top_users(ps_text, n=3):
     """The largest processes by resident memory from `ps -axo rss=,comm=`: names only."""
     rows = []
@@ -109,19 +94,6 @@ def top_users(ps_text, n=3):
             rows.append((int(parts[0]) * 1024, parts[1].rsplit("/", 1)[-1]))
     rows.sort(reverse=True)
     return ", ".join(f"{name} {size / GIB:.1f} GiB" for size, name in rows[:n])
-
-
-def model_size(model):
-    """Bytes of `model` from `mrun ls --json` (an alias or a repo id); None when unknown."""
-    try:
-        rows = json.loads(subprocess.run([MRUN, "ls", "--json"], capture_output=True,
-                                         check=True).stdout)
-    except Exception:
-        return None
-    for row in rows:
-        if model in (row.get("alias"), row.get("repo")):
-            return row.get("size")
-    return None
 
 
 def preflight(model, port):
@@ -139,16 +111,19 @@ def preflight(model, port):
                          f"has exited) before the gate starts mrun")
     if ours:
         return  # the model is loaded already; its memory is in use, not missing
-    size = model_size(model)
-    if size is None:
-        raise SystemExit(f"preflight: {model} is not in 'mrun ls --json'; pull it first")
-    vm = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
-    available = available_from_vm_stat(vm)
-    if available < size + MARGIN:
+    result = subprocess.run([MRUN, "show", model, "--json"], capture_output=True)
+    if result.returncode:
+        raise SystemExit(f"preflight: cannot inspect {model}; check 'mrun show {model}'")
+    info = json.loads(result.stdout)
+    if info.get("status") != "ready":
+        raise SystemExit(f"preflight: {model} is not ready; check 'mrun show {model}'")
+    fit = info.get("fit")
+    if not fit or type(fit.get("fits")) is not bool:
+        raise SystemExit(f"preflight: no memory fit verdict for {model}")
+    if not fit["fits"]:
         rss = subprocess.run(["ps", "-axo", "rss=,comm="], capture_output=True, text=True).stdout
-        raise SystemExit(f"preflight: {model} needs {size / GIB:.1f} GiB plus a "
-                         f"{MARGIN / GIB:.0f} GiB margin, but only {available / GIB:.1f} GiB are "
-                         f"available; largest memory users: {top_users(rss)}. Quit some and rerun")
+        raise SystemExit(f"preflight: {model} does not fit the {fit['budget'] / GIB:.1f} GiB "
+                         f"budget; largest memory users: {top_users(rss)}. Quit some and rerun")
 
 
 def serving(port):
@@ -465,9 +440,6 @@ def main():
             lo = wilson(k, 30)[0]
             assert abs(lo - want) < 0.0015 and (lo >= 0.8) == meets, (k, lo)
         print("wilson ok")
-        vm = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10.\n"
-              "Pages active: 99.\nPages inactive: 20.\nPages speculative: 3.\nPages purgeable: 1.\n")
-        assert available_from_vm_stat(vm) == 34 * 16384
         ps = (" 1 /sbin/launchd\n 7 /Applications/Ollama.app/Contents/Resources/ollama serve\n"
               " 8 /opt/homebrew/bin/mrun serve --model qwen3.6\n 9 /venv/bin/python -m mlx_lm.server\n"
               " 10 mrun bench --compare\n 11 llama-server -m q.gguf\n 12 omlx serve --model-dir d\n")
