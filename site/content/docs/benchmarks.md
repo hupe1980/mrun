@@ -26,21 +26,25 @@ All 131 requests are main turns. The recordings cover serial sessions. A trace w
 
 ## Measured results
 
-**Greedy agreement, 27 November 2026.** On the 48 GB M4 Pro (macOS 27.2.1), nuvec 0.16.0 matched 0.14.0 on 2,706 of 2,720 predictions (99.49%) for the 4-bit qwen3.5 preview. Both builds followed the same reference tokens on 11 prompts. All 14 differences were near ties. [Coding-task results](@/docs/clients.md#client-gate)
+**nuvec 0.16.0 on the 48 GB M4 Pro, 27–28 November 2026.** Both builds followed the same reference tokens on 11 prompts. Cache and drafting checks compared outputs within the candidate build. Models used 4-bit weights on macOS 27.2.1.
 
-| Candidate check | qwen3.5 preview | qwen3.6 |
+| Check | qwen3.6 | qwen3.5 preview |
 | --- | --- | --- |
-| Same-schedule cache | 10 cases, 7,329 reused tokens, zero differences | Unmeasured |
-| DFlash vs plain decoding | 4 cases, 344 accepted draft tokens, zero differences | Unmeasured |
-| Prompt lookup vs plain decoding | 4 cases, 132 accepted draft tokens, zero differences | Unmeasured |
+| Greedy agreement with nuvec 0.14.0 | 2,790/2,816 (99.08%) | 2,706/2,720 (99.49%) |
+| Differences: near ties / other | 13 / 13 | 14 / 0 |
+| Same-schedule cache | 10 cases, 7,329 reused tokens | 10 cases, 7,329 reused tokens |
+| DFlash vs plain decoding | 4 cases, 460 draft tokens accepted | 4 cases, 344 draft tokens accepted |
+| Prompt lookup vs plain decoding | 4 cases, 180 draft tokens accepted | 4 cases, 132 draft tokens accepted |
 
-The qwen3.6 checks require a 24 GiB budget. The available budget was 18.96–19.44 GiB, so those checks did not run. Reproduce the report from the source checkout. [Frozen manifest](../../qualification/2026-11-27/manifest.json) · [40 sanitized trial records](../../qualification/2026-11-27/observations/trials.jsonl)
+All cache and draft cases had zero output differences. The numerical tests used a 24 GiB budget for qwen3.6 and 11 GiB for qwen3.5. [Default model manifest](../../qualification/2026-11-28/manifest.json) · [Default model trials](../../qualification/2026-11-28/observations/trials.jsonl) · [Preview manifest](../../qualification/2026-11-27/manifest.json) · [Preview trials](../../qualification/2026-11-27/observations/trials.jsonl)
+
+To reproduce the default model report from the source checkout:
 
 ```sh
 python3 scripts/qualify.py report \
-  --manifest site/static/qualification/2026-11-27/manifest.json \
-  --observations site/static/qualification/2026-11-27/observations \
-  --out benchmark-results/2026-11-27
+  --manifest site/static/qualification/2026-11-28/manifest.json \
+  --observations site/static/qualification/2026-11-28/observations \
+  --out benchmark-results/2026-11-28
 ```
 
 **Reference measurements.** The results below used a 48 GB M4 Pro running macOS 26.
@@ -65,8 +69,7 @@ Qwen3.6-35B-A3B 4-bit on a 4,350-token prompt: prefill 982 / 938 tok/s, decode 8
 request can start, at every measured depth.
 
 **Exact reuse.** A request served from the cache equals recomputing its prompt with the same chunk
-plan, bit for bit, for Qwen3-8B (21 cases) and Qwen3.5-9B (10 cases). Qwen3.6-35B-A3B is not
-covered.
+plan, bit for bit, for Qwen3-8B (21 cases) and Qwen3.5-9B (10 cases). The table above reports qwen3.6 coverage on nuvec 0.16.0.
 
 **Speculative decoding** (`auto` against `off`, greedy, median ratio of 5 alternating pairs,
 2026-11-17, under a load average of 20–70 from other work on the Mac):
