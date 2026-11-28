@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "policy_version": 1,
+  "purpose": "example-runtime-qualification",
+  "date": "2026-11-27",
+  "target_scope": "fixture",
+  "change_axes": [
+    "nuvec",
+    "candidate_sha256"
+  ],
+  "cells": [
+    {
+      "id": "greedy-drift",
+      "kind": "agreement",
+      "scope": "fixture",
+      "required": true,
+      "identity": {
+        "candidate_sha256": "47fa420a66a53119a908c07f34ceab9ecf4a958212459a37b53e81dc40ee8c7b",
+        "model_sha256": "4051f5776c5861088bd92e87da2b7ef182e3a1be501ba02eebd95c9b11cde26e",
+        "suite_sha256": "aa8e7c898f742c6363a2cf178847392e8d0749507524ea160bc8770c2fb66eaf",
+        "numerics": "fixture/nuvec",
+        "nuvec": "0.16.0",
+        "model": "fixture/model",
+        "hardware": "fixture-machine",
+        "kernel_mode": "precompiled",
+        "mrun": "0.8.0",
+        "revision": "abc1234",
+        "baseline_revision": "abc1234",
+        "patch_sha256": "71a72f9b30eaa8251a63bede434f176c3e9a97ca26d937f7821dcc0cca7b3187",
+        "baseline_sha256": "149317ee8095ab75714cb07a072692d1bd7a41668a1807f439d161d0404ab789",
+        "baseline_nuvec": "0.14.0"
+      },
+      "tasks": [
+        "public-prompt"
+      ],
+      "trials": 1
+    },
+    {
+      "id": "cache-exact",
+      "kind": "cache",
+      "scope": "fixture",
+      "required": true,
+      "identity": {
+        "candidate_sha256": "47fa420a66a53119a908c07f34ceab9ecf4a958212459a37b53e81dc40ee8c7b",
+        "model_sha256": "4051f5776c5861088bd92e87da2b7ef182e3a1be501ba02eebd95c9b11cde26e",
+        "suite_sha256": "aa8e7c898f742c6363a2cf178847392e8d0749507524ea160bc8770c2fb66eaf",
+        "numerics": "fixture/nuvec",
+        "nuvec": "0.16.0",
+        "model": "fixture/model",
+        "hardware": "fixture-machine",
+        "kernel_mode": "precompiled",
+        "mrun": "0.8.0",
+        "revision": "abc1234",
+        "baseline_revision": "abc1234",
+        "patch_sha256": "71a72f9b30eaa8251a63bede434f176c3e9a97ca26d937f7821dcc0cca7b3187"
+      },
+      "tasks": [
+        "same-schedule"
+      ],
+      "trials": 1
+    },
+    {
+      "id": "drafter-exact",
+      "kind": "speculation",
+      "scope": "fixture",
+      "required": true,
+      "identity": {
+        "candidate_sha256": "47fa420a66a53119a908c07f34ceab9ecf4a958212459a37b53e81dc40ee8c7b",
+        "model_sha256": "4051f5776c5861088bd92e87da2b7ef182e3a1be501ba02eebd95c9b11cde26e",
+        "suite_sha256": "aa8e7c898f742c6363a2cf178847392e8d0749507524ea160bc8770c2fb66eaf",
+        "numerics": "fixture/nuvec",
+        "nuvec": "0.16.0",
+        "model": "fixture/model",
+        "hardware": "fixture-machine",
+        "kernel_mode": "precompiled",
+        "mrun": "0.8.0",
+        "revision": "abc1234",
+        "baseline_revision": "abc1234",
+        "patch_sha256": "71a72f9b30eaa8251a63bede434f176c3e9a97ca26d937f7821dcc0cca7b3187"
+      },
+      "tasks": [
+        "copy-greedy",
+        "code-greedy"
+      ],
+      "trials": 1
+    },
+    {
+      "id": "codex-quality",
+      "kind": "client",
+      "scope": "fixture",
+      "required": true,
+      "identity": {
+        "candidate_sha256": "47fa420a66a53119a908c07f34ceab9ecf4a958212459a37b53e81dc40ee8c7b",
+        "model_sha256": "4051f5776c5861088bd92e87da2b7ef182e3a1be501ba02eebd95c9b11cde26e",
+        "suite_sha256": "aa8e7c898f742c6363a2cf178847392e8d0749507524ea160bc8770c2fb66eaf",
+        "numerics": "fixture/nuvec",
+        "nuvec": "0.16.0",
+        "model": "fixture/model",
+        "hardware": "fixture-machine",
+        "kernel_mode": "precompiled",
+        "mrun": "0.8.0",
+        "revision": "abc1234",
+        "baseline_revision": "abc1234",
+        "patch_sha256": "71a72f9b30eaa8251a63bede434f176c3e9a97ca26d937f7821dcc0cca7b3187",
+        "client": "codex",
+        "client_version": "1.0.0",
+        "api": "responses",
+        "launch_route": "mrun-launch"
+      },
+      "tasks": [
+        "01-fixture",
+        "02-fixture",
+        "03-fixture",
+        "04-fixture",
+        "05-fixture",
+        "06-fixture",
+        "07-fixture",
+        "08-fixture",
+        "09-fixture",
+        "10-fixture"
+      ],
+      "trials": 3
+    }
+  ]
+}

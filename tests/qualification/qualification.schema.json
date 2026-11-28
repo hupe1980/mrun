@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "mrun qualification v1",
+  "oneOf": [{"$ref": "#/$defs/manifest"}, {"$ref": "#/$defs/observation"}, {"$ref": "#/$defs/report"}],
+  "$defs": {
+    "slug": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,95}$"},
+    "sha": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "count": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+    "trial": {"type": "integer", "minimum": 1, "maximum": 100},
+    "kind": {"enum": ["agreement", "cache", "speculation", "client", "linked"]},
+    "scope": {"enum": ["physical", "simulated", "contributed", "fixture", "preview"]},
+    "outcome": {"enum": ["measured", "pass", "fail", "grader-failure", "protocol-error", "timeout", "nonzero-exit", "missing-model", "missing-client", "skipped", "unavailable"]},
+    "identityKey": {
+      "enum": ["candidate_sha256", "baseline_sha256", "model_sha256", "suite_sha256", "drafter_sha256", "numerics", "nuvec", "baseline_nuvec", "kernel_mode", "macos", "gpu", "nax", "model_revision", "kv", "quantization", "context", "lanes", "sampling", "seed", "chunk_schedule", "model", "toolchain", "hardware", "budget_bytes", "client", "client_version", "api", "launch_route", "mrun", "baseline_mrun", "revision", "baseline_revision", "patch_sha256", "baseline_patch_sha256", "baseline_numerics", "baseline_kernel_mode", "speculation", "memory_bytes", "drafter", "source_gate", "source_version", "collector_sha256", "timeout_seconds"]
+    },
+    "identity": {
+      "type": "object", "propertyNames": {"$ref": "#/$defs/identityKey"},
+      "patternProperties": {
+        "_sha256$": {"$ref": "#/$defs/sha"},
+        "^(model|numerics|baseline_numerics)$": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,95}(/[a-zA-Z0-9][a-zA-Z0-9._+-]{0,95})?$"}
+      },
+      "properties": {
+        "timeout_seconds": {"type": "string", "pattern": "^[1-9][0-9]{0,8}$"},
+        "client": {"enum": ["claude-code", "codex", "opencode"]},
+        "api": {"enum": ["messages", "responses", "chat"]}
+      },
+      "additionalProperties": {"$ref": "#/$defs/slug"}
+    },
+    "environment": {
+      "allOf": [{"$ref": "#/$defs/identity"}],
+      "propertyNames": {"enum": ["macos", "hardware", "model", "model_revision", "kv", "quantization", "context", "budget_bytes", "memory_bytes", "lanes", "sampling", "seed", "chunk_schedule", "toolchain", "revision", "baseline_revision", "patch_sha256", "baseline_patch_sha256", "mrun", "baseline_mrun", "speculation", "drafter_sha256", "drafter", "source_gate", "source_version"]}
+    },
+    "trialKey": {
+      "type": "object", "additionalProperties": false, "required": ["task", "trial"],
+      "properties": {"task": {"$ref": "#/$defs/slug"}, "trial": {"$ref": "#/$defs/trial"}}
+    },
+    "cell": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "kind", "scope", "required", "identity", "tasks", "trials"],
+      "properties": {
+        "id": {"$ref": "#/$defs/slug"}, "kind": {"$ref": "#/$defs/kind"},
+        "scope": {"$ref": "#/$defs/scope"}, "required": {"type": "boolean"},
+        "identity": {"$ref": "#/$defs/identity", "required": ["candidate_sha256", "model_sha256", "suite_sha256", "numerics"]},
+        "environment": {"$ref": "#/$defs/environment"},
+        "tasks": {"type": "array", "items": {"$ref": "#/$defs/slug"}, "minItems": 1, "maxItems": 1024, "uniqueItems": true},
+        "trials": {"$ref": "#/$defs/trial"}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "agreement"}}}, "then": {"properties": {"identity": {"required": ["baseline_sha256"]}}}},
+        {"if": {"properties": {"kind": {"const": "client"}}}, "then": {"properties": {"identity": {"required": ["client", "client_version", "api"]}}}}
+      ]
+    },
+    "manifest": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "policy_version", "purpose", "date", "cells"],
+      "properties": {
+        "schema_version": {"const": 1}, "policy_version": {"const": 1},
+        "purpose": {"$ref": "#/$defs/slug"}, "date": {"type": "string", "format": "date"},
+        "target_scope": {"enum": ["physical", "contributed", "fixture", "simulated"]},
+        "change_axes": {"type": "array", "items": {"$ref": "#/$defs/identityKey"}, "uniqueItems": true},
+        "cells": {"type": "array", "items": {"$ref": "#/$defs/cell"}, "minItems": 1, "maxItems": 256, "contains": {"required": ["required"], "properties": {"required": {"const": true}}}}
+      }
+    },
+    "agreementMetrics": {
+      "type": "object", "additionalProperties": false, "required": ["positions", "matches", "near_ties", "other_divergences"],
+      "properties": {"positions": {"$ref": "#/$defs/count"}, "matches": {"$ref": "#/$defs/count"}, "near_ties": {"$ref": "#/$defs/count"}, "other_divergences": {"$ref": "#/$defs/count"}}
+    },
+    "exactMetrics": {
+      "type": "object", "additionalProperties": false, "required": ["cases", "exercised_tokens", "differences"],
+      "properties": {"cases": {"$ref": "#/$defs/count"}, "exercised_tokens": {"$ref": "#/$defs/count"}, "differences": {"$ref": "#/$defs/count"}}
+    },
+    "linkedMetrics": {
+      "type": "object", "additionalProperties": false, "required": ["evidence_sha256"],
+      "properties": {"evidence_sha256": {"$ref": "#/$defs/sha"}}
+    },
+    "observation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "manifest_id", "cell_id", "task", "trial", "identity", "outcome", "metrics"],
+      "properties": {
+        "schema_version": {"const": 1}, "manifest_id": {"$ref": "#/$defs/sha"}, "cell_id": {"$ref": "#/$defs/slug"},
+        "task": {"$ref": "#/$defs/slug"}, "trial": {"$ref": "#/$defs/trial"},
+        "identity": {"$ref": "#/$defs/identity"}, "outcome": {"$ref": "#/$defs/outcome"},
+        "metrics": {"oneOf": [{"$ref": "#/$defs/agreementMetrics"}, {"$ref": "#/$defs/exactMetrics"}, {"$ref": "#/$defs/linkedMetrics"}, {"type": "object", "maxProperties": 0}]}
+      }
+    },
+    "row": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "kind", "scope", "required", "identity", "environment", "expected", "completed", "missing", "status", "reasons", "metrics", "outcomes", "evidence_sha256"],
+      "properties": {
+        "id": {"$ref": "#/$defs/slug"}, "kind": {"$ref": "#/$defs/kind"}, "scope": {"$ref": "#/$defs/scope"}, "required": {"type": "boolean"},
+        "identity": {"$ref": "#/$defs/identity"}, "environment": {"$ref": "#/$defs/environment"},
+        "expected": {"$ref": "#/$defs/count"}, "completed": {"$ref": "#/$defs/count"},
+        "missing": {"type": "array", "items": {"$ref": "#/$defs/trialKey"}},
+        "status": {"enum": ["unmeasured", "partial", "pass", "fail", "incomparable"]},
+        "reasons": {"type": "array", "items": {"$ref": "#/$defs/slug"}, "uniqueItems": true},
+        "metrics": {"type": "object", "additionalProperties": false, "properties": {
+          "agreement_rate": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+          "matches": {"$ref": "#/$defs/count"}, "positions": {"$ref": "#/$defs/count"}, "near_ties": {"$ref": "#/$defs/count"}, "other_divergences": {"$ref": "#/$defs/count"},
+          "cases": {"$ref": "#/$defs/count"}, "exercised_tokens": {"$ref": "#/$defs/count"}, "differences": {"$ref": "#/$defs/count"},
+          "source_sha256": {"type": "array", "items": {"$ref": "#/$defs/sha"}, "uniqueItems": true},
+          "successes": {"$ref": "#/$defs/count"}, "terminal": {"$ref": "#/$defs/count"},
+          "wilson_95": {"oneOf": [{"type": "null"}, {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}]}
+        }},
+        "outcomes": {"type": "object", "propertyNames": {"$ref": "#/$defs/outcome"}, "additionalProperties": {"$ref": "#/$defs/count"}},
+        "evidence_sha256": {"$ref": "#/$defs/sha"}
+      }
+    },
+    "report": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "policy_version", "manifest_id", "purpose", "date", "target_scope", "change_axes", "verdict", "cells"],
+      "properties": {
+        "schema_version": {"const": 1}, "policy_version": {"const": 1}, "manifest_id": {"$ref": "#/$defs/sha"},
+        "purpose": {"$ref": "#/$defs/slug"}, "date": {"type": "string", "format": "date"},
+        "target_scope": {"$ref": "#/$defs/scope"}, "change_axes": {"type": "array", "items": {"$ref": "#/$defs/identityKey"}},
+        "verdict": {"enum": ["qualified", "blocked", "incomplete"]},
+        "cells": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"$ref": "#/$defs/row"}}
+      }
+    }
+  }
+}

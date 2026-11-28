@@ -54,7 +54,7 @@ pub const MIN_HEIGHT: f64 = 560.0;
 const MIN_VISIBLE: f64 = 100.0;
 
 /// The saved frame to restore, at least the minimum size, when it covers at least
-/// [`MIN_VISIBLE`] × [`MIN_VISIBLE`] of one monitor's work area; `None` (default size,
+/// 100 × 100 logical pixels of one monitor's work area; `None` (default size,
 /// centred) when it would open off screen, say after a display was unplugged.
 pub fn restore_frame(saved: Option<Frame>, monitors: &[Frame]) -> Option<Frame> {
     let saved = saved?;

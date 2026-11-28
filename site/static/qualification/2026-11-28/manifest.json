@@ -1,0 +1,188 @@
+{
+  "schema_version": 1,
+  "policy_version": 1,
+  "purpose": "nuvec-numerical-qualification",
+  "date": "2026-11-28",
+  "target_scope": "physical",
+  "change_axes": [
+    "candidate_sha256",
+    "nuvec",
+    "patch_sha256"
+  ],
+  "cells": [
+    {
+      "id": "qwen36-agreement",
+      "kind": "agreement",
+      "scope": "physical",
+      "required": true,
+      "trials": 1,
+      "tasks": [
+        "01-fix-median",
+        "02-implement-mode",
+        "03-rename-across-files",
+        "04-find-bug-in-package",
+        "05-write-cli",
+        "06-edit-json-config",
+        "07-write-a-test",
+        "08-follow-readme",
+        "09-fix-regex",
+        "10-long-file",
+        "11-long-session"
+      ],
+      "identity": {
+        "nuvec": "0.16.0",
+        "model_sha256": "78b73dc247d5d40af493c2e25952fe2bdcf666b78253578470ea0780186feb7c",
+        "numerics": "applegpu_g16s/nuvec",
+        "kernel_mode": "precompiled",
+        "budget_bytes": "25769803776",
+        "candidate_sha256": "f72feb8c66ff46783695e6fc7105203cc5724ac6c01ee1c1ae229bc1850e3daa",
+        "suite_sha256": "f0a7e87eeb4e81d4fd7631cf7e3cbea86a7f20378e8fefb75eaff79a9f440013",
+        "baseline_sha256": "eb1f97ed2037109b986e4d7fe8fe253eb717e02a489279602852d705bc9df33b",
+        "baseline_nuvec": "0.14.0",
+        "baseline_numerics": "applegpu_g16s/nuvec",
+        "baseline_kernel_mode": "precompiled"
+      },
+      "environment": {
+        "hardware": "Apple-M4-Pro",
+        "macos": "27.2.1",
+        "memory_bytes": "51539607552",
+        "toolchain": "1.99.0",
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "model_revision": "38740b847e4cb78f352aba30aa41c76e08e6eb46",
+        "quantization": "affine-4bit-g64",
+        "kv": "bf16",
+        "lanes": "1",
+        "mrun": "0.8.0",
+        "revision": "014157145fd9c4e773cccb1ac3da412c70aaaee3",
+        "patch_sha256": "204042d740c34cddfc85769e274637ad29ff67d961f38e3223db4b235476443c",
+        "baseline_revision": "014157145fd9c4e773cccb1ac3da412c70aaaee3",
+        "baseline_mrun": "0.8.0",
+        "baseline_patch_sha256": "385a7435d1022b88880b1ec36d26ab9eac54bb4a6da23fee4c19088a54a165e1",
+        "context": "prompt-plus-256",
+        "sampling": "greedy",
+        "chunk_schedule": "fixed-2048",
+        "speculation": "off"
+      }
+    },
+    {
+      "id": "qwen36-cache",
+      "kind": "cache",
+      "scope": "physical",
+      "required": true,
+      "trials": 1,
+      "tasks": [
+        "same-schedule"
+      ],
+      "identity": {
+        "nuvec": "0.16.0",
+        "model_sha256": "78b73dc247d5d40af493c2e25952fe2bdcf666b78253578470ea0780186feb7c",
+        "numerics": "applegpu_g16s/nuvec",
+        "kernel_mode": "precompiled",
+        "budget_bytes": "25769803776",
+        "candidate_sha256": "b4003e23d3317bfa3df117f3be1181cfdff3e9861a8c3c413d09d535ad7e893f",
+        "suite_sha256": "1746596737f48fba4b2fed79be6edbc13394e694f9b48132347b687fc94cc743"
+      },
+      "environment": {
+        "hardware": "Apple-M4-Pro",
+        "macos": "27.2.1",
+        "memory_bytes": "51539607552",
+        "toolchain": "1.99.0",
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "model_revision": "38740b847e4cb78f352aba30aa41c76e08e6eb46",
+        "quantization": "affine-4bit-g64",
+        "kv": "bf16",
+        "lanes": "1",
+        "mrun": "0.8.0",
+        "revision": "014157145fd9c4e773cccb1ac3da412c70aaaee3",
+        "patch_sha256": "204042d740c34cddfc85769e274637ad29ff67d961f38e3223db4b235476443c",
+        "context": "prompt-plus-6",
+        "chunk_schedule": "same-forward-schedule",
+        "sampling": "greedy",
+        "speculation": "off"
+      }
+    },
+    {
+      "id": "qwen36-dflash",
+      "kind": "speculation",
+      "scope": "physical",
+      "required": true,
+      "trials": 1,
+      "tasks": [
+        "copy-greedy",
+        "copy-seeded",
+        "code-greedy",
+        "code-seeded"
+      ],
+      "identity": {
+        "nuvec": "0.16.0",
+        "model_sha256": "78b73dc247d5d40af493c2e25952fe2bdcf666b78253578470ea0780186feb7c",
+        "numerics": "applegpu_g16s/nuvec",
+        "kernel_mode": "precompiled",
+        "budget_bytes": "25769803776",
+        "candidate_sha256": "b39c831491cbe92ca8f77cb4b4d705c7d178509792812fc4f01694cc8b96bcea",
+        "suite_sha256": "2d94e8470d85ae4ea19cedece78cfebb288a46888699915126e723066b2d28b0",
+        "drafter_sha256": "764786d46ab347effc8db1b3fd30040177ba6e52f72043dab98516bbf06c2236"
+      },
+      "environment": {
+        "hardware": "Apple-M4-Pro",
+        "macos": "27.2.1",
+        "memory_bytes": "51539607552",
+        "toolchain": "1.99.0",
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "model_revision": "38740b847e4cb78f352aba30aa41c76e08e6eb46",
+        "quantization": "affine-4bit-g64",
+        "kv": "bf16",
+        "lanes": "1",
+        "mrun": "0.8.0",
+        "revision": "014157145fd9c4e773cccb1ac3da412c70aaaee3",
+        "patch_sha256": "204042d740c34cddfc85769e274637ad29ff67d961f38e3223db4b235476443c",
+        "context": "prompt-plus-256",
+        "chunk_schedule": "runtime-planned",
+        "sampling": "greedy-and-seeded",
+        "seed": "11",
+        "speculation": "dflash"
+      }
+    },
+    {
+      "id": "qwen36-lookup",
+      "kind": "speculation",
+      "scope": "physical",
+      "required": true,
+      "trials": 1,
+      "tasks": [
+        "copy-greedy",
+        "copy-seeded",
+        "code-greedy",
+        "code-seeded"
+      ],
+      "identity": {
+        "nuvec": "0.16.0",
+        "model_sha256": "78b73dc247d5d40af493c2e25952fe2bdcf666b78253578470ea0780186feb7c",
+        "numerics": "applegpu_g16s/nuvec",
+        "kernel_mode": "precompiled",
+        "budget_bytes": "25769803776",
+        "candidate_sha256": "b39c831491cbe92ca8f77cb4b4d705c7d178509792812fc4f01694cc8b96bcea",
+        "suite_sha256": "2d94e8470d85ae4ea19cedece78cfebb288a46888699915126e723066b2d28b0"
+      },
+      "environment": {
+        "hardware": "Apple-M4-Pro",
+        "macos": "27.2.1",
+        "memory_bytes": "51539607552",
+        "toolchain": "1.99.0",
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "model_revision": "38740b847e4cb78f352aba30aa41c76e08e6eb46",
+        "quantization": "affine-4bit-g64",
+        "kv": "bf16",
+        "lanes": "1",
+        "mrun": "0.8.0",
+        "revision": "014157145fd9c4e773cccb1ac3da412c70aaaee3",
+        "patch_sha256": "204042d740c34cddfc85769e274637ad29ff67d961f38e3223db4b235476443c",
+        "context": "prompt-plus-256",
+        "chunk_schedule": "runtime-planned",
+        "sampling": "greedy-and-seeded",
+        "seed": "11",
+        "speculation": "lookup"
+      }
+    }
+  ]
+}

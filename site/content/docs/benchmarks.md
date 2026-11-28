@@ -7,9 +7,47 @@ weight = 100
 `mrun bench` measures fast responses deep into agent sessions, for mrun and other servers on the
 same Mac. Comparisons report every cell, including the ones mrun loses.
 
+## Inspect a trace before replay
+
+From the source checkout, count sessions and requests before choosing a replay workload. Inspection runs offline and skips request bodies. Limits are 8,192 files, 65,536 sessions per file and 128 MiB per line.
+
+```sh
+cargo build --locked -p mrun --no-default-features
+./target/debug/mrun bench inspect crates/mrun/bench/traces/
+./target/debug/mrun bench inspect crates/mrun/bench/traces/ --json
+```
+
+| Public corpus inspected 27 November 2026 | Sessions | Requests | Deepest recorded prompt | Auxiliary requests with an arrival offset |
+| --- | ---: | ---: | ---: | ---: |
+| Codex | 4 | 67 | 26,385 tokens | 0 |
+| OpenCode | 4 | 64 | 24,747 tokens | 0 |
+
+All 131 requests are main turns. The recordings cover serial sessions. A trace without recorded prompt lengths has an unknown maximum.
+
 ## Measured results
 
-M4 Pro, 48 GB, macOS 26.
+**nuvec 0.16.0 on the 48 GB M4 Pro, 27–28 November 2026.** Both builds followed the same reference tokens on 11 prompts. Cache and drafting checks compared outputs within the candidate build. Models used 4-bit weights on macOS 27.2.1.
+
+| Check | qwen3.6 | qwen3.5 preview |
+| --- | --- | --- |
+| Greedy agreement with nuvec 0.14.0 | 2,790/2,816 (99.08%) | 2,706/2,720 (99.49%) |
+| Differences: near ties / other | 13 / 13 | 14 / 0 |
+| Same-schedule cache | 10 cases, 7,329 reused tokens | 10 cases, 7,329 reused tokens |
+| DFlash vs plain decoding | 4 cases, 460 draft tokens accepted | 4 cases, 344 draft tokens accepted |
+| Prompt lookup vs plain decoding | 4 cases, 180 draft tokens accepted | 4 cases, 132 draft tokens accepted |
+
+All cache and draft cases had zero output differences. The numerical tests used a 24 GiB budget for qwen3.6 and 11 GiB for qwen3.5. [Default model manifest](../../qualification/2026-11-28/manifest.json) · [Default model trials](../../qualification/2026-11-28/observations/trials.jsonl) · [Preview manifest](../../qualification/2026-11-27/manifest.json) · [Preview trials](../../qualification/2026-11-27/observations/trials.jsonl)
+
+To reproduce the default model report from the source checkout:
+
+```sh
+python3 scripts/qualify.py report \
+  --manifest site/static/qualification/2026-11-28/manifest.json \
+  --observations site/static/qualification/2026-11-28/observations \
+  --out benchmark-results/2026-11-28
+```
+
+**Reference measurements.** The results below used a 48 GB M4 Pro running macOS 26.
 
 **Parity with mlx-lm 0.32.0.** Greedy output on 22 prompts up to 8K tokens (256 tokens each),
 Qwen3.5-9B on nuvec 0.12.0: 9 of 22 identical or parted at an exact tie; 13 part after 41–227
@@ -31,8 +69,7 @@ Qwen3.6-35B-A3B 4-bit on a 4,350-token prompt: prefill 982 / 938 tok/s, decode 8
 request can start, at every measured depth.
 
 **Exact reuse.** A request served from the cache equals recomputing its prompt with the same chunk
-plan, bit for bit, for Qwen3-8B (21 cases) and Qwen3.5-9B (10 cases). Qwen3.6-35B-A3B is not
-covered.
+plan, bit for bit, for Qwen3-8B (21 cases) and Qwen3.5-9B (10 cases). The table above reports qwen3.6 coverage on nuvec 0.16.0.
 
 **Speculative decoding** (`auto` against `off`, greedy, median ratio of 5 alternating pairs,
 2026-11-17, under a load average of 20–70 from other work on the Mac):
@@ -89,9 +126,7 @@ spliced back into the next prompt).
 
 ## Contributed results
 
-Results from other Macs are listed here by contributor, chip and memory; see
-[Hardware reports](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#hardware-reports).
-None are listed.
+To share measurements from your Mac, include the chip, memory, model and benchmark settings. [Hardware report instructions](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#hardware-reports)
 
 ## Suites
 
@@ -104,7 +139,9 @@ None are listed.
 Free memory, swap, power source, Low Power Mode and thermal state are recorded before each server
 runs.
 
-Agent traces are not bundled. The agent suite needs `--trace <FILE|DIR>` (a `.jsonl` trace or a
+The source repository includes eight recorded conversations in two files. They are excluded from the binary and crate archive. [Replay inputs and attribution](https://github.com/hupe1980/mrun/tree/main/crates/mrun/bench/traces)
+
+The agent suite needs `--trace <FILE|DIR>` (a `.jsonl` trace or a
 directory of them, repeatable); `--suite all` without one skips it and says so in the report. See
 [Your own traces](#your-own-traces).
 
@@ -144,10 +181,10 @@ cache reset. Unverified profiles are reported but kept out of the headline summa
 | Profile | Default URL | APIs | Note |
 | --- | --- | --- | --- |
 | `mrun` | `http://127.0.0.1:8484` | Chat, Messages, Responses | — |
-| `llama.cpp` | `http://127.0.0.1:9931` | Chat | Prompt-cache reuse on, one slot, GGUF weights |
+| `llama.cpp` | `http://127.0.0.1:9931` | Chat, Messages, Responses | One slot, GGUF weights |
 | `ollama` | `http://127.0.0.1:11434` | Chat, Messages, Responses | — |
 | `mlx-lm` | `http://127.0.0.1:8080` | Chat | Synthetic suite only |
-| `omlx` | `http://127.0.0.1:8000` | Chat, Messages | — |
+| `omlx` | `http://127.0.0.1:8000` | Chat, Messages, Responses | RAM and SSD cache |
 | `rapid-mlx` | `http://127.0.0.1:8000` | Chat, Messages | **Unverified**; agent suite over Messages |
 | `splash` | `http://127.0.0.1:8000` | Chat | **Unverified**. Runs once with its default 8-bit KV (labeled lossy) and once with bf16 KV |
 

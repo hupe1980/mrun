@@ -1,5 +1,13 @@
 // Docs search: loads the Zola elasticlunr index on first use and shows the top matches.
 (function () {
+  const menu = document.querySelector(".docs-menu");
+  if (menu) {
+    const narrow = window.matchMedia("(max-width: 860px)");
+    const setMenu = () => { menu.open = !narrow.matches; };
+    setMenu();
+    narrow.addEventListener("change", setMenu);
+  }
+
   const input = document.getElementById("search");
   const list = document.getElementById("search-results");
   if (!input || !list) return;

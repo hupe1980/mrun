@@ -9,9 +9,12 @@
 
 #![cfg(feature = "engine")]
 
+#[path = "common/qualification.rs"]
+mod qualification;
+
 use mrun::cache::{CacheMode, PrefixStore};
 use mrun::chat::prompt::RenderedPrompt;
-use mrun::runtime::generate::{Event, EventSink, GenerateRequest, Stats, generate};
+use mrun::runtime::generate::{Event, EventSink, FinishReason, GenerateRequest, Stats, generate};
 use mrun::runtime::pressure::PressureGauge;
 use mrun_engine::{Engine, Sampling};
 
@@ -68,23 +71,54 @@ fn prompt(model: &mrun::cli::model::OpenModel, ask: &str) -> Vec<u32> {
 struct Loaded {
     model: mrun::cli::model::OpenModel,
     engine: mrun_engine::NuvecEngine,
+    drafter_sha256: Option<String>,
 }
 
 fn load(name: &str) -> Loaded {
-    let model = mrun::cli::model::open(name).expect("pull the model first");
+    let output = qualification::Output::from_env().unwrap();
+    let unavailable = |missing| {
+        if let Some(out) = &output {
+            for task in ["copy-greedy", "copy-seeded", "code-greedy", "code-seeded"] {
+                out.unavailable(task, missing).unwrap();
+            }
+        }
+    };
+    let model = mrun::cli::model::open(name).unwrap_or_else(|e| {
+        unavailable(e.code == mrun::errors::Code::ModelNotFound);
+        panic!("{name}: {e}");
+    });
     let choice = match std::env::var("MRUN_SPEC_DRAFTER").as_deref() {
         Ok("off") => mrun::cli::serve::Speculation::Lookup,
+        Ok("dflash") => mrun::cli::serve::Speculation::Dflash,
         _ => mrun::cli::serve::Speculation::Auto,
     };
-    let drafter = mrun::cli::model::drafter(&model, choice, false, None, None).unwrap();
+    let budget = qualification::budget_limit().unwrap();
+    let drafter = mrun::cli::model::drafter(&model, choice, false, budget.map(|n| n >> 30), None)
+        .unwrap_or_else(|e| {
+            unavailable(false);
+            panic!("{name}: {e}");
+        });
+    let drafter_sha256 = if output.is_some() {
+        drafter.as_ref().map(|dir| {
+            let cache = tempfile::tempdir().unwrap();
+            mrun_engine::identity::identify(dir, &cache.path().join("hashes.toml"))
+                .unwrap()
+                .value
+        })
+    } else {
+        None
+    };
     let factory = mrun::cli::model::engine_factory(
         &model,
-        mrun::cli::model::overrides(None, None),
+        mrun::cli::model::overrides(budget, None),
         Some(1),
         false,
         drafter,
     );
-    let engine = factory().unwrap();
+    let engine = factory().unwrap_or_else(|e| {
+        unavailable(false);
+        panic!("{name}: {e}");
+    });
     assert!(engine.max_draft() > 0, "{name}: the GPU verifies");
     eprintln!(
         "{name}: drafter {}",
@@ -94,7 +128,11 @@ fn load(name: &str) -> Loaded {
             .as_ref()
             .map_or("none (prompt lookup)", |d| d.name.as_str())
     );
-    Loaded { model, engine }
+    Loaded {
+        model,
+        engine,
+        drafter_sha256,
+    }
 }
 
 /// One request from empty state (no reuse between runs).
@@ -119,6 +157,15 @@ fn decode(
         &mut tokens,
         &PressureGauge::default(),
     );
+    assert!(
+        matches!(
+            finished.reason,
+            FinishReason::Stop { .. } | FinishReason::Length | FinishReason::Repetition
+        ),
+        "generation terminated abnormally: {:?}",
+        finished.reason
+    );
+    assert!(!tokens.0.is_empty(), "no tokens decoded");
     (tokens.0, finished.stats)
 }
 
@@ -127,6 +174,10 @@ fn decode(
 fn speculation_decodes_what_plain_decoding_decodes() {
     let names =
         std::env::var("MRUN_SPEC_EXACT_MODELS").unwrap_or_else(|_| "qwen3.5,qwen3.6".into());
+    let output = qualification::Output::from_env().unwrap();
+    if output.is_some() {
+        assert!(!names.contains(','), "one model per qualification cell");
+    }
     let seeded = Sampling {
         temperature: 0.6,
         top_p: 0.95,
@@ -136,16 +187,40 @@ fn speculation_decodes_what_plain_decoding_decodes() {
     };
     for name in names.split(',') {
         let mut loaded = load(name);
-        for (sampling, ask) in [
-            (Sampling::GREEDY, COPY),
-            (seeded, COPY),
-            (Sampling::GREEDY, CODE),
-            (seeded, CODE),
+        let suite = qualification::sha256(&[include_bytes!("speculation_exact.rs")]);
+        let identity = output.as_ref().map(|_| {
+            let mut identity = qualification::Build::current()
+                .unwrap()
+                .identity(&loaded.model.identity.value, &suite);
+            identity.insert(
+                "budget_bytes".into(),
+                loaded.engine.budget().budget.to_string(),
+            );
+            if let Some(digest) = &loaded.drafter_sha256 {
+                identity.insert("drafter_sha256".into(), digest.clone());
+            }
+            identity
+        });
+        let mut valid = true;
+        for (task, sampling, ask) in [
+            ("copy-greedy", Sampling::GREEDY, COPY),
+            ("copy-seeded", seeded, COPY),
+            ("code-greedy", Sampling::GREEDY, CODE),
+            ("code-seeded", seeded, CODE),
         ] {
             let (plain, _) = decode(&mut loaded, ask, sampling, false);
             let (spec, stats) = decode(&mut loaded, ask, sampling, true);
-            assert_eq!(spec, plain, "{name} ({sampling:?})");
-            assert!(stats.accepted > 0, "{name}: nothing kept ({stats:?})");
+            let differences = token_differences(&plain, &spec);
+            if let (Some(out), Some(identity)) = (&output, &identity) {
+                out.measured(task, identity, serde_json::json!({"cases":1, "exercised_tokens":stats.accepted,"differences":differences})).unwrap();
+            }
+            valid &= differences == 0 && stats.accepted > 0;
+            if differences > 0 || stats.accepted == 0 {
+                eprintln!(
+                    "{name} {task}: {differences} differing positions, {} accepted draft tokens",
+                    stats.accepted
+                );
+            }
             eprintln!(
                 "{name} {}: {} tokens, {} of {} drafted kept in {} passes",
                 if sampling.is_greedy() {
@@ -159,7 +234,22 @@ fn speculation_decodes_what_plain_decoding_decodes() {
                 stats.passes
             );
         }
+        assert!(
+            valid,
+            "{name}: speculative equality or exercise gate failed"
+        );
     }
+}
+
+fn token_differences(a: &[u32], b: &[u32]) -> usize {
+    a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(a, b)| a != b).count()
+}
+
+#[test]
+fn counts_mismatched_tokens_and_truncated_sequences() {
+    assert_eq!(token_differences(&[7, 8], &[7, 8]), 0);
+    assert_eq!(token_differences(&[7, 8], &[7, 9]), 1);
+    assert_eq!(token_differences(&[7, 8], &[7]), 1);
 }
 
 /// SC-002/SC-003: decode speed with speculation off and on, per reply kind. Plain and speculative

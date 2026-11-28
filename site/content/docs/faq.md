@@ -16,7 +16,7 @@ local servers. What mrun claims:
 - A request served from the cache gets bit-identical output to recomputing its prompt.
 - Every miss names its cause and the message where the prompt changed, and every response says
   how much could have been reused.
-- Tool loops always hit: mrun splices the model's own token ids back into the next prompt.
+- In a tool loop, mrun splices the model's generated token IDs back into the next prompt so the matching prefix can be reused.
 - A memory budget that holds.
 - An [independent benchmark](@/docs/benchmarks.md) that reports every cell, including losses.
 

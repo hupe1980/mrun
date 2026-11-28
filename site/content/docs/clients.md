@@ -39,21 +39,17 @@ After `mrun cloud up`, `launch` and `connect` use the remote model's id and cont
 
 ## Client gate
 
-[`scripts/client_gate.py`](https://github.com/hupe1980/mrun/blob/main/scripts/client_gate.py)
-starts each client through `mrun launch` on 10 scripted read-edit-test tasks
-([fixtures](https://github.com/hupe1980/mrun/tree/main/crates/mrun/tests/clients/tasks)), 3 runs
-each; a run passes when the task's own check passes. A release needs a Wilson 95 % lower bound of
-at least 0.8 in every cell. M4 Pro, 48 GB, Claude Code 2.1.292, Codex 0.163.0, OpenCode 2.0.25:
+**mrun 0.9.0 on Qwen3.6-35B-A3B 4-bit.** On 28 November 2026, each client ran ten coding tasks three times on a 48 GB M4 Pro. The server used one lane, a 29 GiB budget and speculation off. Passing a trial requires a correct edit, a successful client exit and a completed request on the expected API.
 
-| Model | Claude Code | Codex | OpenCode |
-| --- | --- | --- | --- |
-| `qwen3.6` | 30/30 [0.89, 1.00], median 40.6 s | 29/30 [0.83, 0.99], 21.4 s | 30/30 [0.89, 1.00], 20.7 s |
-| `qwen3.5` (preview) | 27/30 [0.74, 0.97], 76.2 s | 26/30 [0.70, 0.95], 37.6 s | 28/30 [0.79, 0.98], 38.3 s |
+| Client | Passed | Wilson 95% interval |
+| --- | ---: | ---: |
+| Claude Code 2.1.311 | 30/30 | 0.886–1.000 |
+| Codex 0.163.0 | 30/30 | 0.886–1.000 |
+| OpenCode 2.3.0 | 30/30 | 0.886–1.000 |
 
-`qwen3.5` is below the gate: each failure is a session where the model gets stuck (looping, or
-reasoning for 13,000–22,000 tokens) until the 600 s timeout. Run the gate yourself:
-`python3 scripts/client_gate.py --model qwen3.6`
-([CONTRIBUTING](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#client-gate)).
+A lower bound of 0.8 qualifies a client. [Manifest](../../qualification/2026-11-28/clients/manifest.json) · [Trial records](../../qualification/2026-11-28/clients/observations/trials.jsonl) · [Reproduction instructions](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#client-gate)
+
+**qwen3.5 preview.** With nuvec 0.16.0, each client passed one median-fix trial on the smaller model (1/30 per client). [Preview manifest](../../qualification/2026-11-27/clients/manifest.json) · [Preview trials](../../qualification/2026-11-27/clients/observations/trials.jsonl)
 
 ## Claude Code
 

@@ -318,6 +318,21 @@ pub struct Served {
 /// log-probabilities and sampled id must equal the cache-on run's bit for bit. Returns `false`
 /// when the case cannot be checked (the request kept less than its reused part).
 pub fn oracle(fresh: &mut dyn mrun_engine::Engine, served: &Served, what: &str) -> bool {
+    match oracle_differences(fresh, served, what) {
+        None => false,
+        Some(differences) => {
+            assert_eq!(differences, 0, "{what}: steps differing from recomputation");
+            true
+        }
+    }
+}
+
+/// Number of compared positions whose full log-probability row or sampled id differs.
+pub fn oracle_differences(
+    fresh: &mut dyn mrun_engine::Engine,
+    served: &Served,
+    what: &str,
+) -> Option<u64> {
     use mrun::cache::schedule::{self, Span};
     use mrun::cache::{PrefixStore, chunks};
     use mrun_engine::{CancelToken, Sampling};
@@ -326,7 +341,7 @@ pub fn oracle(fresh: &mut dyn mrun_engine::Engine, served: &Served, what: &str) 
     let p = prompt.len();
     if schedule::len(&served.schedule) < served.resume || served.live.len() < served.resume as usize
     {
-        return false;
+        return None;
     }
     let reused = schedule::prefix(&served.schedule, &served.live, served.resume);
     assert_eq!(
@@ -396,6 +411,13 @@ pub fn oracle(fresh: &mut dyn mrun_engine::Engine, served: &Served, what: &str) 
     }
     let mut last = tokens[p as usize - 1];
     let vocab = fresh.info().vocab;
+    assert!(!served.sampled.is_empty(), "{what}: must exercise decode");
+    assert_eq!(
+        served.rows.len(),
+        served.sampled.len(),
+        "{what}: incomplete decode rows"
+    );
+    let mut differences = 0;
     for (i, (want, &id)) in served.rows.iter().zip(&served.sampled).enumerate() {
         let step = fresh.forward(last).unwrap();
         let got = logprobs(fresh, &step);
@@ -404,14 +426,6 @@ pub fn oracle(fresh: &mut dyn mrun_engine::Engine, served: &Served, what: &str) 
                 .iter()
                 .zip(want)
                 .all(|(a, b)| a.to_bits() == b.to_bits());
-        if !same {
-            let diff = got
-                .iter()
-                .zip(want)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            panic!("{what}: step {i} differs from the recomputation (max diff {diff})");
-        }
         let mask = served.script.as_ref().map(|(script, end)| {
             let mut mask = TokenMask::none_allowed(vocab);
             mask.allow(script.get(i).copied().unwrap_or(*end));
@@ -420,8 +434,8 @@ pub fn oracle(fresh: &mut dyn mrun_engine::Engine, served: &Served, what: &str) 
         let sampled = fresh
             .sample(step, &Sampling::GREEDY, mask.as_ref())
             .unwrap();
-        assert_eq!(sampled, id, "{what}: step {i} sampled id");
-        last = sampled;
+        differences += u64::from(!same || sampled != id);
+        last = id;
     }
-    true
+    Some(differences)
 }

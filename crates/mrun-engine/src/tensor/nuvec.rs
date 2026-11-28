@@ -83,7 +83,7 @@ pub enum Dtype {
     Float16,
     Float32,
     Bfloat16,
-    /// Another nuvec dtype: an index into [`OTHER`].
+    /// Index of an additional dtype in the backend’s lookup table.
     Other(u32),
 }
 
@@ -590,11 +590,13 @@ pub fn sort(a: &Array, axis: i32) -> Result<Array> {
     ok(ops::sort(&a.0, axis))
 }
 
-/// Softmax along `axis`. nuvec's softmax is always MLX's `precise=True` (half precision
-/// computed in f32 and rounded once), so `precise` changes nothing here.
+/// Softmax along `axis`. Precise mode accumulates half-precision inputs in f32.
 pub fn softmax(a: &Array, axis: i32, precise: bool) -> Result<Array> {
-    let _ = precise;
-    ok(ops::softmax(&a.0, axis))
+    ok(if precise {
+        ops::softmax_precise(&a.0, axis)
+    } else {
+        ops::softmax(&a.0, axis)
+    })
 }
 
 // ---- Quantization ----
@@ -1311,11 +1313,17 @@ mod tests {
     #[test]
     fn precise_softmax_rounds_once() {
         cpu();
-        let a = astype(&Array::from_f32(&[0.5, 1.0, 2.0], &[1, 3]), Dtype::Bfloat16).unwrap();
+        let input = Array::from_f32(&[0.5, 1.0, 2.0], &[1, 3]);
+        let a = astype(&input, Dtype::Bfloat16).unwrap();
         let p = softmax(&a, -1, true).unwrap();
         assert_eq!(p.dtype(), Dtype::Bfloat16);
-        let sum: f32 = p.to_vec_f32().unwrap().iter().sum();
-        assert!((sum - 1.0).abs() < 1e-2, "{sum}");
+        let reference = astype(&softmax(&input, -1, false).unwrap(), Dtype::Bfloat16).unwrap();
+        let precise = p.to_vec_f32().unwrap();
+        assert_eq!(precise, reference.to_vec_f32().unwrap());
+        assert_ne!(
+            precise,
+            softmax(&a, -1, false).unwrap().to_vec_f32().unwrap()
+        );
     }
 
     #[test]

@@ -5,10 +5,9 @@
 //! Bench talks to the systems under test only (FR-011) and writes `result.json` (schema v3)
 //! and `report.md` to `--out` (default `./mrun-bench/<timestamp>/`).
 //!
-//! mrun ships no agent traces: the agent suite replays the `--trace` files or directories the
-//! user names (built from `mrun serve --record` with `mrun bench trace`). Validity rules (D038)
+//! The agent suite replays the files or directories supplied with `--trace`. Validity rules
 //! live in `suites::agent` (whole sessions, natural-stop pass), `canary` (truncation) and
-//! `stats` (paired ratios, bootstrap intervals); [`finish`] builds the comparisons.
+//! `stats` (paired ratios, bootstrap intervals).
 
 pub mod canary;
 pub mod driver;
@@ -39,7 +38,7 @@ pub const MIN_REPS: Reps = Reps {
     cancel: 50,
     agent: 3,
 };
-const NO_TRACE: &str = "the agent suite needs --trace <file|dir>: mrun ships no traces (record a session with 'mrun serve --record' and build one with 'mrun bench trace')";
+const NO_TRACE: &str = "the agent suite needs --trace <file|dir>: use crates/mrun/bench/traces in the source checkout, or convert a recording with 'mrun bench trace'";
 const LOW_MEMORY_GAP: u64 = 2 << 30;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
@@ -62,7 +61,7 @@ pub struct BenchArgs {
     /// suite; without it `--suite all` skips the agent suite.
     #[arg(long = "trace", value_name = "FILE|DIR")]
     pub traces: Vec<PathBuf>,
-    /// NAME=URL[,apis=chat+messages+responses][,model=M][,profile=P]
+    /// `NAME=URL[,apis=chat+messages+responses][,model=M][,profile=P]`
     /// [default: mrun at http://127.0.0.1:8484].
     #[arg(long = "system", value_name = "SPEC")]
     pub systems: Vec<String>,
@@ -73,13 +72,22 @@ pub struct BenchArgs {
     /// maximum-context cell runs once).
     #[arg(long)]
     pub reps: Option<u32>,
-    /// Output directory [default: ./mrun-bench/<timestamp>].
+    /// Output directory (defaults to a timestamped folder under ./mrun-bench).
     #[arg(long)]
     pub out: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Subcommand)]
 pub enum BenchCommand {
+    /// Inspect replay coverage offline, without printing prompts or session identifiers.
+    Inspect {
+        /// Trace files or directories, in replay order.
+        #[arg(required = true, value_name = "FILE|DIR")]
+        traces: Vec<PathBuf>,
+        /// Print machine-readable coverage.
+        #[arg(long)]
+        json: bool,
+    },
     /// Build an agent trace from `mrun serve --record` output (maintainers).
     #[command(hide = true)]
     Trace {
@@ -165,23 +173,31 @@ fn default_url() -> String {
 
 /// `--trace` paths: `.jsonl` files, or directories whose `.jsonl` files are taken in name order.
 /// Paths are used as given (relative to the working directory), never looked up elsewhere.
-fn load_traces(paths: &[PathBuf]) -> Result<Vec<(String, Vec<TraceRecord>)>, String> {
+fn trace_files(paths: &[PathBuf], limit: usize) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for path in paths {
         if path.is_dir() {
-            let mut found: Vec<PathBuf> = std::fs::read_dir(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "jsonl"))
-                .collect();
-            if found.is_empty() {
+            let start = files.len();
+            for entry in std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
+                let p = entry
+                    .map_err(|e| format!("{}: {e}", path.display()))?
+                    .path();
+                if p.is_file() && p.extension().is_some_and(|e| e == "jsonl") {
+                    files.push(p);
+                    if files.len() > limit {
+                        return Err(format!("inspection exceeds {limit} trace files"));
+                    }
+                }
+            }
+            if start == files.len() {
                 return Err(format!("{}: no .jsonl traces in it", path.display()));
             }
-            found.sort();
-            files.extend(found);
+            files[start..].sort();
         } else if path.is_file() {
             files.push(path.clone());
+            if files.len() > limit {
+                return Err(format!("inspection exceeds {limit} trace files"));
+            }
         } else {
             return Err(format!(
                 "trace '{}' is neither a file nor a directory",
@@ -189,7 +205,11 @@ fn load_traces(paths: &[PathBuf]) -> Result<Vec<(String, Vec<TraceRecord>)>, Str
             ));
         }
     }
-    files
+    Ok(files)
+}
+
+fn load_traces(paths: &[PathBuf]) -> Result<Vec<(String, Vec<TraceRecord>)>, String> {
+    trace_files(paths, usize::MAX)?
         .into_iter()
         .map(|p| {
             let name = p
@@ -202,6 +222,110 @@ fn load_traces(paths: &[PathBuf]) -> Result<Vec<(String, Vec<TraceRecord>)>, Str
             Ok((name, records))
         })
         .collect()
+}
+
+#[derive(Default, serde::Serialize)]
+struct Coverage {
+    sessions: usize,
+    requests: usize,
+    prompt_counts: usize,
+    max_prompt_tokens: Option<u32>,
+    auxiliary: usize,
+    timed_auxiliary: usize,
+}
+
+// Retain only compact per-file session keys. Total corpus size can exceed RAM.
+const INSPECT_FILES: usize = 8192;
+const INSPECT_SESSIONS: usize = 65_536;
+const INSPECT_RECORD_BYTES: u64 = 2 * crate::api::MAX_BODY_BYTES as u64;
+
+fn coverage(
+    files: &[PathBuf],
+    session_limit: usize,
+) -> Result<BTreeMap<&'static str, Coverage>, String> {
+    use sha2::{Digest, Sha256};
+    let mut clients = BTreeMap::<_, Coverage>::new();
+    for path in files {
+        let mut sessions = std::collections::HashSet::new();
+        let records = trace::visit(
+            path,
+            INSPECT_RECORD_BYTES,
+            |row: TraceRecord<serde::de::IgnoredAny>| {
+                let client = match row.client.as_str() {
+                    "codex" => "codex",
+                    "claude-code" => "claude-code",
+                    "opencode" => "opencode",
+                    _ => "other",
+                };
+                let cell = clients.entry(client).or_default();
+                cell.requests += 1;
+                if sessions.insert((client, Sha256::digest(row.conversation.as_bytes()))) {
+                    if sessions.len() > session_limit {
+                        return Err(format!(
+                            "{}: inspection exceeds {session_limit} sessions in a file",
+                            path.display()
+                        ));
+                    }
+                    cell.sessions += 1;
+                }
+                if row.prompt_tokens > 0 {
+                    cell.prompt_counts += 1;
+                    cell.max_prompt_tokens =
+                        Some(cell.max_prompt_tokens.unwrap_or(0).max(row.prompt_tokens));
+                }
+                if row.class == result::TurnClass::Auxiliary {
+                    cell.auxiliary += 1;
+                    cell.timed_auxiliary += usize::from(row.replay_delay().is_some());
+                }
+                Ok(())
+            },
+        )?;
+        if records == 0 {
+            return Err(format!("{}: empty trace", path.display()));
+        }
+    }
+    Ok(clients)
+}
+
+fn inspect(paths: &[PathBuf], json: bool) -> Result<(), CliError> {
+    let invalid = |reason| CliError::new(Code::InvalidArguments, reason);
+    let traces = trace_files(paths, INSPECT_FILES).map_err(invalid)?;
+    let clients = coverage(&traces, INSPECT_SESSIONS).map_err(invalid)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"schema_version": 1, "files": traces.len(), "clients": clients})
+        );
+    } else {
+        let noun = if traces.len() == 1 { "file" } else { "files" };
+        println!("{} trace {noun}", traces.len());
+        println!(
+            "{:<12} {:>8} {:>9} {:>13} {:>12} {:>10} {:>10}",
+            "Client",
+            "Sessions",
+            "Requests",
+            "Known prompts",
+            "Max tokens",
+            "Auxiliary",
+            "With time"
+        );
+        for (client, c) in clients {
+            let maximum = c
+                .max_prompt_tokens
+                .map_or_else(|| "unknown".into(), |n| n.to_string());
+            println!(
+                "{:<12} {:>8} {:>9} {:>13} {:>12} {:>10} {:>10}",
+                client,
+                c.sessions,
+                c.requests,
+                c.prompt_counts,
+                maximum,
+                c.auxiliary,
+                c.timed_auxiliary
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The cells `system` would have produced, all "not run" for `reason`.
@@ -698,6 +822,9 @@ fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
 }
 
 pub fn run(args: BenchArgs) -> u8 {
+    if let Some(BenchCommand::Inspect { traces, json }) = &args.command {
+        return crate::cli::exit(inspect(traces, *json));
+    }
     if let Some(BenchCommand::Trace {
         record,
         out,
@@ -770,6 +897,46 @@ fn build_trace(record: &Path, out: &Path, tokenizer: Option<&Path>) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn directory_traces_follow_filename_order_and_ignore_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let row = serde_json::json!({"api":"chat","conversation":"s","body":{},"reply_tokens":1});
+        for name in ["second.jsonl", "ignored.txt", "first.jsonl"] {
+            std::fs::write(dir.path().join(name), row.to_string()).unwrap();
+        }
+        let files = super::load_traces(&[dir.path().to_owned()]).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+
+    #[test]
+    fn inspect_counts_sessions_per_file_and_keeps_missing_depth_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = serde_json::json!({"api":"responses", "conversation":"private-id", "client":"private-client","body":{}, "reply_tokens":2});
+        let mut aux = main.clone();
+        aux["class"] = "auxiliary".into();
+        aux["offset_ms"] = 0.into();
+        let files = [dir.path().join("a.jsonl"), dir.path().join("b.jsonl")];
+        std::fs::write(&files[0], format!("{main}\n{aux}")).unwrap();
+        std::fs::write(&files[1], main.to_string()).unwrap();
+        assert!(super::trace_files(&files, 1).is_err());
+        assert!(super::coverage(&files, 0).is_err());
+        assert!(super::trace::visit::<serde::de::IgnoredAny>(&files[0], 10, |_| Ok(())).is_err());
+        let counts = super::coverage(&files, 1).unwrap();
+        let c = &counts["other"];
+        assert_eq!(
+            (c.sessions, c.requests, c.auxiliary, c.timed_auxiliary),
+            (2, 3, 1, 1)
+        );
+        assert_eq!(c.max_prompt_tokens, None);
+        assert!(!serde_json::to_string(&counts).unwrap().contains("private"));
+    }
+
     use super::*;
     use crate::bench::result::{SessionTime, Turn, TurnClass};
 

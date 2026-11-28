@@ -33,6 +33,7 @@ rustc-ice-*.txt
 /concepts/
 /specs/
 /.specify/
+/.agents/skills/speckit-*/
 /.github/skills/speckit-*/
 /.claude/
 /CLAUDE.md
@@ -68,4 +69,4 @@ site/public/
 .claude/worktrees/
 
 # Local feedback notes for upstream crates (not part of the repo)
-FEEDBACK_NUVEC.md
+/FEEDBACK_*.md

@@ -154,7 +154,7 @@ pub struct UpArgs {
     /// with another model vLLM fails to start (the failure path).
     #[arg(long, hide = true)]
     pub cpu: bool,
-    /// Pod name [default: mrun-<model>].
+    /// Pod name (defaults to the model name prefixed with mrun-).
     #[arg(long, hide = true)]
     pub name: Option<String>,
 }

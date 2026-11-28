@@ -989,7 +989,7 @@ async fn unreachable_systems_exit_5_and_several_need_compare() {
     .await;
     assert_eq!(output.status.code(), Some(2));
 
-    // No bundled traces: the agent suite needs --trace; a missing path is named.
+    // The agent suite requires an explicit trace path.
     let output = mrun(s(&[
         "bench",
         "--suite",
@@ -1073,4 +1073,70 @@ async fn bench_trace_builds_a_trace_from_a_record() {
     assert_eq!(trace[0].conversation, trace[1].conversation);
     assert_eq!(trace[0].reply_tokens, 1);
     assert!(trace[0].body.to_string().contains("/Users/user1/x.rs"));
+}
+
+#[test]
+fn inspect_reports_only_aggregate_replayable_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lines = Vec::new();
+    for (offset, count) in [(json!(0), 21), (json!(-2), 0), (json!(1e100), 8)] {
+        lines.push(
+            json!({"api":"chat", "client":"codex", "conversation":"private-id",
+            "body":{"content":"private-prompt"}, "class":"auxiliary", "offset_ms":offset,
+            "prompt_tokens":count, "reply_tokens":1})
+            .to_string(),
+        );
+    }
+    std::fs::write(dir.path().join("private-name.jsonl"), lines.join("\n")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mrun"))
+        .args(["bench", "inspect", "--json"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("private"));
+    let text = Command::new(env!("CARGO_BIN_EXE_mrun"))
+        .args(["bench", "inspect"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let table = String::from_utf8(text.stdout).unwrap();
+    assert!(table.starts_with("1 trace file\n"));
+    assert!(!table.contains("private"));
+    assert_eq!(
+        table
+            .lines()
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["codex", "1", "3", "2", "21", "3", "1"]
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        result,
+        json!({"schema_version":1, "files":1, "clients":{"codex":{
+        "sessions":1, "requests":3, "prompt_counts":2, "max_prompt_tokens":21,
+        "auxiliary":3, "timed_auxiliary":1}}})
+    );
+    let file = dir.path().join("bad.jsonl");
+    for (api, class) in [("sensitive-value", "main"), ("chat", "sensitive-value")] {
+        let bad = json!({"api":api,"class":class,"conversation":"s","body":{},"reply_tokens":1});
+        std::fs::write(&file, format!("\n{bad}")).unwrap();
+        let error = Command::new(env!("CARGO_BIN_EXE_mrun"))
+            .args(["bench", "inspect", "--json"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert_eq!(error.status.code(), Some(2));
+        assert!(error.stdout.is_empty());
+        let diagnostic = String::from_utf8(error.stderr).unwrap();
+        assert!(diagnostic.contains("bad.jsonl:2:"));
+        assert!(!diagnostic.contains("sensitive-value"));
+    }
 }

@@ -233,7 +233,7 @@ h1, h2, h3 { line-height: 1.2; letter-spacing: -0.02em; }
 .docs-layout {
   display: grid; gap: 3rem; padding-block: 2.5rem;
   grid-template-columns: 250px minmax(0, 1fr);
-  @media (max-width: 860px) { grid-template-columns: 1fr; gap: 1.5rem; }
+  @media (max-width: 860px) { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
 }
 .sidebar {
   position: sticky; top: 5.5rem; align-self: start; max-height: calc(100vh - 7rem); overflow-y: auto;
@@ -244,6 +244,13 @@ h1, h2, h3 { line-height: 1.2; letter-spacing: -0.02em; }
     color: var(--muted); text-decoration: none; font-size: 0.95rem;
     &:hover { color: var(--text); background: var(--bg-alt); }
     &[aria-current="page"] { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+  }
+}
+.docs-menu summary {
+  display: none;
+  @media (max-width: 860px) {
+    display: list-item; cursor: pointer; margin-top: 0.5rem; padding: 0.55rem 0.25rem;
+    font-weight: 600; color: var(--text);
   }
 }
 .search input {
@@ -267,7 +274,7 @@ h1, h2, h3 { line-height: 1.2; letter-spacing: -0.02em; }
   h3 { font-size: 1.2rem; margin: 2rem 0 0.5rem; }
   p, ul, ol { margin: 0 0 1.1rem; }
   li { margin-bottom: 0.3rem; }
-  :not(pre) > code { padding: 0.12em 0.4em; background: var(--code-bg); border-radius: 5px; }
+  :not(pre) > code { overflow-wrap: anywhere; padding: 0.12em 0.4em; background: var(--code-bg); border-radius: 5px; }
   pre {
     padding: 1rem 1.2rem; overflow-x: auto; border-radius: 10px;
     background: var(--term-bg); color: var(--term-text); line-height: 1.6;
@@ -280,10 +287,6 @@ h1, h2, h3 { line-height: 1.2; letter-spacing: -0.02em; }
   h2:hover .zola-anchor, h3:hover .zola-anchor { opacity: 1; }
 }
 .breadcrumbs { margin: 0; color: var(--muted); font-size: 0.9rem; a { color: var(--muted); } }
-.notice {
-  padding: 0.75rem 1rem; border: 1px solid #f59f00; background: rgba(245, 159, 0, 0.08);
-  border-radius: 8px; font-size: 0.93rem;
-}
 .toc {
   margin: 0 0 2rem; padding: 1rem 1.25rem; border: 1px solid var(--border); border-radius: 10px;
   p { margin: 0 0 0.4rem; font-weight: 600; font-size: 0.9rem; }

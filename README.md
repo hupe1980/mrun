@@ -1,62 +1,15 @@
 # mrun
 
-A local inference server for coding agents on Apple Silicon (M1 and later), written in Rust on
-nuvec, a pure-Rust port of Apple's MLX.
-
-Coding agents resend tens of thousands of tokens of instructions, tool schemas and history on
-every turn. mrun computes that context once, reuses it exactly across turns, subagents and tool
-loops, explains every cache miss, and stays inside a memory budget fixed at startup. It serves
-the Anthropic Messages, OpenAI Chat Completions and OpenAI Responses APIs on `127.0.0.1`, and
-`mrun ui` shows all of it in a window.
+mrun runs coding models on Apple Silicon and serves Claude Code, Codex and OpenCode on localhost.
+It reuses matching prompt tokens across turns and tool calls, reports where reuse stopped, and
+checks each request against the memory available at startup.
 
 [![The mrun window: memory budget, live requests and how much of each prompt was reused](site/static/screenshots/now.png)](site/static/screenshots/now.png)
 
 **[Documentation](https://hupe1980.github.io/mrun/)** ·
 [Getting started](https://hupe1980.github.io/mrun/docs/getting-started/) ·
 [How it works](https://hupe1980.github.io/mrun/docs/how-it-works/) ·
-[Roadmap](https://hupe1980.github.io/mrun/docs/roadmap/)
-
-## Status
-
-**0.7**: `brew install hupe1980/tap/mrun`. mrun is qualified on one Mac
-(M4 Pro, 48 GB); smaller Macs are simulated there with `--budget-gib`.
-
-- **Models**: `qwen3.6` (Qwen3.6-35B-A3B 4-bit), the default wherever it leaves at least 64K
-  tokens of context, and `qwen3.5` (Qwen3.5-9B 4-bit, a preview) on smaller Macs; also Qwen3-8B
-  and the Qwen3-Coder family by repo name. See [Models](https://hupe1980.github.io/mrun/docs/models/).
-- **Measured**: greedy parity with mlx-lm (equal up to near-ties), speed against mlx-lm and Ollama,
-  cancellation latency, speculative decoding (1.77× on copy-heavy replies with `qwen3.5`) and
-  parallel lanes (a title's first token in 2.1 s during a 19K-token prompt instead of 28.5 s) are
-  on [Benchmarks](https://hupe1980.github.io/mrun/docs/benchmarks/).
-  The client gate (Claude Code, Codex and OpenCode on scripted tasks) is on
-  [Clients](https://hupe1980.github.io/mrun/docs/clients/#client-gate).
-- **Not yet measured**: a full comparison against llama.cpp, Ollama, oMLX and mlx-lm,
-  cancellation on M1, and a pool on two real Macs (tested across processes on one Mac). Results from other Macs are welcome:
-  [Hardware reports](CONTRIBUTING.md#hardware-reports).
-
-## What mrun claims
-
-Each is measured on the target Mac ([Benchmarks](https://hupe1980.github.io/mrun/docs/benchmarks/)):
-
-- **Exact reuse, proven**: a request served from the cache gets bit-identical output to
-  recomputing its prompt with the same chunk plan.
-- **Every miss explained**: each response reports cached and processed tokens, and a miss names
-  its cause (`new`, `diverged`, `evicted`, `gap`, `image`, `disabled`) and the message where the prompt
-  changed.
-- **Tool loops always hit**: the model's own generated tokens are spliced back into the next
-  prompt, also on hybrid models.
-- **Side requests run beside the main turn**: titles, summaries and subagents decode beside the main turn, up
-  to four at once in one shared pass, each bit-identical to running alone.
-- **Speculative decoding that changes nothing**: tokens drafted by the alias's DFlash drafter or
-  from the prompt are kept only where plain decoding would produce them, bit for bit, greedy or
-  seeded.
-- **A memory budget that holds**: weights, state, cache and scratch stay inside one budget
-  measured at startup, including what other apps hold. Requests that cannot fit are refused up
-  front with the numbers.
-- **An honest benchmark**: `mrun bench` replays whole agent sessions against other servers;
-  published results include every cell mrun loses.
-
-mrun does not claim the fastest decode.
+[Benchmarks](https://hupe1980.github.io/mrun/docs/benchmarks/) · [Roadmap](ROADMAP.md)
 
 ## Quick start
 
@@ -66,12 +19,16 @@ An Apple Silicon Mac with macOS 15 or later:
 brew install hupe1980/tap/mrun
 
 mrun ls                      # the aliases, the context each leaves here and this Mac's default
-mrun pull qwen3.6            # or qwen3.5, where qwen3.6 leaves less than 64K tokens
+mrun pull qwen3.6            # use qwen3.5 if mrun ls selects the smaller preview
 mrun run                     # chat in the terminal
 mrun serve --detach          # serve on http://127.0.0.1:8484
 mrun launch claude-code      # or: codex, opencode
 mrun ui                      # the window: status, chat, sessions, pool, models, agents
 ```
+
+`mrun ls` reports context capacity for each alias. The default is the 4-bit Qwen3.6-35B-A3B
+where it leaves at least 64K tokens. The smaller 4-bit Qwen3.5-9B is a preview.
+[Model guide](https://hupe1980.github.io/mrun/docs/models/) · [Client results](https://hupe1980.github.io/mrun/docs/clients/#client-gate)
 
 To build from source instead (Rust and Xcode's Metal toolchain): `cargo install mrun`, or see
 [Getting started](https://hupe1980.github.io/mrun/docs/getting-started/).
@@ -82,12 +39,9 @@ machine, the server and the clients.
 
 ## The window
 
-`mrun ui` opens a native window and a menu bar item (`--browser`: in a browser): what the server
-is doing, each agent session with every miss and the text that changed, the Mac pool, a chat
-that takes files and images and calls tools (a workspace, web search and fetch, a built-in browser, sandboxed MCP
-servers, each call asked first), models with a fit verdict (any repo by name), one-click agent setup and code
-for your own apps. Every action is an `mrun` command; Copy as Command shows it. See
-[The mrun window](https://hupe1980.github.io/mrun/docs/ui/).
+`mrun ui` shows memory use, live requests and the first message that missed the cache. Use it
+to choose a model, connect an agent or chat with files, images and tools. Open it in your
+browser with `mrun ui --browser`. [Window guide](https://hupe1980.github.io/mrun/docs/ui/)
 
 <table>
   <tr>
@@ -105,7 +59,7 @@ for your own apps. Every action is an `mrun` command; Copy as Command shows it. 
 Macs on one network, colleagues' included, run a model none of them fits alone: `mrun pool start`
 on one, `mrun pool join` on the others, compare a six-digit code, then `mrun pool serve <model>`.
 Each Mac runs a range of layers; replies and reuse are as on one Mac, and agents keep using their
-own `127.0.0.1:8484`. The host reads the prompts; traffic between the Macs is encrypted. See
+own `127.0.0.1:8484`. The host reads the prompts. Traffic between Macs is encrypted by default. See
 [Mac pool](https://hupe1980.github.io/mrun/docs/pool/).
 
 ## Remote GPU (RunPod, opt-in)
