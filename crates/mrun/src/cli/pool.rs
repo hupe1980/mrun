@@ -54,7 +54,7 @@ pub struct CommonArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct StartArgs {
-    /// The pool's name (default: "<your name>'s pool").
+    /// Pool name (defaults to a name such as "Alex's pool" for the host user Alex).
     #[arg(long)]
     pub name: Option<String>,
     /// Do not encrypt the model's traffic between the Macs (still authenticated; prompts and

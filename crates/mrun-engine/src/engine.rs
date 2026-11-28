@@ -331,8 +331,7 @@ pub struct Sampling {
     pub top_k: u32,
     pub min_p: f32,
     pub seed: Option<u64>,
-    /// mlx-lm's repetition penalty over the last [`crate::sample::REPETITION_CONTEXT`] token ids
-    /// (prompt and generated); 1 is off.
+    /// mlx-lm's repetition penalty over the last 20 prompt or generated token IDs. Use 1 to disable.
     pub repetition_penalty: f32,
 }
 

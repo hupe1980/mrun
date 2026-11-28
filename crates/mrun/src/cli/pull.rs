@@ -10,7 +10,7 @@ use serde_json::json;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct PullArgs {
-    /// Curated alias (qwen3.5, qwen3.6) or Hugging Face repo id (org/name[@revision]).
+    /// Curated alias (qwen3.5, qwen3.6) or Hugging Face repo id (org/name or org/name@revision).
     pub model: String,
     /// Download even when the model does not fit this machine's memory budget.
     #[arg(long, short)]

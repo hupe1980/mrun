@@ -10,7 +10,7 @@ use std::io;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct RmArgs {
-    /// Alias or repo id (org/name[@revision]) of a pulled model.
+    /// Alias or repo id (org/name or org/name@revision) of a pulled model.
     pub model: String,
     /// Remove without asking.
     #[arg(long, short)]

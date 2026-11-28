@@ -526,7 +526,7 @@ fn with_file_args(given: &[std::ffi::OsString], file_args: &[String]) -> Vec<std
 
 /// Runs `mrun <child_args>` (a `serve` command) as a background process with its log in
 /// `MRUN_HOME/server.log` and returns once it serves a loaded model, with the server's own exit
-/// code when loading fails (004 FR-009), or E010 after [`server::LOAD_TIMEOUT`].
+/// code when loading fails, or E010 after [`crate::cli::server::LOAD_TIMEOUT`].
 pub fn start_detached(
     port: u16,
     child_args: &[std::ffi::OsString],

@@ -7,7 +7,7 @@
 //!
 //! The agent suite replays the files or directories supplied with `--trace`. Validity rules
 //! live in `suites::agent` (whole sessions, natural-stop pass), `canary` (truncation) and
-//! `stats` (paired ratios, bootstrap intervals); [`finish`] builds the comparisons.
+//! `stats` (paired ratios, bootstrap intervals).
 
 pub mod canary;
 pub mod driver;
@@ -61,7 +61,7 @@ pub struct BenchArgs {
     /// suite; without it `--suite all` skips the agent suite.
     #[arg(long = "trace", value_name = "FILE|DIR")]
     pub traces: Vec<PathBuf>,
-    /// NAME=URL[,apis=chat+messages+responses][,model=M][,profile=P]
+    /// `NAME=URL[,apis=chat+messages+responses][,model=M][,profile=P]`
     /// [default: mrun at http://127.0.0.1:8484].
     #[arg(long = "system", value_name = "SPEC")]
     pub systems: Vec<String>,
@@ -72,7 +72,7 @@ pub struct BenchArgs {
     /// maximum-context cell runs once).
     #[arg(long)]
     pub reps: Option<u32>,
-    /// Output directory [default: ./mrun-bench/<timestamp>].
+    /// Output directory (defaults to a timestamped folder under ./mrun-bench).
     #[arg(long)]
     pub out: Option<PathBuf>,
 }

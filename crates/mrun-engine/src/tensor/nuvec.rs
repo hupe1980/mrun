@@ -83,7 +83,7 @@ pub enum Dtype {
     Float16,
     Float32,
     Bfloat16,
-    /// Another nuvec dtype: an index into [`OTHER`].
+    /// Index of an additional dtype in the backend’s lookup table.
     Other(u32),
 }
 

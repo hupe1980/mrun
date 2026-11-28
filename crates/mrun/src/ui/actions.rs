@@ -456,7 +456,7 @@ pub struct Job {
     started: Instant,
 }
 
-/// The window's jobs: one per kind and target at a time, the last [`KEEP`] kept.
+/// The window keeps the 20 most recent jobs and runs one per kind and target at a time.
 #[derive(Debug, Default)]
 pub struct Jobs {
     jobs: Mutex<Vec<Job>>,

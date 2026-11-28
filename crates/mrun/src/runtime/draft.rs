@@ -124,7 +124,7 @@ const PROBE: u32 = 4;
 
 /// Whether speculating pays on this request: moving rates (tokens per second) of plain steps
 /// and of speculative rounds. Drafting starts once a plain step has run and goes on while the
-/// speculative rate, averaged over at least [`PROBE`] rounds, keeps up with the plain one; when it
+/// speculative rate, averaged over at least four rounds, keeps up with the plain one; when it
 /// falls behind, drafting pauses for a back-off of plain steps that doubles each time.
 #[derive(Debug)]
 pub struct Pace {

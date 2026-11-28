@@ -21,7 +21,7 @@
 //! - Memory (D029, D048): the buffer cache is limited and cleared after growth, moves, drops, each
 //!   prefill chunk and every 256 decode positions; weights are measured after warm-up and wired;
 //!   scratch is (warm-up peak above the weights and the warm-up's own state +
-//!   [`analytic_scratch`]) × 1.25, its position-dependent terms at the capacity-limited depth.
+//!   `analytic_scratch`) × 1.25, its position-dependent terms at the capacity-limited depth.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

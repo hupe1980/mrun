@@ -133,7 +133,7 @@ impl Tokenizer {
     }
 
     /// Like [`Self::encode_with_offsets`], through the segment memo: pieces of `text` that begin
-    /// at a [`TURN_START`] are looked up, and only new ones are encoded (FR-046). The result
+    /// at a turn-start marker are looked up, and only new ones are encoded. The result
     /// equals the fresh encoding.
     pub fn encode_memoized(&self, text: &str) -> Result<(Vec<u32>, Vec<Span>), TokenizerError> {
         if !self.splits() {

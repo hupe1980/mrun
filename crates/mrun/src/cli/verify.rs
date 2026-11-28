@@ -7,7 +7,7 @@ use crate::hub::{self, Ctx, Paths, verify};
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct VerifyArgs {
-    /// Alias or repo id (org/name[@revision]) of a pulled model.
+    /// Alias or repo id (org/name or org/name@revision) of a pulled model.
     pub model: String,
 }
 

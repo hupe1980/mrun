@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct ShowArgs {
-    /// Alias or repo id (org/name[@revision]) of a pulled model.
+    /// Alias or repo id (org/name or org/name@revision) of a pulled model.
     pub model: String,
     /// Print JSON: the manifest, status, memory and fit.
     #[arg(long)]

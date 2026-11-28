@@ -46,7 +46,7 @@ impl<'a> ImageSource<'a> {
     }
 }
 
-/// Stands for an image in decoded text until [`attach_images`] places it.
+/// Placeholder for an image until decoding attaches the image data.
 pub const IMAGE_MARK: char = '\u{E003}';
 
 thread_local! {
