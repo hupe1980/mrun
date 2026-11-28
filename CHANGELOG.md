@@ -22,7 +22,7 @@ All notable changes to mrun are documented here. The format follows
 
 ### Changed
 
-- Updated nuvec to 0.16.0 and enabled f32 accumulation when a model requests precise softmax.
+- Updated nuvec to 0.16.0 and enabled f32 accumulation when a model requests precise softmax. The default Qwen3.6 model passed all 90 coding-task trials across Claude Code, Codex and OpenCode on the 48 GB M4 Pro.
 
 ## [0.8.0] - 2026-11-17
 

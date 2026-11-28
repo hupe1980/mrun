@@ -39,14 +39,17 @@ After `mrun cloud up`, `launch` and `connect` use the remote model's id and cont
 
 ## Client gate
 
-**mrun 0.8.0.** On a 48 GB M4 Pro, Claude Code 2.1.292, Codex 0.163.0 and OpenCode 2.0.25 ran ten coding tasks three times each. Cells show successes, the Wilson 95% interval and median duration. A lower bound of 0.8 qualifies a client.
+**mrun 0.9.0 on Qwen3.6-35B-A3B 4-bit.** On 28 November 2026, each client ran ten coding tasks three times on a 48 GB M4 Pro. The server used one lane, a 29 GiB budget and speculation off. Passing a trial requires a correct edit, a successful client exit and a completed request on the expected API.
 
-| Model | Claude Code | Codex | OpenCode |
-| --- | --- | --- | --- |
-| `qwen3.6` | 30/30 [0.89, 1.00], median 40.6 s | 29/30 [0.83, 0.99], 21.4 s | 30/30 [0.89, 1.00], 20.7 s |
-| `qwen3.5` (preview) | 27/30 [0.74, 0.97], 76.2 s | 26/30 [0.70, 0.95], 37.6 s | 28/30 [0.79, 0.98], 38.3 s |
+| Client | Passed | Wilson 95% interval |
+| --- | ---: | ---: |
+| Claude Code 2.1.311 | 30/30 | 0.886–1.000 |
+| Codex 0.163.0 | 30/30 | 0.886–1.000 |
+| OpenCode 2.3.0 | 30/30 | 0.886–1.000 |
 
-**nuvec 0.16.0 preview test, 27 November 2026.** Claude Code 2.1.311, Codex 0.163.0 and OpenCode 2.3.0 each completed one median-fix task on qwen3.5 (1/30 trials per client). The M4 Pro used one lane, an 11 GiB budget, speculation off and a 600-second timeout. The collector checks the edit, client exit, terminal event and wire API. [Manifest](../../qualification/2026-11-27/clients/manifest.json) · [Trial records](../../qualification/2026-11-27/clients/observations/trials.jsonl) · [Reproduction instructions](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#client-gate)
+A lower bound of 0.8 qualifies a client. [Manifest](../../qualification/2026-11-28/clients/manifest.json) · [Trial records](../../qualification/2026-11-28/clients/observations/trials.jsonl) · [Reproduction instructions](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#client-gate)
+
+**qwen3.5 preview.** With nuvec 0.16.0, each client passed one median-fix trial on the smaller model (1/30 per client). [Preview manifest](../../qualification/2026-11-27/clients/manifest.json) · [Preview trials](../../qualification/2026-11-27/clients/observations/trials.jsonl)
 
 ## Claude Code
 
