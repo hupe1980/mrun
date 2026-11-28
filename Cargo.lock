@@ -3637,7 +3637,7 @@ dependencies = [
 
 [[package]]
 name = "mrun"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3678,7 +3678,7 @@ dependencies = [
 
 [[package]]
 name = "mrun-engine"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "nuvec",
  "nuvec-kernels",
@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "mrun-runpod"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "axum",
  "reqwest",

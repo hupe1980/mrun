@@ -30,4 +30,4 @@ index_format = "elasticlunr_json"
 [extra]
 repo = "https://github.com/hupe1980/mrun"
 # The released minor version on the landing page; the release check compares it with Cargo.toml.
-release = "0.8"
+release = "0.9"

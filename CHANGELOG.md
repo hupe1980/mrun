@@ -6,6 +6,8 @@ All notable changes to mrun are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-28
+
 ### Added
 
 - `mrun bench inspect FILE|DIR [--json]` reports replay coverage before starting a server.
@@ -244,7 +246,8 @@ The first release.
 - One release archive for macOS 15 and later, a Homebrew formula, and three crates on
   crates.io.
 
-[Unreleased]: https://github.com/hupe1980/mrun/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/hupe1980/mrun/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/hupe1980/mrun/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hupe1980/mrun/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hupe1980/mrun/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hupe1980/mrun/compare/v0.5.0...v0.6.0
