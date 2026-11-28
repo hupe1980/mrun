@@ -26,7 +26,7 @@
     <div>
       <p class="eyebrow">Local inference for coding agents · Apple Silicon</p>
       <h1>Your agent's context,<br><span class="accent">computed once.</span></h1>
-      <p class="lead">mrun runs Qwen3.6, or Qwen3.5 on smaller Macs, and serves Claude Code, Codex and OpenCode. It reuses model state exactly across turns, subagents and tool calls, explains every cache miss, and stays inside a memory budget fixed at startup.</p>
+      <p class="lead">Run Claude Code, Codex or OpenCode against a model on your Mac. mrun reuses matching context across turns and shows which tokens it had to read again.</p>
       <div class="cta">
         <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
         <a class="button ghost" href="{{ config.extra.repo }}" rel="noopener">Star on GitHub</a>
@@ -50,31 +50,31 @@
 <section class="section">
   <div class="wrap">
     <h2 class="section-title">Built for the way agents work</h2>
-    <p class="section-lead">Coding agents resend tens of thousands of tokens of instructions, tool schemas and history on every turn. On a laptop, re-reading that context dominates the wait. mrun is designed around that loop.</p>
+    <p class="section-lead">A coding agent sends its instructions, tool schemas and conversation history on every turn. Long sessions spend much of their time reading the same tokens.</p>
     <div class="cards">
       <article class="card">
         <h3>Exact prefix cache</h3>
-        <p>The longest identical token prefix is reused across turns, subagents and edited history. Switching to a subagent moves the main conversation aside instead of throwing it away. Inside a tool loop the model's own reply is spliced back as the exact tokens it generated, so tool loops always hit.</p>
+        <p>Reuse matching tokens across turns, edits and tool calls. A cache hit produces the same output as recomputing with the same chunk plan.</p>
       </article>
       <article class="card">
         <h3>Every miss explained</h3>
-        <p>Each response reports cached and processed tokens. When reuse breaks, mrun names the cause (<code>new</code>, <code>diverged</code>, <code>evicted</code>, <code>gap</code>, <code>image</code>, <code>disabled</code>) and the message where the prompt changed, so you can fix it.</p>
+        <p>Each response counts cached and processed tokens. The session view shows where the prompt changed or why its cached state was unavailable.</p>
       </article>
       <article class="card">
         <h3>Predictable memory</h3>
-        <p>Weights, sequence state, cache and scratch are budgeted at startup against unified memory, or set by the context you need (<code>--context 64K</code>). Requests that cannot fit are refused up front with the numbers. Under memory pressure, mrun sheds cache first.</p>
+        <p>Weights, cache and scratch share one budget. If a request cannot fit, mrun reports how much memory it needs.</p>
       </article>
       <article class="card">
-        <h3>Side requests run beside</h3>
-        <p>Titles, summaries and subagents run beside the main turn, up to four at once in one shared pass, each bit-identical to running alone. Cancellation is checked after every layer and token, and finished prompt chunks are kept for the retry.</p>
+        <h3>Parallel requests</h3>
+        <p>Up to four requests can decode together, so a short title or summary can stream while a longer prompt is being read.</p>
       </article>
       <article class="card">
         <h3>Three APIs, one binary</h3>
-        <p>OpenAI Chat Completions, Anthropic Messages and OpenAI Responses with streaming, tool calls and structured output — the protocols Claude Code, Codex and OpenCode actually speak.</p>
+        <p>Serve OpenAI Chat Completions, Anthropic Messages and OpenAI Responses at one local address.</p>
       </article>
       <article class="card">
         <h3>Private by default</h3>
-        <p>Loopback only, no telemetry, no prompt logging, offline after <code>mrun pull</code> unless a chat tool you allow reads the web. A model too big for your Mac can run across your Macs or on a rented GPU: opt-in, and the window says where prompts go. Tools in mrun's own chats run sandboxed.</p>
+        <p>Local inference works offline after <code>mrun pull</code>. Running a model across Macs or on a rented GPU requires opting in.</p>
       </article>
     </div>
   </div>
@@ -83,7 +83,7 @@
 <section class="section alt">
   <div class="wrap">
     <h2 class="section-title">See what the cache does</h2>
-    <p class="section-lead"><code>mrun ui</code> opens a window and a menu bar item: the memory budget, every request's reuse and why any part was recomputed, each agent session's requests, a chat that reads files and images and uses tools (a folder, web search, a browser; sandboxed, each call asked first), models that fit your Mac or your pool, and one-click agent setup.</p>
+    <p class="section-lead">Open <code>mrun ui</code> to see live requests, inspect a cache miss or choose a model that fits.</p>
     {%- set shots = [
       ["now.png", "Now: the memory budget, a prompt being read, and the reuse of recent requests"],
       ["chat.png", "Chat: each reply's reuse, time to first token and speed"],
@@ -108,13 +108,9 @@
     <div>
       <h2 class="section-title">How it works</h2>
       <ol class="steps">
-        <li><strong>Your agent sends the whole conversation</strong> over one of three standard APIs.</li>
-        <li><strong>mrun renders and tokenizes it</strong> with the model's own chat template.</li>
-        <li><strong>The prefix cache finds the longest identical token prefix</strong> and moves its state back in — or simply continues the live conversation.</li>
-        <li><strong>Only the new tokens are processed</strong> on the Apple GPU, with nuvec's Metal kernels, in chunks that can be interrupted.</li>
-        <li><strong>Side requests run beside it</strong>: up to four requests decode in one pass, a title streaming while the main turn reads its prompt.</li>
-        <li><strong>Replies decode several tokens per pass</strong>: a small DFlash drafter, or the prompt itself, proposes the next tokens; one pass checks them and keeps only what the model would have written.</li>
-        <li><strong>Tokens stream back</strong> with exact usage numbers and a cache report.</li>
+        <li>Your agent sends its conversation to mrun on localhost.</li>
+        <li>mrun tokenizes the prompt and finds the longest matching cached prefix.</li>
+        <li>The GPU processes the remaining tokens and streams the reply with usage and reuse counts.</li>
       </ol>
       <a class="link-arrow" href="{{ get_url(path='@/docs/how-it-works.md') }}">Read the design overview</a>
     </div>
@@ -144,7 +140,7 @@
 
 <section class="section">
   <div class="wrap">
-    <h2 class="section-title">Honest numbers only</h2>
+    <h2 class="section-title">Compare session latency</h2>
     <p class="section-lead"><code>mrun bench</code> replays real agent sessions against mrun and other local servers with their prompt caches enabled. Results are published with dates, settings and every losing cell.</p>
     <a class="link-arrow" href="{{ get_url(path='@/docs/benchmarks.md') }}">How we benchmark</a>
   </div>
@@ -152,10 +148,10 @@
 
 <section class="section">
   <div class="wrap final-cta">
-    <h2>Run your coding agent locally, without the wait.</h2>
+    <h2>Run your agent on your Mac.</h2>
     <div class="cta">
       <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Read the docs</a>
-      <a class="button ghost" href="{{ get_url(path='@/docs/roadmap.md') }}">See the roadmap</a>
+      <a class="button ghost" href="{{ get_url(path='@/docs/models.md') }}">Find a model</a>
     </div>
   </div>
 </section>

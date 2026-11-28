@@ -64,7 +64,7 @@ pub fn groups(records: &[TraceRecord]) -> Vec<Vec<usize>> {
     let mut out: Vec<Vec<usize>> = Vec::new();
     for (i, record) in records.iter().enumerate() {
         let joins = record.class == TurnClass::Auxiliary
-            && record.offset_ms.is_some()
+            && record.replay_delay().is_some()
             && out
                 .last()
                 .and_then(|group| group.first())
@@ -226,7 +226,7 @@ async fn session(
             let delay = if i == group[0] {
                 Duration::ZERO
             } else {
-                Duration::from_secs_f64(record.offset_ms.unwrap_or(0.0).max(0.0) / 1000.0)
+                record.replay_delay().unwrap_or_default()
             };
             timed(ctx, system, api, record, delay)
         });

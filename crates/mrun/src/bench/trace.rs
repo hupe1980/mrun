@@ -13,7 +13,7 @@ use std::path::Path;
 
 /// One replayed request.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct TraceRecord {
+pub struct TraceRecord<B = Value> {
     /// `chat`, `messages` or `responses`.
     pub api: String,
     pub conversation: String,
@@ -29,7 +29,7 @@ pub struct TraceRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset_ms: Option<f64>,
     /// The request exactly as the client sent it (redacted).
-    pub body: Value,
+    pub body: B,
     /// Expected prompt tokens for the truncation check; 0 when unknown.
     #[serde(default)]
     pub prompt_tokens: u32,
@@ -38,6 +38,17 @@ pub struct TraceRecord {
     /// `x-claude-code-prev-tool-durations` when recorded; kept, never replayed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_gaps: Option<String>,
+}
+
+impl<B> TraceRecord<B> {
+    /// A recorded offset that can actually be replayed as a delay.
+    pub fn replay_delay(&self) -> Option<std::time::Duration> {
+        let ms = self.offset_ms?;
+        if ms < 0.0 {
+            return None;
+        }
+        std::time::Duration::try_from_secs_f64(ms / 1000.0).ok()
+    }
 }
 
 fn other() -> String {
@@ -118,20 +129,63 @@ pub fn parse_api(name: &str) -> Option<ApiKind> {
     }
 }
 
+/// Visit one complete record at a time. Inspection skips materializing the request body.
+pub(super) fn visit<B: serde::de::DeserializeOwned>(
+    path: &Path,
+    line_limit: u64,
+    mut consume: impl FnMut(TraceRecord<B>) -> Result<(), String>,
+) -> Result<usize, String> {
+    use std::io::{BufRead, BufReader, Read};
+    let error = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut reader = BufReader::new(std::fs::File::open(path).map_err(error)?);
+    let mut line = String::new();
+    let mut records = 0;
+    for n in 1_usize.. {
+        line.clear();
+        let size = (&mut reader)
+            .take(line_limit.saturating_add(1))
+            .read_line(&mut line)
+            .map_err(error)?;
+        if size == 0 {
+            break;
+        }
+        if size as u64 > line_limit {
+            return Err(format!(
+                "{}:{n}: trace record exceeds {line_limit} bytes",
+                path.display()
+            ));
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: TraceRecord<B> = serde_json::from_str(&line).map_err(|e| {
+            // Serde errors can quote raw field values from a private recording.
+            let problem = if e.is_data() {
+                "invalid trace fields"
+            } else {
+                "invalid JSON"
+            };
+            format!("{}:{n}:{}: {problem}", path.display(), e.column())
+        })?;
+        if parse_api(&record.api).is_none() {
+            return Err(format!(
+                "{}:{n}: expected chat, messages or responses as the API",
+                path.display()
+            ));
+        }
+        consume(record)?;
+        records += 1;
+    }
+    Ok(records)
+}
+
 pub fn load(path: &Path) -> Result<Vec<TraceRecord>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    text.lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(i, line)| {
-            let record: TraceRecord = serde_json::from_str(line)
-                .map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?;
-            parse_api(&record.api).ok_or_else(|| {
-                format!("{}:{}: unknown api '{}'", path.display(), i + 1, record.api)
-            })?;
-            Ok(record)
-        })
-        .collect()
+    let mut rows = Vec::new();
+    visit(path, u64::MAX, |row| {
+        rows.push(row);
+        Ok(())
+    })?;
+    Ok(rows)
 }
 
 /// A request's messages as API content (005 FR-017): role, visible text and tool calls as JSON,

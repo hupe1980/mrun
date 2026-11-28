@@ -14,6 +14,8 @@
 
 #![cfg(feature = "engine")]
 
+#[path = "common/qualification.rs"]
+mod qualification;
 #[path = "fixtures/support.rs"]
 mod support;
 
@@ -144,6 +146,8 @@ struct Bench {
     pending: Vec<(Served, String)>,
     store: PrefixStore,
     checked: usize,
+    differences: u64,
+    reused: u64,
     /// Resume position of the last request.
     resume: u32,
     /// The last checked request, for the negative control.
@@ -167,6 +171,8 @@ impl Bench {
             fresh,
             store: PrefixStore::new(CacheMode::Cached),
             checked: 0,
+            differences: 0,
+            reused: 0,
             resume: 0,
             last: None,
             tokenizer,
@@ -246,89 +252,111 @@ impl Bench {
         }
         self.store.clear(&mut self.engine);
         for (served, what) in std::mem::take(&mut self.pending) {
-            if oracle(&mut self.engine.inner, &served, &what) {
+            if let Some(differences) =
+                support::oracle_differences(&mut self.engine.inner, &served, &what)
+            {
                 self.checked += 1;
+                self.reused += u64::from(served.resume);
+                self.differences += differences;
             }
         }
     }
 }
 
-/// A downloaded model on Metal, with its own tokenizer; `None` (skipped) when absent, unless
-/// `MRUN_REQUIRE_MODELS=1`, where a missing model fails the test instead of passing silently.
-fn real_model(repo: &str) -> Option<Bench> {
-    let Some(dir) = support::hf_snapshot(repo) else {
-        assert!(
-            std::env::var("MRUN_REQUIRE_MODELS").as_deref() != Ok("1"),
-            "{repo} is not downloaded and MRUN_REQUIRE_MODELS=1"
-        );
-        return None;
+/// Exercise a pulled alias in qualification mode. Ordinary ignored tests also accept HF fixtures.
+fn real_cases(alias: &str, repo: &str, attention: bool) {
+    let output = qualification::Output::from_env().unwrap();
+    let required = output.is_some() || std::env::var("MRUN_REQUIRE_MODELS").as_deref() == Ok("1");
+    let name = if output.is_some() {
+        Some(alias.to_string())
+    } else if attention {
+        support::qwen3_tokenizer_path()
+            .and_then(|path| path.parent().map(|d| d.to_string_lossy().into_owned()))
+    } else {
+        support::hf_snapshot(repo).map(|p| p.to_string_lossy().into_owned())
     };
-    let tokenizer =
-        mrun::chat::tokenizer::Tokenizer::from_file(&dir.join("tokenizer.json")).ok()?;
+    let Some(name) = name else {
+        assert!(!required, "{repo}: required model is missing");
+        eprintln!("skipped: {repo} is not available");
+        return;
+    };
+    let model = mrun::cli::model::open(&name).unwrap_or_else(|e| {
+        if let Some(out) = &output {
+            out.unavailable("same-schedule", e.code == mrun::errors::Code::ModelNotFound)
+                .unwrap();
+        }
+        panic!("{repo}: {e}");
+    });
+    let mut identity = qualification::Build::current()
+        .unwrap()
+        .identity(&model.identity.value, &suite_digest());
     let engine = NuvecEngine::load(
-        &dir,
+        &model.dir,
         mrun_engine::LoadOptions {
-            identity: repo.into(),
-            ..mrun_engine::LoadOptions::default()
+            identity: model.identity.value.clone(),
+            lanes: Some(1),
+            no_vision: true,
+            overrides: mrun::cli::model::overrides(qualification::budget_limit().unwrap(), None),
+            ..Default::default()
         },
     )
-    .unwrap();
-    Some(Bench::with_tokenizer(engine, None, tokenizer))
+    .unwrap_or_else(|e| {
+        if let Some(out) = &output {
+            out.unavailable("same-schedule", false).unwrap();
+        }
+        panic!("{repo}: {e}");
+    });
+    identity.insert("budget_bytes".into(), engine.budget().budget.to_string());
+    let tokenizer = (*model.tokenizer).clone();
+    let mut bench = Bench::with_tokenizer(engine, None, tokenizer);
+    let expected = if attention {
+        attention_cases(&mut bench, 151_000);
+        21
+    } else {
+        hybrid_cases(&mut bench, 150_000);
+        10
+    };
+    bench.finish();
+    assert_eq!(bench.checked, expected, "every planned case must execute");
+    if let Some(output) = output {
+        output.measured("same-schedule", &identity, serde_json::json!({
+            "cases": bench.checked, "exercised_tokens": bench.reused, "differences": bench.differences
+        })).unwrap();
+    }
+    assert!(bench.reused > 0, "no reused positions exercised");
+    assert_eq!(
+        bench.differences, 0,
+        "positions differing from exact recomputation"
+    );
 }
 
-/// Qwen3.5-9B-4bit (hybrid) on Metal (macOS, downloaded; `--ignored`).
+fn suite_digest() -> String {
+    qualification::sha256(&[
+        include_bytes!("prefix_equality.rs"),
+        include_bytes!("fixtures/support.rs"),
+    ])
+}
+
 #[test]
-#[ignore = "needs Qwen3.5-9B-4bit in the Hugging Face cache and Metal"]
+#[ignore = "needs Qwen3.5-9B-4bit and Metal"]
 fn cache_hits_are_bit_identical_to_recomputation_on_qwen3_5() {
-    let Some(mut b) = real_model("mlx-community/Qwen3.5-9B-4bit") else {
-        eprintln!("skipped: Qwen3.5-9B-4bit not downloaded");
-        return;
-    };
-    hybrid_cases(&mut b, 150_000);
-    b.finish();
-    assert_eq!(b.checked, 10, "every served request was checked");
+    real_cases("qwen3.5", "mlx-community/Qwen3.5-9B-4bit", false);
 }
 
-/// Qwen3.6-35B-A3B-4bit (hybrid MoE) on Metal (macOS, downloaded; `--ignored`).
 #[test]
-#[ignore = "needs Qwen3.6-35B-A3B-4bit in the Hugging Face cache and Metal"]
+#[ignore = "needs Qwen3.6-35B-A3B-4bit and Metal"]
 fn cache_hits_are_bit_identical_to_recomputation_on_qwen3_6() {
-    let Some(mut b) = real_model("mlx-community/Qwen3.6-35B-A3B-4bit") else {
-        eprintln!("skipped: Qwen3.6-35B-A3B-4bit not downloaded");
-        return;
-    };
-    hybrid_cases(&mut b, 150_000);
-    b.finish();
-    assert_eq!(b.checked, 10, "every served request was checked");
+    real_cases("qwen3.6", "mlx-community/Qwen3.6-35B-A3B-4bit", false);
 }
 
-/// Qwen3-8B-4bit on Metal (macOS, downloaded; `--ignored`).
 #[test]
-#[ignore = "needs Qwen3-8B-4bit in the Hugging Face cache and Metal"]
+#[ignore = "needs Qwen3-8B-4bit and Metal"]
 fn cache_hits_are_bit_identical_to_recomputation_on_qwen3_8b() {
-    let Some(tokenizer) = support::qwen3_tokenizer() else {
-        return;
-    };
-    let dir = support::qwen3_tokenizer_path()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let load = || {
-        NuvecEngine::load(
-            &dir,
-            mrun_engine::LoadOptions {
-                identity: "qwen3-8b".into(),
-                ..mrun_engine::LoadOptions::default()
-            },
-        )
-        .unwrap()
-    };
-    let mut b = Bench::with_tokenizer(load(), None, tokenizer);
-    // Ordinary (non-special) ids of the Qwen3 vocabulary.
-    attention_cases(&mut b, 151_000);
-    b.finish();
-    assert_eq!(b.checked, 21, "every served request was checked");
+    real_cases(
+        "mlx-community/Qwen3-8B-4bit",
+        "mlx-community/Qwen3-8B-4bit",
+        true,
+    );
 }
 
 /// Appends, switches, interleaving, a retry, an edit inside a chunk, a rewind, a cancel and its

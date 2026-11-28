@@ -62,6 +62,11 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
       - name: Tests
         run: cargo test --locked --workspace --no-default-features
+      - name: Offline qualification and client grader
+        run: |
+          python3 -m unittest discover -s tests/qualification -v
+          python3 -m unittest discover -s tests/client_gate -v
+          python3 scripts/client_gate.py --self-test
       # The formula renders one archive with its checksum (Ruby is on the image).
       - name: Release tooling tests
         run: scripts/release/test.sh

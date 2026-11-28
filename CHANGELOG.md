@@ -6,6 +6,21 @@ All notable changes to mrun are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `mrun bench inspect FILE|DIR [--json]` reports replay coverage before starting a server.
+- Maintainers can freeze a runtime qualification manifest, resume real-client trials and reproduce a report from local evidence.
+
+### Fixed
+
+- The coding-task grader now rejects timeouts and failed clients even when the file edit is correct.
+- Trace replay skips invalid arrival delays when scheduling concurrent requests.
+- Documentation navigation and search are accessible on narrow screens.
+
+### Changed
+
+- Updated nuvec to 0.16.0 and enabled f32 accumulation when a model requests precise softmax.
+
 ## [0.8.0] - 2026-11-17
 
 ### Added

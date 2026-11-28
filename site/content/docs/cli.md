@@ -125,7 +125,7 @@ refused with E040 before anything is pulled or started. See [Clients](@/docs/cli
 | `mrun ls` | `--json`, with each model's `fit` (`fits`, `tight`, `wont_fit`), `verdict` and `recommended`; `--budget-gib` shows the verdicts for a smaller budget; `--context <TOKENS>` the memory each model needs for that context (rows carry `memory: {fixed, per_token}` and `budget`); `--port <PORT>` the server whose model is marked `serving` (8484, `MRUN_PORT`); `--all` also lists aliases not pulled |
 | `mrun show <MODEL>`, `mrun verify <MODEL>` | `MODEL` is an alias or `org/name[@revision]` of a pulled model |
 | `mrun rm <MODEL>` | `-y, --yes` removes without asking. Removing the model the running server serves needs its own confirmation. The Hugging Face cache is not touched |
-| `mrun bench` | `--suite`, `--trace`, `--system`, `--compare`, `--reps`, `--out`; `bench trace` turns a recording into a trace; see [Benchmarks](@/docs/benchmarks.md) |
+| `mrun bench` | `--suite`, `--trace`, `--system`, `--compare`, `--reps`, `--out`. `bench trace` converts a recording and `bench inspect` summarizes trace coverage. See [Benchmarks](@/docs/benchmarks.md) |
 | `mrun ui` | `--browser` opens it in the default browser; `--background` shows only the menu bar item (used by Open at Login); `--port <PORT>` the window's loopback port (8485, `MRUN_UI_PORT`; the next free one when taken); `--server-port <PORT>` the server it shows and starts (8484, `MRUN_PORT`). A second `mrun ui` brings the open window forward |
 | `mrun config path` | The config file mrun reads and whether it exists; works when the file does not parse |
 | `mrun config show` | `--json`. Every setting with its value and source (`default`, `file:<line>`, `env MRUN_*`), as valid TOML |

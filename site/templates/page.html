@@ -36,20 +36,20 @@
       <input id="search" type="search" placeholder="Search docs…" autocomplete="off">
     </label>
     <ul id="search-results" class="search-results" hidden></ul>
-    <nav>
-      <ul>
-        {%- for p in docs.pages %}
-        <li><a href="{{ p.permalink }}"{% if p.permalink == page.permalink %} aria-current="page"{% endif %}>{{ p.title }}</a></li>
-        {%- endfor %}
-      </ul>
-    </nav>
+    <details class="docs-menu" open>
+      <summary>Documentation menu</summary>
+      <nav>
+        <ul>
+          {%- for p in docs.pages %}
+          <li><a href="{{ p.permalink }}"{% if p.permalink == page.permalink %} aria-current="page"{% endif %}>{{ p.title }}</a></li>
+          {%- endfor %}
+        </ul>
+      </nav>
+    </details>
   </aside>
   <article class="prose">
     <p class="breadcrumbs"><a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a> / {{ page.title }}</p>
     <h1>{{ page.title }}</h1>
-    {%- if config.extra.status and page.extra.planned | default(value=true) %}
-    <p class="notice" role="note">{{ config.extra.status }}</p>
-    {%- endif %}
     {%- if page.toc and page.toc | length > 1 %}
     <nav class="toc" aria-label="On this page">
       <p>On this page</p>

@@ -7,9 +7,43 @@ weight = 100
 `mrun bench` measures fast responses deep into agent sessions, for mrun and other servers on the
 same Mac. Comparisons report every cell, including the ones mrun loses.
 
+## Inspect a trace before replay
+
+From the source checkout, count sessions and requests before choosing a replay workload. Inspection runs offline and skips request bodies. Limits are 8,192 files, 65,536 sessions per file and 128 MiB per line.
+
+```sh
+cargo build --locked -p mrun --no-default-features
+./target/debug/mrun bench inspect crates/mrun/bench/traces/
+./target/debug/mrun bench inspect crates/mrun/bench/traces/ --json
+```
+
+| Public corpus inspected 27 November 2026 | Sessions | Requests | Deepest recorded prompt | Auxiliary requests with an arrival offset |
+| --- | ---: | ---: | ---: | ---: |
+| Codex | 4 | 67 | 26,385 tokens | 0 |
+| OpenCode | 4 | 64 | 24,747 tokens | 0 |
+
+All 131 requests are main turns. The recordings cover serial sessions. A trace without recorded prompt lengths has an unknown maximum.
+
 ## Measured results
 
-M4 Pro, 48 GB, macOS 26.
+**Greedy agreement, 27 November 2026.** On the 48 GB M4 Pro (macOS 27.2.1), nuvec 0.16.0 matched 0.14.0 on 2,706 of 2,720 predictions (99.49%) for the 4-bit qwen3.5 preview. Both builds followed the same reference tokens on 11 prompts. All 14 differences were near ties. [Coding-task results](@/docs/clients.md#client-gate)
+
+| Candidate check | qwen3.5 preview | qwen3.6 |
+| --- | --- | --- |
+| Same-schedule cache | 10 cases, 7,329 reused tokens, zero differences | Unmeasured |
+| DFlash vs plain decoding | 4 cases, 344 accepted draft tokens, zero differences | Unmeasured |
+| Prompt lookup vs plain decoding | 4 cases, 132 accepted draft tokens, zero differences | Unmeasured |
+
+The qwen3.6 checks require a 24 GiB budget. The available budget was 18.96–19.44 GiB, so those checks did not run. Reproduce the report from the source checkout. [Frozen manifest](../../qualification/2026-11-27/manifest.json) · [40 sanitized trial records](../../qualification/2026-11-27/observations/trials.jsonl)
+
+```sh
+python3 scripts/qualify.py report \
+  --manifest site/static/qualification/2026-11-27/manifest.json \
+  --observations site/static/qualification/2026-11-27/observations \
+  --out benchmark-results/2026-11-27
+```
+
+**Reference measurements.** The results below used a 48 GB M4 Pro running macOS 26.
 
 **Parity with mlx-lm 0.32.0.** Greedy output on 22 prompts up to 8K tokens (256 tokens each),
 Qwen3.5-9B on nuvec 0.12.0: 9 of 22 identical or parted at an exact tie; 13 part after 41–227
@@ -89,9 +123,7 @@ spliced back into the next prompt).
 
 ## Contributed results
 
-Results from other Macs are listed here by contributor, chip and memory; see
-[Hardware reports](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#hardware-reports).
-None are listed.
+To share measurements from your Mac, include the chip, memory, model and benchmark settings. [Hardware report instructions](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#hardware-reports)
 
 ## Suites
 
@@ -104,7 +136,9 @@ None are listed.
 Free memory, swap, power source, Low Power Mode and thermal state are recorded before each server
 runs.
 
-Agent traces are not bundled. The agent suite needs `--trace <FILE|DIR>` (a `.jsonl` trace or a
+The source repository includes eight recorded conversations in two files. They are excluded from the binary and crate archive. [Replay inputs and attribution](https://github.com/hupe1980/mrun/tree/main/crates/mrun/bench/traces)
+
+The agent suite needs `--trace <FILE|DIR>` (a `.jsonl` trace or a
 directory of them, repeatable); `--suite all` without one skips it and says so in the report. See
 [Your own traces](#your-own-traces).
 
@@ -144,10 +178,10 @@ cache reset. Unverified profiles are reported but kept out of the headline summa
 | Profile | Default URL | APIs | Note |
 | --- | --- | --- | --- |
 | `mrun` | `http://127.0.0.1:8484` | Chat, Messages, Responses | — |
-| `llama.cpp` | `http://127.0.0.1:9931` | Chat | Prompt-cache reuse on, one slot, GGUF weights |
+| `llama.cpp` | `http://127.0.0.1:9931` | Chat, Messages, Responses | One slot, GGUF weights |
 | `ollama` | `http://127.0.0.1:11434` | Chat, Messages, Responses | — |
 | `mlx-lm` | `http://127.0.0.1:8080` | Chat | Synthetic suite only |
-| `omlx` | `http://127.0.0.1:8000` | Chat, Messages | — |
+| `omlx` | `http://127.0.0.1:8000` | Chat, Messages, Responses | RAM and SSD cache |
 | `rapid-mlx` | `http://127.0.0.1:8000` | Chat, Messages | **Unverified**; agent suite over Messages |
 | `splash` | `http://127.0.0.1:8000` | Chat | **Unverified**. Runs once with its default 8-bit KV (labeled lossy) and once with bf16 KV |
 

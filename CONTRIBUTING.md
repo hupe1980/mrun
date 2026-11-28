@@ -34,24 +34,40 @@ Run the transport checks on a CPU pod first (`mrun cloud up --cpu --model stub`,
 
 ## Client gate
 
-The client gate checks that Claude Code, Codex and OpenCode complete real
-tasks through `mrun launch`. It needs a Mac with the Metal build, the three clients on `PATH` and
-the model pulled:
+From the repository root, reproduce the example qualification report using only Python's standard library.
 
 ```sh
-cargo build --release
-python3 scripts/client_gate.py --self-test         # checks the Wilson bound, no clients needed
-python3 scripts/client_gate.py --model qwen3.6     # 10 tasks × 3 runs × 3 clients, a few hours
-python3 scripts/client_gate.py --model qwen3.5 --clients codex --runs 1 --tasks 01,09
+python3 scripts/qualify.py report --manifest tests/qualification/manifest.json \
+  --observations tests/qualification/observations --out benchmark-results/example
+cat benchmark-results/example/qualification.md
 ```
 
-[`scripts/client_gate.py`](scripts/client_gate.py) uses only the Python standard library. Each
-run copies a task from [`crates/mrun/tests/clients/tasks/`](crates/mrun/tests/clients/tasks/)
-into a fresh temporary git repository, starts the client non-interactively, and lets the task's
-`check.sh` decide pass or fail. It prints pass rates with Wilson 95 % intervals per client
-(release needs a lower bound ≥ 0.8), writes every run to `client-gate.jsonl` (`--out`) and keeps
-client logs in a temporary directory. A new task is a directory with `PROMPT.txt`, `check.sh`
-and its fixture files; `check.sh` must also fail when the agent edits files it was told not to.
+The example deliberately contains a cache mismatch. Its expected verdict is `blocked`. A successful render exits zero for every valid verdict. CI checking promotion should read the JSON `verdict` field. A short exploratory run on a Mac with Metal, a pulled model and the selected client installed takes this form.
+
+```sh
+cargo build --release --locked
+python3 scripts/client_gate.py --model qwen3.5 --clients codex --runs 1 --tasks 01,09 \
+  --out benchmark-results/client-smoke.jsonl
+```
+
+For a qualification claim, start a dedicated candidate server and capture the observed identity for each client before running any trials.
+
+```sh
+export MRUN="$PWD/target/release/mrun"
+"$MRUN" serve --model qwen3.6 --port 8484 --detach
+python3 scripts/client_gate.py --identity --clients codex --tasks 01,02,03,04,05,06,07,08,09,10
+```
+
+Freeze the ordered tasks, three trials per task, and one cell per client. Record hardware and settings under `environment` and use distinct executable hashes for baseline and candidate. Keep the collector, timeout and dedicated server fixed. The collector reads the loaded model ID. [Manifest schema and example](tests/qualification/)
+
+```sh
+python3 scripts/client_gate.py --manifest "$MANIFEST" --cell "$CELL" \
+  --observations "$OBSERVATIONS"
+python3 scripts/qualify.py report --manifest "$MANIFEST" --observations "$OBSERVATIONS" \
+  --out benchmark-results/physical
+```
+
+Use `--limit 1` to check the first trial. Rerunning resumes missing trials and retains failures. Each trial needs a clean client exit, a terminal success event, a request on the expected API and a passing fixture check. A timeout counts as a failure. Qualification requires at least ten tasks, three trials each and a Wilson 95% lower bound of 0.8 per client. Keep private logs and exploratory JSONL outside the observations directory. [Task fixtures and checkers](crates/mrun/tests/clients/tasks/)
 
 ## Hardware reports
 

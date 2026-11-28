@@ -3952,9 +3952,9 @@ dependencies = [
 
 [[package]]
 name = "nuvec"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbbfdb35e9b142fb634d5d206d4bf3c873bd4013ef4244839ef300d707548bd5"
+checksum = "f5adeeca4495abf7641966cc022b71185fafc9101f57e015a7ec3ec494dcffc5"
 dependencies = [
  "nuvec-compile",
  "nuvec-core",
@@ -3966,18 +3966,18 @@ dependencies = [
 
 [[package]]
 name = "nuvec-compile"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "046686a9f3c9997ed107f445dbaf194dd9ee0f3ed73a23a6c75128888c71199d"
+checksum = "a869d75830cd16250fc729e6dedef58f8cbe4a5fb43a19b7c22facf2e340950a"
 dependencies = [
  "nuvec-core",
 ]
 
 [[package]]
 name = "nuvec-core"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f4c592daa8e9837384297edeedb7c0b55baed4d79595fbcc71997d6f2a66253"
+checksum = "2797222994b3966626c411b35e5931ce9c29a3c7f31cdc783dc1608b94826ffe"
 dependencies = [
  "bytemuck",
  "half",
@@ -3988,9 +3988,9 @@ dependencies = [
 
 [[package]]
 name = "nuvec-cpu"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bef7198076c1c955dad99325aa6222a9556d2096cb2174c5b964e1fbb9c6f59"
+checksum = "65f1d79c30317bf8ee4c7e7b84e96de642d331f05601b7b51d1a84bea704c719"
 dependencies = [
  "faer",
  "gemm",
@@ -4000,9 +4000,9 @@ dependencies = [
 
 [[package]]
 name = "nuvec-distributed"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38165ed1c46b0b9f06ceba5aaafd724c21be7fa0b00fc6f56804f371c10395ce"
+checksum = "850763f35eed3cf6cd266beebfdf07c41f45e280ff8f20ceacf94ad883e33c6f"
 dependencies = [
  "chacha20poly1305",
  "half",
@@ -4014,9 +4014,9 @@ dependencies = [
 
 [[package]]
 name = "nuvec-gpu"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27889073fcf42e5b6fd59f9cdda2b9eb641e538a17d77df9010a32c3b38bd1e9"
+checksum = "1d229ffc768141966ff0a6eb4aedfbd787d8439cebc59f0fe0bd578b36d2dcea"
 dependencies = [
  "block2",
  "dispatch2",
@@ -4029,24 +4029,24 @@ dependencies = [
 
 [[package]]
 name = "nuvec-io"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "012684bcf10a56bdc5f3dbc8b2b457997204005ace65584325b7eec89aafdac2"
+checksum = "1beee9eaef3be593753a50bcaaa8e71f1b6b211f0cc39bc7199391bbe034d2ff"
 dependencies = [
  "nuvec-core",
 ]
 
 [[package]]
 name = "nuvec-kernels"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "beb53da206aaf8173f16637ee1521b9a61cdc6708e91c3e247f89cf2ae9a870a"
+checksum = "f5c027cd8c6584c8d70a3fc3c7e3e98ef4c4c1645d818f40de7869f5fa4fa61b"
 
 [[package]]
 name = "nuvec-macros"
-version = "0.14.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2a5d7f8fc211be8182088e3e3ac0c48f1c64e76b680a91f474a768dcb6483e8"
+checksum = "310ce9ec0439481ed656ffd81a3f29e5d507ea6a6523e640d82031a608fe99b2"
 dependencies = [
  "proc-macro2",
  "quote",
