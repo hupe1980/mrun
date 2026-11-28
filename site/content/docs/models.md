@@ -18,10 +18,7 @@ Each alias is pinned to a Hugging Face revision with the hash of every file `pul
 [Memory](@/docs/memory.md#the-budget)). `mrun ls` shows both aliases with the context each gets on
 your Mac; `serve`, `run` and `launch` use the default when no model is named.
 
-**`qwen3.5` is a preview.** It completes 26–28 of 30 [client gate](@/docs/clients.md#client-gate)
-runs per client (`qwen3.6`: 29–30). Its failures are sessions where the model gets stuck (loops,
-runaway reasoning), not server errors. `mrun ls` marks it `preview`, and `mrun show`, `launch` and
-`doctor` say so. Expect it to handle short, well-defined edits.
+**`qwen3.5` is a preview.** It is best suited to short, well-defined edits. Longer tasks can loop or time out. [Client results](@/docs/clients.md#client-gate)
 
 Qwen3-8B is not the small alias: its 40,960-token window barely holds Claude Code's system prompt
 and tools, and its state costs 144 KiB per token. Qwen3.5-9B has a 262K window at about 32 KiB per

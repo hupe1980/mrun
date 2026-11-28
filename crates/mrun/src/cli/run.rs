@@ -57,8 +57,8 @@ pub struct RunArgs {
     /// Let models that support it think before answering.
     #[arg(long)]
     pub think: bool,
-    /// Lower the memory budget to this many GiB [default: the GPU's recommended working set,
-    /// at most physical memory − 2 GiB]; it cannot raise it.
+    /// Cap the automatic memory budget in GiB. The default accounts for the GPU working set,
+    /// physical memory and memory available at startup.
     #[arg(long, env = "MRUN_BUDGET_GIB", value_parser = crate::cli::model::parse_budget_gib)]
     pub budget_gib: Option<u64>,
     /// Memory for this many tokens of context (`64K`), as for `serve`.

@@ -52,8 +52,8 @@ pub struct ServeArgs {
     #[arg(long, env = "MRUN_QUEUE_WAIT_S", default_value_t = DEFAULT_QUEUE_WAIT_S,
         value_parser = clap::value_parser!(u64).range(1..))]
     pub queue_wait_s: u64,
-    /// Lower the memory budget to this many GiB [default: the GPU's recommended working set,
-    /// at most physical memory − 2 GiB]; it cannot raise it.
+    /// Cap the automatic memory budget in GiB. The default accounts for the GPU working set,
+    /// physical memory and memory available at startup.
     #[arg(long, env = "MRUN_BUDGET_GIB", value_parser = crate::cli::model::parse_budget_gib)]
     pub budget_gib: Option<u64>,
     /// Memory for this many tokens of context (`64K`): the budget is what they need, the rest
