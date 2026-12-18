@@ -26,8 +26,8 @@
   <div class="wrap hero-grid">
     <div>
       <p class="eyebrow">Apple Silicon · macOS 15+ · 16 GB or more</p>
-      <h1>Local models for<br><span class="accent">coding agents.</span></h1>
-      <p class="lead">mrun connects Claude Code, Codex and OpenCode to models on your Mac. Check what fits in memory and see how much of each prompt your agent reuses.</p>
+      <h1>Local AI for chat <span class="accent">and coding agents.</span></h1>
+      <p class="lead">Chat with a local model in the Mac app or terminal. Connect Claude Code, Codex and OpenCode to the same model and see which prompt tokens mrun reuses.</p>
       <div class="cta">
         <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
         <a class="button ghost" href="{{ config.extra.repo }}" rel="noopener">View on GitHub</a>
@@ -40,7 +40,8 @@
 <span class="c-dim">mlx-community/Qwen3.6-35B-A3B-4bit · 20.4 GB · Apache-2.0</span>
 <span class="c-ok">✓</span> fits this machine: up to 262,144 tokens of context
 <span class="c-prompt">$</span> mrun serve --detach
-<span class="c-ok">✓</span> serving on http://127.0.0.1:8484
+<span class="c-prompt">$</span> mrun run --prompt "What does git diff show?"
+<span class="c-dim">Unstaged changes to tracked files.</span>
 <span class="c-prompt">$</span> mrun launch claude-code
 <span class="c-dim">turn 12 · 41,203 cached · 618 processed</span></code></pre>
       <figcaption class="c-dim">Example on a 48 GB Mac. Available context varies.</figcaption>
@@ -149,7 +150,7 @@
 
 <section class="section">
   <div class="wrap final-cta">
-    <h2>Run your agent on your Mac.</h2>
+    <h2>Start with a model that fits your Mac.</h2>
     <div class="cta">
       <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Read the docs</a>
       <a class="button ghost" href="{{ get_url(path='@/docs/models.md') }}">Find a model</a>

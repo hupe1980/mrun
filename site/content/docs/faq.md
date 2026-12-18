@@ -8,6 +8,11 @@ weight = 120
 
 `brew install hupe1980/tap/mrun`, or `cargo install mrun` ([Getting started](@/docs/getting-started.md)).
 
+## Can I chat without a coding agent?
+
+Yes. Open `mrun ui` and choose [Chat](@/docs/ui.md#chat), or run `mrun run` in the
+terminal. After downloading a model, you can chat locally without an API key.
+
 ## How is mrun different from Ollama, LM Studio, llama.cpp or other MLX servers?
 
 mrun serves Chat Completions, Anthropic Messages and Responses on one local port.

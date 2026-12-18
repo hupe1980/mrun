@@ -1,8 +1,8 @@
 # mrun
 
-mrun runs coding models on Apple Silicon and serves Claude Code, Codex and OpenCode on localhost.
-It reuses matching prompt tokens across turns and tool calls, reports where reuse stopped, and
-checks each request against the memory available at startup.
+mrun runs local AI models on Apple Silicon for chat and coding agents.
+Chat in the Mac app or terminal, or connect Claude Code, Codex and OpenCode to the same model.
+mrun shows what fits in memory and which prompt tokens it reused.
 
 [![The mrun window: memory budget, live requests and how much of each prompt was reused](site/static/screenshots/now.png)](site/static/screenshots/now.png)
 

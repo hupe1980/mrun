@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/mrun"
-title = "mrun — Local AI server for coding agents on Apple Silicon"
-description = "Run Claude Code, Codex or OpenCode with local models on your Mac. Check memory fit, reuse prompt tokens and compare response times with mrun."
+title = "mrun — Local AI for chat and coding agents on Apple Silicon"
+description = "Chat with local models in the Mac app or terminal. Connect Claude Code, Codex and OpenCode to the same model on Apple Silicon with mrun."
 default_language = "en"
 compile_sass = true
 minify_html = true
