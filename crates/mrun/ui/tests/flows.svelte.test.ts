@@ -538,6 +538,24 @@ describe("launch readiness", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps a launch check across status polls and dismisses it on restart", async () => {
+    stubFetch({ "/app/agents": [agent("codex")], "/app/launch-check/codex": ready });
+    live.agents = null;
+    live.status = { model: { id: "custom" }, generation: "123", requests: [] } as any;
+    const { target, destroy } = render(Agents, { onError: () => {} });
+    await settle(16);
+    target.querySelector<HTMLButtonElement>('[aria-label="Check launch for Codex"]')!.click();
+    await settle(16);
+    expect(target.querySelector(".verdict .ready")).toBeTruthy();
+    live.status = { ...live.status!, queued: 1 };
+    await settle();
+    expect(target.querySelector(".verdict .ready")).toBeTruthy();
+    live.status = { ...live.status!, generation: "124" };
+    await settle();
+    expect(target.querySelector(".verdict")).toBeNull();
+    await destroy();
+  });
+
   it("discards a late reply when another client is selected and offers a retry", async () => {
     stubFetch({ "/app/agents": [agent("codex"), agent("opencode")] });
     live.agents = null;

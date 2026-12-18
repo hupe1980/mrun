@@ -76,13 +76,14 @@
   onDestroy(dismiss);
   // A result belongs to one destination, even when the row survives a server change.
   const identity = $derived(live.status?.model?.identity);
+  const generation = $derived(live.status?.generation);
   const serverReady = $derived(live.state !== "stopped" && live.state !== "loading" && live.state !== "failed");
   $effect(() => {
     void port;
     void modelId;
     void serverReady;
     void identity;
-    void live.status?.generation;
+    void generation;
     void live.reachable;
     dismiss();
   });
