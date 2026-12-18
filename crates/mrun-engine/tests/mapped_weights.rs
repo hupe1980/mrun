@@ -34,7 +34,7 @@ fn allocated_after_load(dir: &Path) -> u64 {
         dir,
         LoadOptions {
             identity: "mapped".into(),
-            cpu: false,
+            backend: mrun_engine::tensor::Backend::Auto,
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,

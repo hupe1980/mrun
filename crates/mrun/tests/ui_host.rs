@@ -62,6 +62,7 @@ async fn controls_need_the_key_and_the_page_never_carries_it() {
     let (port, _) = host(dir.path(), 1).await;
     for path in [
         "/app/state",
+        "/app/launch-check/codex",
         "/app/chats",
         "/mrun/status",
         "/health",
@@ -289,7 +290,7 @@ fn fake_cli(dir: &std::path::Path) -> std::path::PathBuf {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho \"$@\" >> {log}\ncase \"$1 $2 $3\" in\n  'pull org/bad --dry-run') echo '{{\"event\":\"error\",\"code\":\"E040\",\"message\":\"unsupported architecture\",\"hint\":\"pick another\"}}'; exit 5;;\n  *--dry-run) echo '{{\"event\":\"plan\",\"model\":\"org/ok\",\"family\":\"qwen3\",\"bytes\":10}}'; exit 0;;\n  'connect zed '*|'connect crush '*) echo \"{{\\\"client\\\":\\\"$2\\\",\\\"blocks\\\":[]}}\"; exit 0;;\nesac\ncase \"$1\" in\n  pull) echo '{{\"event\":\"progress\",\"file\":\"a\",\"bytes\":5,\"total\":10,\"rate\":5}}'; echo '{{\"event\":\"done\",\"model\":\"m\"}}';;\n  rm) echo 'error: no such model' >&2; exit 3;;\n  ls) echo '[{{\"name\":\"m\",\"serving\":false}}]';;\nesac\nexit 0\n",
+            "#!/bin/sh\necho \"$@\" >> {log}\ncase \"$1 $2 $3\" in\n  'launch codex --port') echo '{{\"schema_version\":1,\"client\":\"codex\",\"port\":1,\"state\":\"blocked\"}}'; exit 1;;\n  'pull org/bad --dry-run') echo '{{\"event\":\"error\",\"code\":\"E040\",\"message\":\"unsupported architecture\",\"hint\":\"pick another\"}}'; exit 5;;\n  *--dry-run) echo '{{\"event\":\"plan\",\"model\":\"org/ok\",\"family\":\"qwen3\",\"bytes\":10}}'; exit 0;;\n  'connect zed '*|'connect crush '*) echo \"{{\\\"client\\\":\\\"$2\\\",\\\"blocks\\\":[]}}\"; exit 0;;\nesac\ncase \"$1\" in\n  pull) echo '{{\"event\":\"progress\",\"file\":\"a\",\"bytes\":5,\"total\":10,\"rate\":5}}'; echo '{{\"event\":\"done\",\"model\":\"m\"}}';;\n  rm) echo 'error: no such model' >&2; exit 3;;\n  ls) echo '[{{\"name\":\"m\",\"serving\":false}}]';;\nesac\nexit 0\n",
             log = log.display()
         ),
     )
@@ -829,4 +830,126 @@ async fn tools_list_without_secrets_call_and_allow() {
         file.contains("s3cret-value"),
         "the secret stays in the file"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_check_forwards_blocked_json_and_rejects_unknown_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, _) = host_with(dir.path(), 1, Some(fake_cli(dir.path()))).await;
+    let invalid = get_with(port, "/app/launch-check/--help", Some(TOKEN))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    let response = get_with(port, "/app/launch-check/codex", Some(TOKEN))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let result: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(result["state"], "blocked");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("argv.log"))
+            .unwrap()
+            .trim(),
+        "launch codex --port 1 --check --json"
+    );
+}
+
+#[tokio::test]
+async fn stale_review_and_invalid_selections_cannot_run_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, _) = host(dir.path(), 1).await;
+    for (path, expected) in [
+        ("/app/launch-options/--help", 400),
+        (
+            "/app/launch-options/codex?alias=qwen3.5%3Bexit&review=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            400,
+        ),
+        (
+            "/app/launch-options/codex?alias=qwen3.5&review=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            409,
+        ),
+    ] {
+        assert_eq!(
+            get_with(port, path, Some(TOKEN))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+    }
+    assert_eq!(
+        get_with(port, "/app/launch-options/codex", None)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+}
+
+#[tokio::test]
+async fn prompt_fit_probes_before_disclosure_and_strips_credentials() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let upstream = serve(
+        Router::new()
+            .route(
+                "/mrun/launch",
+                get(|| async { axum::Json(serde_json::json!({"generation":42,"context":8192})) }),
+            )
+            .route(
+                "/mrun/prompt-fit",
+                post(move |h: axum::http::HeaderMap| async move {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    assert!(!h.contains_key("authorization"));
+                    assert_eq!(h["x-mrun-generation"], "42");
+                    axum::http::StatusCode::NO_CONTENT
+                }),
+            ),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (port, _) = host(dir.path(), upstream).await;
+    for (generation, token, expected) in
+        [("42", "bad", 401), ("41", TOKEN, 409), ("42", TOKEN, 204)]
+    {
+        let r = client()
+            .post(format!("http://127.0.0.1:{port}/mrun/prompt-fit"))
+            .bearer_auth(token)
+            .header("x-mrun-generation", generation)
+            .body("canary")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), expected);
+    }
+    let redirect = serve(Router::new().route(
+        "/mrun/launch",
+        get(move || async move {
+            axum::response::Redirect::temporary(&format!("http://127.0.0.1:{upstream}/mrun/launch"))
+        }),
+    ))
+    .await;
+    let (port, _) = host(dir.path(), redirect).await;
+    assert_eq!(
+        client()
+            .post(format!("http://127.0.0.1:{port}/mrun/prompt-fit"))
+            .bearer_auth(TOKEN)
+            .header("x-mrun-generation", "42")
+            .body("canary")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }

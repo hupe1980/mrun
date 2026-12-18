@@ -86,7 +86,7 @@ async fn status_lists_queued_and_running_requests() {
     };
     let first = spawn("a");
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let second = spawn("b");
+    let second = spawn("SENTINEL-PRIVATE-PROMPT");
     tokio::time::sleep(Duration::from_millis(100)).await;
     let started = Instant::now();
     let now = status(&server).await;
@@ -105,7 +105,27 @@ async fn status_lists_queued_and_running_requests() {
     assert_eq!(now["lanes"], json!({"configured": 1, "busy": 1}));
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
-    assert_eq!(status(&server).await["requests"], json!([]));
+    let done = status(&server).await;
+    assert_eq!(done["requests"], json!([]));
+    let turn = done["finished"].as_array().unwrap().last().unwrap();
+    assert_eq!(turn["id"], requests[1]["id"]);
+    let t = &turn["timing"];
+    assert_eq!(t.as_object().unwrap().len(), 8);
+    let queue = t["queue_us"].as_u64().unwrap();
+    let first = t["worker_ttft_us"].as_u64().unwrap();
+    assert!(queue > 100_000);
+    assert!(first >= t["prefill_us"].as_u64().unwrap());
+    let committed = t["committed_tokens"].as_u64().unwrap();
+    assert!(committed > 0 && committed <= turn["generated"].as_u64().unwrap());
+    let start = t["first_commit_us"].as_u64().unwrap();
+    let end = t["last_commit_us"].as_u64().unwrap();
+    assert!(first <= start && start <= end);
+    assert!(t["total_us"].as_u64().unwrap() >= queue + end);
+    assert_eq!(t.get("client_useful_us"), Some(&Value::Null));
+    assert!(!done.to_string().contains("SENTINEL"));
+    let text = mrun::cli::ps::render(&done);
+    assert!(text.contains(&format!("queue {} ms", queue / 1000)));
+    assert!(text.contains("useful client output unavailable"));
 }
 
 #[tokio::test]
@@ -676,4 +696,122 @@ async fn metrics_count_every_cause_and_unreused() {
     let (_, wrapped) = metrics(&server).await;
     assert_eq!(wrapped["mrun_cache_dropped_ring_wrapped"], 1.0);
     assert_eq!(status(&server).await["cache"]["dropped_ring_wrapped"], true);
+}
+
+#[tokio::test]
+async fn diagnostics_separate_worker_commits_from_client_output() {
+    let tool =
+        "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"SENTINEL\"}}\n</tool_call>";
+    for (script, kind) in [
+        ("Hello.", "content"),
+        (tool, "tool_calls"),
+        ("<think>\nreason\n</think>", "reasoning_content"),
+    ] {
+        let server = common::start(&[script]).await;
+        let mut body = json!({"messages":[{"role":"user","content":"SENTINEL"}]});
+        if kind == "tool_calls" {
+            body["tools"] = json!([{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]);
+        }
+        if kind == "reasoning_content" {
+            body["reasoning_effort"] = json!("high");
+        }
+        let response = server.post("/v1/chat/completions", &body).await;
+        assert_eq!(response.status, 200);
+        assert!(
+            !response.json()["choices"][0]["message"][kind].is_null(),
+            "{kind}"
+        );
+        let snapshot = status(&server).await;
+        let turn = &snapshot["finished"][0];
+        let t = &turn["timing"];
+        assert_eq!(turn["stop"], "end");
+        assert_eq!(
+            t["committed_tokens"],
+            mrun::chat::tokenizer::test_support::byte_tokenizer()
+                .encode(script)
+                .unwrap()
+                .len()
+        );
+        assert_eq!(t.get("client_useful_us"), Some(&Value::Null));
+        let rendered = mrun::cli::ps::render(&snapshot);
+        assert!(!rendered.contains("SENTINEL"));
+        for key in [
+            "queue_us",
+            "prefill_us",
+            "worker_ttft_us",
+            "first_commit_us",
+            "last_commit_us",
+            "total_us",
+        ] {
+            let us = t[key].as_u64().unwrap();
+            let shown = if us > 0 && us < 1000 {
+                format!("{us} µs")
+            } else {
+                format!("{} ms", us / 1000)
+            };
+            assert!(rendered.contains(&shown), "{key} {rendered}");
+        }
+        assert_eq!(
+            server
+                .post("/v1/chat/completions", &json!({"messages":[]}))
+                .await
+                .status,
+            400
+        );
+        assert_eq!(status(&server).await["finished"], snapshot["finished"]);
+    }
+}
+
+#[tokio::test]
+async fn a_disconnected_stream_never_claims_client_delivery() {
+    let server = common::start_with(&[&"a".repeat(500)], slow(15)).await;
+    let mut body = messages("disconnect");
+    body["stream"] = json!(true);
+    let mut response = server
+        .client
+        .post(server.url("/v1/messages"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    response.chunk().await.unwrap();
+    drop(response);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let snapshot = status(&server).await;
+        if let Some(row) = snapshot["finished"].get(0) {
+            assert_eq!(row["stop"], "stopped");
+            assert_eq!(row["timing"].get("client_useful_us"), Some(&Value::Null));
+            assert!(mrun::cli::ps::render(&snapshot).contains("useful client output unavailable"));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn ps_matches_the_window_timeline() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../ui/tests/fixtures/turns.json")).unwrap();
+    for case in cases {
+        let snapshot = json!({"model":{"id":"fixture"},"finished":[{"id":42,"stop":case["stop"],"timing":case["timing"]}]});
+        let text = mrun::cli::ps::render(&snapshot);
+        let fields = case["display"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_lowercase())
+            .collect::<Vec<_>>();
+        let expected = format!(
+            "#42 · {} · queue {} · prefill {} · worker first token {} · server total {} · useful client output {}",
+            case["stop"].as_str().unwrap(),
+            fields[0],
+            fields[1],
+            fields[2],
+            case["total"].as_str().unwrap(),
+            fields[3]
+        );
+        assert!(text.contains(&expected), "{text}");
+    }
 }

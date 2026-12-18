@@ -19,7 +19,7 @@ export const langs: { id: Lang; title: string }[] = [
 
 export function snippet(api: Api, lang: Lang, port: number, model: string): string {
   const base = `http://127.0.0.1:${port}`;
-  const m = JSON.stringify(model);
+  const m = JSON.stringify(model).replaceAll("'", "\\u0027");
   // No apostrophes: the curl examples quote their JSON in single quotes.
   const ask = "Explain the build of this repository in one paragraph.";
   switch (`${api}/${lang}`) {

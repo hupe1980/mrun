@@ -56,7 +56,7 @@ pub enum Command {
     /// Start a coding agent configured for the local server (this process only); pulls the
     /// model and starts the server when needed.
     #[command(
-        after_help = "Examples:\n  mrun launch              the only installed client\n  mrun launch claude-code\n  mrun launch codex --dry-run\n  mrun launch claude-code --model qwen3.5 --yes -- --continue"
+        after_help = "Examples:\n  mrun launch              the only installed client\n  mrun launch claude-code\n  mrun launch codex --check --json\n  mrun launch codex --check --options\n  mrun launch codex --dry-run\n  mrun launch claude-code --model qwen3.5 --yes -- --continue"
     )]
     Launch(LaunchArgs),
     /// Print the persistent configuration for a client; --write applies it with a backup.
@@ -65,7 +65,9 @@ pub enum Command {
     )]
     Connect(ConnectArgs),
     /// Show the running server: model, budget, requests, cache and the last miss.
-    #[command(after_help = "Examples:\n  mrun ps\n  mrun ps --json\n  mrun ps --watch")]
+    #[command(
+        after_help = "Examples:\n  mrun ps\n  mrun ps --compare 41,42\n  mrun ps --json\n  mrun ps --watch"
+    )]
     Ps(PsArgs),
     /// Check this Mac, the server and the clients; prints a fix for each problem.
     #[command(

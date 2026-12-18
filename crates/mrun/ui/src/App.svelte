@@ -49,8 +49,13 @@
 
   onMount(() => {
     token = adoptToken();
-    live.start();
-    window.addEventListener("mrun:menu", ((e: CustomEvent) => onMenu(e.detail)) as EventListener);
+    const stop = live.start();
+    const menu = ((e: CustomEvent) => onMenu(e.detail)) as EventListener;
+    window.addEventListener("mrun:menu", menu);
+    return () => {
+      window.removeEventListener("mrun:menu", menu);
+      stop();
+    };
   });
 
   const firstRun = $derived(
@@ -79,6 +84,7 @@
   }
 
   async function action(kind: string, target = "") {
+    if (kind === "agents") return void (place = "agents");
     if (kind === "models") return void (place = "models");
     if (kind === "pool") return void (place = "pool");
     if (kind === "open-log") return void host.open("log");
@@ -169,7 +175,7 @@
     <p>This page needs the key mrun gives its own window. Run <code>mrun ui</code> to open it.</p>
   </main>
 {:else}
-  <div class="window" class:remote={live.remote}>
+  <div class="window" class:compact={place === "chat" || place === "now" || place === "agents"} class:remote={live.remote}>
     <nav class="sidebar glass" aria-label="Places">
       <!-- The traffic lights sit here in the window; it is also a handle to move the window. -->
       <div class="titlebar" role="presentation" onmousedown={chrome}></div>
@@ -507,5 +513,34 @@
   }
   .locked code {
     font-family: var(--mono);
+  }
+  @media (max-width: 799px) {
+    .window.compact { min-width: 0; min-height: 0; }
+    .compact .sidebar { width: 148px; overflow-y: auto; }
+    .compact .toolbar { padding-inline: 14px; gap: 8px; }
+    .compact .chipbar, .compact .chip { min-width: 0; }
+    .compact .model { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .compact .mem { display: none; }
+    .compact .scroll { padding: 16px; }
+  }
+  @media (max-width: 499px) {
+    .window.compact { flex-direction: column; }
+    .compact .sidebar {
+      width: 100%;
+      max-height: 45vh;
+      display: grid;
+      grid-template-columns: 1fr auto;
+      padding: 6px 8px;
+      border-right: 0;
+      border-bottom: 1px solid var(--separator);
+    }
+    .compact .brand, .compact .spacer { display: none; }
+    .compact .titlebar { grid-column: 1 / -1; margin: -6px -8px 0; }
+    .compact .sidebar ul { grid-column: 1 / -1; grid-template-columns: repeat(3, 1fr); }
+    .compact .sidebar li button { padding: 6px 4px; gap: 4px; }
+    .compact .side-settings { grid-column: 2; grid-row: 3; margin: 0; }
+    .compact .privacy { grid-column: 1; grid-row: 3; border: 0; overflow-wrap: anywhere; }
+    .compact .scroll { padding: 12px; }
+    .compact .content { min-height: 0; }
   }
 </style>

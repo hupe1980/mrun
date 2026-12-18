@@ -9,7 +9,7 @@ checks each request against the memory available at startup.
 **[Documentation](https://hupe1980.github.io/mrun/)** ·
 [Getting started](https://hupe1980.github.io/mrun/docs/getting-started/) ·
 [How it works](https://hupe1980.github.io/mrun/docs/how-it-works/) ·
-[Benchmarks](https://hupe1980.github.io/mrun/docs/benchmarks/) · [Roadmap](ROADMAP.md)
+[Benchmarks](https://hupe1980.github.io/mrun/docs/benchmarks/)
 
 ## Quick start
 
@@ -22,6 +22,7 @@ mrun ls                      # the aliases, the context each leaves here and thi
 mrun pull qwen3.6            # use qwen3.5 if mrun ls selects the smaller preview
 mrun run                     # chat in the terminal
 mrun serve --detach          # serve on http://127.0.0.1:8484
+mrun launch claude-code --check  # check installation, destination and context
 mrun launch claude-code      # or: codex, opencode
 mrun ui                      # the window: status, chat, sessions, pool, models, agents
 ```
@@ -33,15 +34,19 @@ where it leaves at least 64K tokens. The smaller 4-bit Qwen3.5-9B is a preview.
 To build from source instead (Rust and Xcode's Metal toolchain): `cargo install mrun`, or see
 [Getting started](https://hupe1980.github.io/mrun/docs/getting-started/).
 
-`mrun launch` also offers to pull this Mac's default model and start the server. The binary
-embeds its Metal kernels, so no files are needed next to it. `mrun doctor` checks the
-machine, the server and the clients.
+Check an installed client with `mrun launch codex --check`. Add `--options` to compare
+context estimates without starting a server or downloading weights. Run `mrun doctor`
+to diagnose setup problems.
 
 ## The window
 
-`mrun ui` shows memory use, live requests and the first message that missed the cache. Use it
-to choose a model, connect an agent or chat with files, images and tools. Open it in your
-browser with `mrun ui --browser`. [Window guide](https://hupe1980.github.io/mrun/docs/ui/)
+Open `mrun ui` or `mrun ui --browser`. [Window guide](https://hupe1980.github.io/mrun/docs/ui/)
+
+- **Agents** checks the destination, model and context before launch.
+- **Chat** keeps drafts per conversation. Review a local [SKILL.md](examples/skills/review-change/SKILL.md) and check reply space before sending.
+- **Now** shows cache misses and request timing. Compare recent turns here or with `mrun ps --compare 41,42`.
+
+For repeatable measurements, [replay a public session](https://hupe1980.github.io/mrun/docs/benchmarks/#compare-a-session-with-and-without-drafting).
 
 <table>
   <tr>
@@ -49,18 +54,17 @@ browser with `mrun ui --browser`. [Window guide](https://hupe1980.github.io/mrun
     <td><a href="site/static/screenshots/models.png"><img src="site/static/screenshots/models.png" alt="Models: a fit verdict for this Mac, the model in use and the best one"></a></td>
   </tr>
   <tr>
-    <td><a href="site/static/screenshots/agents.png"><img src="site/static/screenshots/agents.png" alt="Agents: connect Claude Code, Codex or OpenCode in one click"></a></td>
+    <td><a href="site/static/screenshots/agents.png"><img src="site/static/screenshots/agents.png" alt="Agents showing the local model, available context and a one-session Codex launch"></a></td>
     <td><a href="site/static/screenshots/chat-thinking-dark.png"><img src="site/static/screenshots/chat-thinking-dark.png" alt="Dark mode: a reply while the model thinks, with seconds and tokens"></a></td>
   </tr>
 </table>
 
 ## Mac pool (opt-in)
 
-Macs on one network, colleagues' included, run a model none of them fits alone: `mrun pool start`
-on one, `mrun pool join` on the others, compare a six-digit code, then `mrun pool serve <model>`.
-Each Mac runs a range of layers; replies and reuse are as on one Mac, and agents keep using their
-own `127.0.0.1:8484`. The host reads the prompts. Traffic between Macs is encrypted by default. See
-[Mac pool](https://hupe1980.github.io/mrun/docs/pool/).
+Split a model across trusted Macs on one network. Run `mrun pool start` on the host
+and `mrun pool join` on each member. Compare the six-digit code before serving.
+Traffic is encrypted by default. **The host can read prompts.**
+[Mac pool guide](https://hupe1980.github.io/mrun/docs/pool/)
 
 ## Remote GPU (RunPod, opt-in)
 
@@ -86,11 +90,24 @@ cargo test --workspace                         # on a Mac: every suite, CPU and 
 cargo test --workspace --no-default-features   # without the engine (Linux, CI): the rest
 ```
 
+Before collecting runtime evidence, [check the frozen trial plan](CONTRIBUTING.md#client-gate)
+with `python3 scripts/qualify.py preflight --manifest FILE`. To inspect an interrupted
+run offline, use `python3 scripts/client_gate.py --manifest FILE --cell ID --observations DIR --status`.
+
+For a local engine change, [check a real four-bit projection](https://hupe1980.github.io/mrun/docs/benchmarks/#verify-a-packed-projection-on-apple-silicon)
+on CPU and Metal using a cached checkpoint. The default tests require no model download.
+
 The window's page lives in `crates/mrun/ui` (Svelte, built to `ui/dist`, which is committed and
 embedded at build time, so Rust builds need no Node). After changing it:
 `cd crates/mrun/ui && npm ci && npm test && npm run build`. `npm run shots` renders every place
 in light and dark from fixed data into `ui/shots/` without a model; the screenshots in
 `site/static/screenshots` come from there.
+
+Run `cd crates/mrun/ui && npm run recovery` to simulate five launch problems in light and dark
+mode using local Chrome or Chromium. The 12 cases include a 320 CSS pixel layout in each theme.
+Run `MRUN_REFLOW=1 npm run recovery` in the same directory for all 80 combinations of problem,
+theme and width. Both runs use a stub server and an isolated clipboard. Run `npm run decisions`
+to exercise option review, turn selection, restart invalidation and warm swap latency in the built window.
 
 The website is a [Zola](https://www.getzola.org/) site in `site/` (`zola --root site serve`).
 

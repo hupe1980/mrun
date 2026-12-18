@@ -21,7 +21,7 @@ fn load(dir: &Path, part: Option<Part>) -> NuvecEngine {
         dir,
         LoadOptions {
             identity: "tiny".into(),
-            cpu: true,
+            backend: mrun_engine::tensor::Backend::Cpu,
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,

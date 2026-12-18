@@ -57,6 +57,11 @@ pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiEr
         KNOWN_OUTPUT_CONFIG,
         "output_config.",
     );
+    decode_fields(body, options)
+}
+
+fn decode_fields(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiError> {
+    obj(body, "body")?;
     // Server-executed features (FR-029): mrun runs nothing on the client's behalf.
     for field in ["mcp_servers", "container"] {
         if !body[field].is_null() {
@@ -661,6 +666,56 @@ impl Api for Messages {
 
     fn error_body(error: &ApiError) -> Value {
         error_body(error)
+    }
+}
+
+/// Window-only review. Do not register this route on any forwarding router.
+pub async fn prompt_fit(
+    State(state): State<ServerState>,
+    headers: axum::http::HeaderMap,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Response {
+    use axum::http::StatusCode;
+    let direct = || {
+        state.pool.summary().is_null()
+            && headers
+                .get("x-mrun-generation")
+                .and_then(|v| v.to_str().ok())
+                == Some(state.tracker.generation.to_string().as_str())
+    };
+    if !direct() {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let Ok(permit) = state.tracker.reviews.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let result = async {
+        let body = handler::parse(&handler::body(bytes)?)?;
+        // Draft metadata must not populate the ordinary ignored-field log.
+        let request =
+            crate::api::decode::with_images(|| decode_fields(&body, state.decode_options()))?;
+        let loaded = handler::accepting(&state)?;
+        request.sampling.resolve_valid(loaded.defaults)?;
+        let requested = request
+            .max_output_tokens
+            .filter(|n| *n > 0)
+            .ok_or_else(|| ApiError::invalid("positive max_tokens required", "max_tokens"))?;
+        let prepared = crate::api::run::prepare_inner(&loaded, &request, Some(permit)).await?;
+        let prompt = prepared.rendered.prompt.len();
+        let capacity = loaded.handle.budget().kv_capacity_tokens;
+        let (available, remove) = crate::api::run::reply_space(prompt, capacity);
+        Ok::<_, ApiError>(json!({
+            "prompt": prompt, "capacity": capacity, "requested": requested,
+            "available": available, "effective": available.min(requested), "remove": remove
+        }))
+    }
+    .await;
+    if !direct() {
+        return StatusCode::CONFLICT.into_response();
+    }
+    match result {
+        Ok(value) => axum::Json(value).into_response(),
+        Err(e) => handler::error::<Messages>(&e).status().into_response(),
     }
 }
 

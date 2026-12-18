@@ -87,6 +87,8 @@ pub struct Ticket {
 struct TicketInner {
     cancel: CancelToken,
     queued: AtomicBool,
+    submitted: Instant,
+    dequeued: std::sync::OnceLock<Instant>,
     queue: Arc<QueueGauge>,
 }
 
@@ -96,6 +98,8 @@ impl Ticket {
             inner: Arc::new(TicketInner {
                 cancel,
                 queued: AtomicBool::new(true),
+                submitted: Instant::now(),
+                dequeued: std::sync::OnceLock::new(),
                 queue,
             }),
         }
@@ -114,6 +118,17 @@ impl Ticket {
     /// Still waiting for the worker.
     pub fn queued(&self) -> bool {
         self.inner.queued.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn submitted(&self) -> Instant {
+        self.inner.submitted
+    }
+
+    pub(crate) fn queue_time(&self) -> Option<Duration> {
+        self.inner
+            .dequeued
+            .get()
+            .map(|t| t.duration_since(self.submitted()))
     }
 
     fn leave_queue(&self) {
@@ -529,6 +544,7 @@ fn admit<'t, E: Engine>(
         else {
             unreachable!("a request");
         };
+        let _ = ticket.inner.dequeued.set(Instant::now());
         ticket.leave_queue();
         *last_turn = Some(request.turn.clone());
         if request.cancel.is_cancelled() {

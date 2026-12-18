@@ -217,7 +217,7 @@ fn load_part(model: &OpenModel, part: Part) -> Result<NuvecEngine, String> {
         identity: model.identity.value.clone(),
         overrides: mrun_engine::budget::Overrides::default(),
         fallback_device: crate::hub::device_memory(),
-        cpu: false,
+        backend: mrun_engine::tensor::Backend::Auto,
         calibration: mrun_engine::calibration::default_path(),
         part: Some(part),
         lanes: Some(1),
@@ -226,7 +226,7 @@ fn load_part(model: &OpenModel, part: Part) -> Result<NuvecEngine, String> {
         drafter: None,
     };
     if std::env::var_os("MRUN_POOL_CPU").is_some() {
-        options.cpu = true;
+        options.backend = mrun_engine::tensor::Backend::Cpu;
         options.calibration = None;
     }
     NuvecEngine::load(&model.dir, options).map_err(|e| e.to_string())

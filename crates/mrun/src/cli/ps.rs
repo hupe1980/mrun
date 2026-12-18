@@ -3,6 +3,7 @@
 //! every 500 ms on a terminal and prints one JSON line per second otherwise (012 FR-009,
 //! contract `mrun ps --watch`); Ctrl-C ends it with exit 0.
 
+mod compare;
 use crate::cli::server;
 use serde_json::Value;
 use std::future::Future;
@@ -16,6 +17,9 @@ const LINE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, clap::Args)]
 pub struct PsArgs {
+    /// Compare two recent local request IDs from one snapshot (second minus first).
+    #[arg(long, value_name="A,B", value_parser=compare::ids, conflicts_with_all=["watch","sessions"])]
+    pub compare: Option<[u64; 2]>,
     /// Print the status JSON.
     #[arg(long)]
     pub json: bool,
@@ -31,6 +35,9 @@ pub struct PsArgs {
 }
 
 pub fn run(args: PsArgs) -> u8 {
+    if let Some(pair) = args.compare {
+        return compare::run(args.port, pair, args.json);
+    }
     if args.watch {
         return watch_command(&args);
     }
@@ -451,6 +458,44 @@ pub fn render(status: &Value) -> String {
     }
     if status["recording"] == true {
         out.push_str("recording on (--record)\n");
+    }
+    if let Some(rows) = status["finished"].as_array()
+        && status["generation"].is_string()
+        && status["pool"].is_null()
+        && status["pod"].is_null()
+        && status["turn_diagnostics"] == true
+        && let [.., a, b] = rows.as_slice()
+        && let (Some(a), Some(b)) = (a["id"].as_u64(), b["id"].as_u64())
+        && status["remote"] != true
+    {
+        out.push_str(&format!(
+            "compare   recent IDs {a}, {b} · use --compare {a},{b} on this port\n"
+        ));
+    }
+    if let Some(turn) = status["finished"].as_array().and_then(|rows| rows.last())
+        && let Some(timing) = turn["timing"].as_object()
+    {
+        let ms = |key: &str| {
+            timing.get(key).and_then(Value::as_u64).map_or_else(
+                || "unavailable".into(),
+                |us| {
+                    if (1..1000).contains(&us) {
+                        format!("{us} µs")
+                    } else {
+                        format!("{} ms", us / 1000)
+                    }
+                },
+            )
+        };
+        out.push_str(&format!("turn      #{} · {} · queue {} · prefill {} · worker first token {} · server total {} · useful client output {}\n",
+            turn["id"],turn["stop"].as_str().unwrap_or("unknown"),ms("queue_us"),ms("prefill_us"),ms("worker_ttft_us"),ms("total_us"),ms("client_useful_us")));
+        if let Some(count) = timing.get("committed_tokens").and_then(Value::as_u64) {
+            out.push_str(&format!(
+                "worker    {count} committed tokens · first {} · last {}\n",
+                ms("first_commit_us"),
+                ms("last_commit_us")
+            ));
+        }
     }
     let last = &status["last"];
     if !last.is_null() {

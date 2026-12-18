@@ -23,6 +23,9 @@ A line that says what mrun is doing, for example *qwen3.6 is ready*. Under it:
   free, inside the budget fixed at startup.
 - **Working now**: each running or waiting request with its progress ("Reading prompt · 12,400 of
   30,000 tokens") and speed.
+- **Compare turns** freezes up to 20 recent local requests. Choose A and B in order. **Swap turns** reverses the differences. Escape closes the comparison. A restart clears the selection. The live view keeps updating and no recording is needed.
+- Expand **Timing** on a recent request to see queue time, prefill, worker time to first token and total server time. Prefill is part of worker time. A worker commit means complete token text passed stop matching and entered the server relay. The server cannot tell when useful text or a complete tool call reached the client.
+- When a turn uses speculative decoding, the timing table groups rounds by source, checked drafts and actual target rows. Acceptance alone cannot tell you how many tokens reached the client.
 - **Recent requests**: one ribbon per request, the same numbers as `mrun ps`. The reused part of
   the prompt is solid; the computed part is lighter and labelled with why.
   - **Grey**, expected: a new conversation, new tokens at the end, your own edit (*edited at
@@ -36,6 +39,8 @@ A line that says what mrun is doing, for example *qwen3.6 is ready*. Under it:
   and who drafted (the DFlash drafter or the prompt) once it has drafted; a request that drafted
   shows its own.
 
+<figure class="screenshot"><a href="../../screenshots/timing.png" title="Open full size"><img src="../../screenshots/timing.png" alt="Expanded timing for a request with two draft verification widths" width="1100" height="720" loading="lazy" decoding="async"></a><figcaption>In this example, all three rounds checked three drafts. One reused a step and ran three target rows.</figcaption></figure>
+
 ## Chat
 
 Chat with the served model through the same API your agents use. <kbd>Esc</kbd> stops a reply
@@ -46,10 +51,21 @@ tokens per pass when it was drafted, and stop reason; choosing it opens the repl
 
 <figure class="screenshot"><a href="../../screenshots/chat.png" title="Open full size"><img src="../../screenshots/chat.png" alt="Chat: each reply says how much of the conversation was reused, how fast it started and why it stopped" width="1100" height="720" loading="lazy" decoding="async"></a><figcaption>Chat: each reply says how much of the conversation was reused, how fast it started and why it stopped</figcaption></figure>
 
-**Files**: drag, paste or attach a file. It goes into your message whole, as text, and
-follow-ups reuse it from the cache. The chip shows its token count. A file that would overflow the
-context is refused with both numbers. Images (PNG, JPEG, WebP, GIF) go in as images when the
-model reads them, shown as thumbnails; PDFs are refused.
+### Drafts and attachments
+
+New Chat starts empty. Return to a conversation marked **Draft** to resume it. Unsent drafts live in this window until you discard them or close it. They stay out of history, exports and search, even with Keep Chats enabled. The window holds up to eight drafts and 32 MiB of text and raw files in total. Remove an item or discard a draft to free space.
+
+Drop, paste or attach up to 32 files per draft. Text files must be UTF-8 and at most 2 MiB each. A model with image support accepts PNG, JPEG, WebP and GIF up to 20 MiB each. For PDFs, paste the relevant text. Chips show estimates calculated on this device. Choose **Add skill** for [local instructions](@/docs/mcp-and-skills.md#add-a-skill-in-chat). Choose **Review instructions** to read them in a separate scrollable view. Press **Escape** to keep the draft unchanged.
+
+### Check fit before sending
+
+On a direct local server, choose **Check fit** to measure the whole message together with history, system instructions, files, tools and thinking settings. This sends the draft to the local worker for measurement. It generates no reply and runs no tools. The action is unavailable on a pool or relay.
+
+With 8,191 tokens in an 8,192-token context, one token remains for a reply. Shorten the message or remove a file for a longer answer. A full prompt blocks Send until you edit it. Check again after changes. Send repeats the server's admission checks even if measurement was unavailable.
+
+If the destination changes, review it before sending. A refusal preserves your draft. If the connection drops before acknowledgement, check whether the message arrived before retrying. mrun never resends it automatically.
+
+### Message actions
 
 Hover over a message, or right-click it, for its actions:
 - **Copy**: copies a reply or a question; code blocks have their own Copy.
@@ -100,7 +116,7 @@ layers and link, the model's layers the circle. See [Mac pool](@/docs/pool.md).
 ## Models
 
 The aliases and pulled models, each with the verdict `mrun ls` prints: *Fits*, *Tight* (less
-context than coding agents need) or *Won't fit*. One model is marked **Best for this Mac**, the
+context than Claude Code and OpenCode need, which may still be enough for Codex) or *Won't fit*. One model is marked **Best for this Mac**, the
 served one **In Use**. Download can be cancelled and resumes later. Use restarts the server with
 that model. A model that won't fit is never loaded. Each model that fits offers a context
 (automatic, or 16K up to what fits) with the memory it uses; Use serves it with that context, and
@@ -121,13 +137,27 @@ Code.
 
 ## Agents
 
-Claude Code, Codex and OpenCode, each with whether it is installed and uses mrun. Connect runs
-`mrun connect <agent> --write` (with a backup); Disconnect restores the settings.
+Choose **Check launch in Agents** on Now, then **Check launch** beside Claude Code,
+Codex or OpenCode. The result shows the destination, context needed and one next step. On narrow screens the navigation moves above the result so the action stays in view.
+**Copy as Command** copies the read-only check. **Copy launch** appears for a ready
+local server and copies the one-session command. Neither button starts the agent.
+
+If the running local model has too little context, **Review options** shows the shortfall
+and checks both built-in models against one memory estimate. Review preview status,
+installation and the context cap before choosing **Check** beside an installed alternative.
+The result explains what would change. It cannot replace a server or download a model.
+
+After fixing the blocker, choose **Check again**. Confirm the client, destination and
+port before copying the launch command. Press **Escape** in the result to close it
+and return focus to the check button.
+
+**Connect permanently** runs `mrun connect <agent> --write` with a backup.
+**Disconnect** restores the settings. [Client requirements](@/docs/clients.md#check-before-launching)
 
 **Your code**: examples for all three APIs in curl, Python and TypeScript. **Other apps**: the
 settings for Zed and Crush, as `mrun connect zed` prints them.
 
-<figure class="screenshot"><a href="../../screenshots/agents.png" title="Open full size"><img src="../../screenshots/agents.png" alt="Agents: Claude Code connected, Codex one click away" width="1100" height="720" loading="lazy" decoding="async"></a><figcaption>Agents: Claude Code connected, Codex one click away</figcaption></figure>
+<figure class="screenshot"><a href="../../screenshots/agents.png" title="Open full size"><img src="../../screenshots/agents.png" alt="Agents showing a ready Codex launch and its context requirement" width="1100" height="720" loading="lazy" decoding="async"></a><figcaption>Agents showing a ready Codex launch and its context requirement</figcaption></figure>
 
 ## The CLI underneath
 

@@ -4,16 +4,36 @@ description = "Connect Claude Code, Codex CLI, OpenCode, Crush, Zed and other co
 weight = 20
 +++
 
-`mrun launch <client>` starts a client configured for mrun, for that process only; your client
-settings stay untouched. Without a running server, `launch` asks once whether to pull the model
-(this Mac's default unless `--model` names one) and start the server; a loading server is waited
-for, and a server with a different model than `--model` is offered a restart. `-y` answers yes,
-`--dry-run` prints the environment and command, and arguments after `--` go to the client.
-Without a client name, `launch` picks the only one installed.
+Run `mrun launch claude-code`, `mrun launch codex` or `mrun launch opencode`.
+The client uses mrun for that session. Saved client settings stay unchanged.
 
-`launch claude-code` refuses a model that leaves less than 65,536 tokens of context, before
-pulling or starting anything, and names the budget it would need. For Codex and OpenCode,
-`launch` warns below 49,152 tokens.
+Use `--model` to select a model, `--dry-run` to see the command and `--` to pass
+client arguments. Launch asks before downloading weights or restarting a server.
+Use `-y` to accept those actions.
+
+## Check before launching
+
+```sh
+mrun launch codex --check
+mrun launch claude-code --model qwen3.6 --check --json
+```
+
+A check looks for the executable and asks the local server about its model and context.
+It never starts the client, changes settings, follows redirects or downloads files.
+A stopped server can only give an estimate from local metadata. A missing client is a
+blocker even if the server is down. Check again after installing it.
+
+**Ready** requires enough observed context on a matching local server. A timeout,
+foreign listener, pool or rental cannot establish local readiness. Use `mrun ps` to
+review the destination. An estimate cannot guarantee a successful load. The check
+does not run version probes or validate client credentials.
+
+For a different model, pull it first. After confirmation mrun checks the replacement
+and the available memory while the original server is still running. If the server
+changes, launch stops and asks you to review it. There is no automatic rollback
+after a successful stop.
+
+`launch` requires at least 65,536 tokens of context for Claude Code and OpenCode, and 32,768 for Codex. If the available context falls short, E040 reports the minimum and, when known, the estimated budget needed.
 
 `mrun connect <client>` prints the persistent configuration and where it belongs, with the running
 server's values (else those of this Mac's default model):

@@ -57,7 +57,11 @@ fn load(name: &str, device: Device, drafter: Option<&Path>) -> NuvecEngine {
         &fixture(name),
         LoadOptions {
             identity: name.into(),
-            cpu: device == Device::Cpu,
+            backend: if device == Device::Cpu {
+                mrun_engine::tensor::Backend::Cpu
+            } else {
+                mrun_engine::tensor::Backend::Metal
+            },
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
@@ -108,7 +112,7 @@ fn rounds(engine: &mut NuvecEngine, mut last: u32, want: &[u32], sampling: &Samp
             }
             draft
         };
-        let kept = engine.verify(last, &draft, sampling).unwrap();
+        let kept = engine.verify(last, &draft, sampling).unwrap().tokens;
         got.extend(&kept);
         last = *kept.last().unwrap();
         // The drafter has every computed position up to the pending step's.
@@ -233,7 +237,7 @@ fn a_mismatched_drafter_is_refused() {
         &fixture("tiny_qwen3_5"),
         LoadOptions {
             identity: "tiny".into(),
-            cpu: true,
+            backend: mrun_engine::tensor::Backend::Cpu,
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,

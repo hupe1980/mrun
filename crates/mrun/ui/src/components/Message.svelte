@@ -16,7 +16,7 @@
     message,
     streaming = false,
     last = false,
-    editing = false,
+    editing = false, editText, ontype,
     onedit,
     oncommit,
     oncancel,
@@ -29,7 +29,7 @@
     streaming?: boolean;
     /** The chat's last reply: only it can be regenerated. */
     last?: boolean;
-    editing?: boolean;
+    editing?: boolean; editText?: string; ontype?: (v: string) => void;
     onedit?: () => void;
     oncommit?: (text: string) => void;
     oncancel?: () => void;
@@ -43,7 +43,8 @@
   let showRibbon = $state(false);
   let showReasoning = $state(false);
   let copied = $state<"ok" | "failed" | null>(null);
-  let draft = $state("");
+  let localText = $state("");
+  const draft = $derived(editText ?? localText);
   let field: HTMLTextAreaElement | undefined = $state();
   let now = $state(Date.now());
   const st = $derived(message.stats);
@@ -63,10 +64,10 @@
 
   $effect(() => {
     if (editing) {
-      draft = message.text;
+      localText = message.text;
       queueMicrotask(() => {
         field?.focus();
-        field?.setSelectionRange(draft.length, draft.length);
+        field?.setSelectionRange(message.text.length, message.text.length);
       });
     }
   });
@@ -138,7 +139,7 @@
   <div class="user" oncontextmenu={menu} onkeydown={onKey}>
     {#if editing}
       <form class="edit" onsubmit={(e) => { e.preventDefault(); if (draft.trim()) oncommit?.(draft.trim()); }}>
-        <textarea bind:this={field} bind:value={draft} aria-label="Edit question" rows={Math.min(8, draft.split("\n").length + 1)} onkeydown={editKey}></textarea>
+        <textarea bind:this={field} bind:value={() => draft, (v) => ontype ? ontype(v) : localText = v} aria-label="Edit question" rows={Math.min(8, draft.split("\n").length + 1)} onkeydown={editKey}></textarea>
         <div class="edit-buttons">
           <button type="button" class="btn" onclick={oncancel}>Cancel</button>
           <button type="submit" class="btn primary" disabled={!draft.trim()}>Send</button>

@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(json[1]["fit"], "tight");
         assert_eq!(
             json[1]["verdict"],
-            "Fits with 40,960 tokens, less than the 65,536 coding agents need."
+            "Fits with 40,960 tokens. Enough context for Codex, below the minimum for Claude Code and OpenCode."
         );
         assert_eq!(json[3]["name"], "qwen3.6");
         assert_eq!(json[3]["pulled"], false);

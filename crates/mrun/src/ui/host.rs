@@ -138,8 +138,9 @@ impl Host {
             listings: Arc::new(Listings::default()),
             client: reqwest::Client::builder()
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .unwrap_or_default(),
+                .expect("build loopback client"),
         }
     }
 }
@@ -164,6 +165,8 @@ pub fn router(host: Host) -> Router {
         .route("/app/state", get(app_state))
         .route("/app/models", get(models))
         .route("/app/agents", get(agents))
+        .route("/app/launch-check/{client}", get(launch_check))
+        .route("/app/launch-options/{client}", get(launch_options))
         .route("/app/apps", get(apps))
         .route("/app/cloud", get(cloud))
         .route("/app/cloud/model", get(cloud_model))
@@ -198,6 +201,7 @@ pub fn router(host: Host) -> Router {
         .route("/v1/models", get(proxy))
         .route("/v1/models/{id}", get(proxy))
         .route("/v1/messages", post(proxy))
+        .route("/mrun/prompt-fit", post(proxy))
         .route("/v1/messages/count_tokens", post(proxy))
         .route("/v1/chat/completions", post(proxy))
         .fallback(asset)
@@ -338,6 +342,41 @@ async fn proxy(
     if let Some(value) = headers.get("anthropic-version") {
         upstream = upstream.header("anthropic-version", value);
     }
+    if uri.path() == "/mrun/prompt-fit" {
+        // Probe without the draft. The local launch route excludes pods and pools.
+        let generation = headers
+            .get("x-mrun-generation")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let Some(generation) = generation else {
+            return StatusCode::CONFLICT.into_response();
+        };
+        let probe = host
+            .client
+            .get(format!("http://127.0.0.1:{}/mrun/launch", host.server_port))
+            .timeout(std::time::Duration::from_secs(1))
+            .send()
+            .await;
+        let Ok(response) = probe else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        if !response.status().is_success() || response.content_length().is_none_or(|n| n > 4096) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let Ok(info) = response.json::<Value>().await else {
+            return StatusCode::CONFLICT.into_response();
+        };
+        if info["generation"].as_u64() != Some(generation) || !info["context"].is_u64() {
+            return StatusCode::CONFLICT.into_response();
+        }
+        upstream = upstream
+            .header("x-mrun-generation", generation.to_string())
+            .timeout(std::time::Duration::from_secs(2));
+    }
+    let is_status = uri.path() == "/mrun/status";
+    if is_status {
+        upstream = upstream.timeout(std::time::Duration::from_secs(2));
+    }
     let response = match upstream.send().await {
         Ok(response) => response,
         Err(_) => return error(StatusCode::BAD_GATEWAY, "server_down"),
@@ -354,7 +393,16 @@ async fn proxy(
             out = out.header(name, value);
         }
     }
-    out.body(Body::from_stream(response.bytes_stream()))
+    let stream = Body::from_stream(response.bytes_stream());
+    let body = if is_status {
+        let Ok(bytes) = axum::body::to_bytes(stream, 2 * 1024 * 1024).await else {
+            return error(StatusCode::BAD_GATEWAY, "Status unavailable.");
+        };
+        Body::from(bytes)
+    } else {
+        stream
+    };
+    out.body(body)
         .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "server_down"))
 }
 
@@ -492,6 +540,60 @@ async fn models(State(host): State<Host>, Query(q): Query<HashMap<String, String
 
 async fn config(State(host): State<Host>) -> Response {
     read_json(&host, &["config", "show", "--json"]).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    alias: Option<String>,
+    review: Option<String>,
+}
+
+async fn launch_options(
+    State(host): State<Host>,
+    Path(name): Path<String>,
+    Query(q): Query<Selection>,
+) -> Response {
+    use crate::cli::{clients::Client, launch::options};
+    let Some(client) = Client::ALL.into_iter().find(|c| c.name() == name) else {
+        return error(StatusCode::BAD_REQUEST, "Unknown coding agent.");
+    };
+    let choice = match (q.alias, q.review) {
+        (None, None) => None,
+        (Some(a), Some(key)) if crate::hub::aliases::get(&a).is_some() && key.len() == 64 => {
+            Some((a, key))
+        }
+        _ => return error(StatusCode::BAD_REQUEST, "Invalid selection."),
+    };
+    let review =
+        tokio::task::spawn_blocking(move || options::window(client, host.server_port, choice));
+    if let Ok(Ok(Some(value))) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), review).await
+    {
+        return ([(header::CACHE_CONTROL, "no-store")], axum::Json(value)).into_response();
+    }
+    error(
+        StatusCode::CONFLICT,
+        "Options unavailable or changed. Check again.",
+    )
+}
+
+/// The CLI returns a valid JSON verdict even when launch isn't ready (exit 1).
+async fn launch_check(State(host): State<Host>, Path(client): Path<String>) -> Response {
+    if !actions::CLIENTS.contains(&client.as_str()) {
+        return error(StatusCode::BAD_REQUEST, "Unknown coding agent.");
+    }
+    let port = host.server_port.to_string();
+    let argv = ["launch", &client, "--port", &port, "--check", "--json"];
+    if let Ok((_, text, _)) = actions::output(&host.cli, &argv).await
+        && let Ok(v) = serde_json::from_str::<Value>(&text)
+        && v["schema_version"] == 1
+        && v["client"] == client
+        && v["port"] == host.server_port
+    {
+        return ([(header::CACHE_CONTROL, "no-store")], axum::Json(v)).into_response();
+    }
+    error(StatusCode::BAD_GATEWAY, "Launch check unavailable.")
 }
 
 async fn agents(State(host): State<Host>, Query(q): Query<HashMap<String, String>>) -> Response {

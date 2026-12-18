@@ -4,6 +4,9 @@
 //! server is waited for, and so is a `mrun cloud up` still starting its pod; a server with another
 //! model is offered a restart.
 
+pub(crate) mod options;
+mod readiness;
+
 use crate::cli::clients::{self, CODEX_RESERVED, Client};
 use crate::cli::serve::{self, StartError};
 use crate::cli::server::{self, Health, LoadEnd, ServerInfo};
@@ -19,6 +22,15 @@ pub struct LaunchArgs {
     /// Model to serve [default: the running server's, else this machine's default].
     #[arg(long, env = "MRUN_MODEL")]
     pub model: Option<String>,
+    /// Check readiness locally without starting, downloading or changing anything.
+    #[arg(long, requires="client", conflicts_with_all=["dry_run","yes","client_args"])]
+    pub check: bool,
+    /// Review local alternatives for an observed context shortfall. Unset MRUN_MODEL first.
+    #[arg(long, requires = "check")]
+    pub options: bool,
+    /// Print a machine-readable readiness result.
+    #[arg(long, requires = "check")]
+    pub json: bool,
     /// Print the environment and command instead of starting anything.
     #[arg(long)]
     pub dry_run: bool,
@@ -34,6 +46,12 @@ pub struct LaunchArgs {
 }
 
 pub fn run(args: LaunchArgs) -> u8 {
+    if args.options {
+        return options::run(args);
+    }
+    if args.check {
+        return readiness::run(args);
+    }
     launch(args).unwrap_or_else(StartError::report)
 }
 
@@ -49,7 +67,17 @@ fn launch(args: LaunchArgs) -> Result<u8, StartError> {
         .hint("drop it, or configure Codex yourself with 'mrun connect codex'")
         .into());
     }
+    if !args.dry_run && crate::cli::which(client.binary()).is_none() {
+        return Err(client_missing(client).into());
+    }
     let server = ensure_server(&args, client)?;
+    if args
+        .model
+        .as_ref()
+        .is_some_and(|wanted| !names_match(wanted, &server.model_id))
+    {
+        return Err(readiness::changed().into());
+    }
     check_min_context(client, &server.model_id, server.context, None)?;
     if client == Client::ClaudeCode {
         warn_settings_overrides();
@@ -62,15 +90,13 @@ fn launch(args: LaunchArgs) -> Result<u8, StartError> {
         print_dry_run(client, &setup, &args.client_args);
         return Ok(0);
     }
+    let binary = crate::cli::which(client.binary()).ok_or_else(|| client_missing(client))?;
     for (path, text) in &setup.files {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| internal(&e))?;
         }
         std::fs::write(path, text).map_err(|e| internal(&e))?;
     }
-    let Some(binary) = crate::cli::which(client.binary()) else {
-        return Err(client_missing(client).into());
-    };
     if client == Client::ClaudeCode {
         check_claude_version(&binary);
     }
@@ -226,13 +252,14 @@ fn restart(
             Code::InvalidArguments,
             format!("the running server serves '{served}', not '{model}'"),
         )
-        .hint(format!(
-            "'mrun stop', then 'mrun launch {} --model {model}'; or drop --model",
-            client.name()
-        ))
+        .hint("pull the replacement first and retry without --dry-run, or drop --model")
     };
     if args.dry_run {
         return Err(other().into());
+    }
+    let original = readiness::probe(args.port)?.ok_or_else(readiness::changed)?;
+    if original.model.as_deref() != Some(served) || original.context.is_none() {
+        return Err(readiness::changed().into());
     }
     let question = format!(
         "The server on port {} serves '{served}'. Stop it and start '{model}'?",
@@ -241,15 +268,112 @@ fn restart(
     if !crate::cli::confirm(&question, args.yes)? {
         return Err(other().into());
     }
-    crate::cli::stop::stop(args.port)?;
-    start(args, client, model, "")?;
+    // Resolve locally first. Never stop a working server to try a download.
+    validate_replacement(args, client, model)?;
+    let pid = original.pid;
+    if crate::cli::which(client.binary()).is_none() {
+        return Err(client_missing(client).into());
+    }
+    if !crate::cli::stop::is_mrun_process(pid) {
+        return Err(readiness::changed().into());
+    }
+    original.stop_if_unchanged(readiness::probe(args.port)?, |pid| {
+        crate::cli::stop::terminate(pid, &crate::cli::stop::pid_file(args.port))
+    })?;
+    detach(args, model)?;
     ServerInfo::fetch(args.port).map_err(Into::into)
+}
+
+/// Parse the same settings as the detached child, including config file defaults.
+fn serve_settings(port: u16, name: &str) -> Result<serve::ServeArgs, CliError> {
+    use clap::FromArgMatches;
+    let invalid = || {
+        CliError::new(
+            Code::InvalidArguments,
+            "review the local server settings with 'mrun config'",
+        )
+    };
+    let base = crate::cli::app::cli_command();
+    let config = crate::config::resolve(&base);
+    let command =
+        crate::config::apply(base, &config.settings, &config.file.map_err(|_| invalid())?);
+    let matches = command
+        .try_get_matches_from([
+            "mrun",
+            "serve",
+            "--model",
+            name,
+            "--port",
+            &port.to_string(),
+        ])
+        .map_err(|_| invalid())?;
+    let settings = serve::ServeArgs::from_arg_matches(
+        matches.subcommand_matches("serve").ok_or_else(invalid)?,
+    )
+    .map_err(|_| invalid())?;
+    if settings.relay.is_some() {
+        return Err(invalid());
+    }
+    Ok(settings)
+}
+
+fn validate_replacement(args: &LaunchArgs, client: Client, name: &str) -> Result<(), CliError> {
+    use crate::cli::model;
+    let options = serve_settings(args.port, name)?;
+    if !cfg!(feature = "engine") {
+        return Err(CliError::new(
+            Code::Internal,
+            "this build has no inference engine",
+        ));
+    }
+    let target = model::open(name)?;
+    model::preflight(&target, options.context)?;
+    let vision = model::vision(
+        &target,
+        &options.vision,
+        options.budget_gib,
+        options.context,
+    );
+    let mut weights = target.weights;
+    if !vision {
+        weights = weights.saturating_sub(model::tower_bytes(&target));
+    }
+    if model::drafter(
+        &target,
+        options.speculation,
+        vision,
+        options.budget_gib,
+        options.context,
+    )?
+    .is_some()
+        && let Some(pin) = target.alias.and_then(|a| a.drafter.as_ref())
+    {
+        weights = weights.saturating_add(pin.memory(options.lanes.unwrap_or(2).into()));
+    }
+    let device = hub::device_memory().ok_or_else(|| {
+        CliError::new(Code::DoesNotFit, "cannot verify memory for the replacement")
+    })?;
+    let fit = hub::fit_with(device, options.budget_gib, weights, &target.info);
+    let required = options.context.unwrap_or(client.min_context());
+    if !fit.fits || fit.max_context < required || weights == 0 {
+        return Err(CliError::new(Code::DoesNotFit,format!("the replacement cannot provide {required} tokens of context with the available memory")).hint("try a smaller model or free memory first"));
+    }
+    check_min_context(
+        client,
+        name,
+        options.context.unwrap_or(fit.max_context),
+        Some((weights, &target.info, fit.budget)),
+    )
 }
 
 /// Starts a detached server with `model`, pulling it first when it is not here. One
 /// confirmation covers both; `context` opens the question.
 fn start(args: &LaunchArgs, client: Client, model: &str, context: &str) -> Result<(), StartError> {
-    let ctx = Ctx::from_env();
+    let options = serve_settings(args.port, model)?;
+    if let Some(cap) = options.context {
+        check_min_context(client, model, cap, None)?;
+    }
+    let ctx = Ctx::from_env().with_budget(options.budget_gib);
     let (plan, local) = match hub::resolve(&ctx.paths, model) {
         Ok(local) => (None, local.manifest),
         Err(error) if error.code == Code::ModelNotFound => {
@@ -274,9 +398,14 @@ fn start(args: &LaunchArgs, client: Client, model: &str, context: &str) -> Resul
         if let Some((_, weights, info)) = &estimate {
             hub::check_available(device, model, *weights, info)?;
         }
-        if let Some((fit, weights, info)) = estimate
-            && fit.fits
-        {
+        if let Some((fit, weights, info)) = estimate {
+            if !fit.fits || options.context.is_some_and(|n| n > fit.max_context) {
+                return Err(CliError::new(
+                    Code::DoesNotFit,
+                    "model and requested context exceed the available memory budget",
+                )
+                .into());
+            }
             check_min_context(
                 client,
                 model,
@@ -304,6 +433,10 @@ fn start(args: &LaunchArgs, client: Client, model: &str, context: &str) -> Resul
     if let Some(plan) = &plan {
         block_on(download::download(&ctx, plan))?;
     }
+    detach(args, model)
+}
+
+fn detach(args: &LaunchArgs, model: &str) -> Result<(), StartError> {
     let child_args: Vec<OsString> = ["serve", "--model", model, "--port", &args.port.to_string()]
         .map(OsString::from)
         .into();

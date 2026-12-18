@@ -10,40 +10,21 @@ weight = 120
 
 ## How is mrun different from Ollama, LM Studio, llama.cpp or other MLX servers?
 
-Prefix reuse, the agent APIs, `launch` commands, a native binary and M1 support are common among
-local servers. What mrun claims:
-
-- A request served from the cache gets bit-identical output to recomputing its prompt.
-- Every miss names its cause and the message where the prompt changed, and every response says
-  how much could have been reused.
-- In a tool loop, mrun splices the model's generated token IDs back into the next prompt so the matching prefix can be reused.
-- A memory budget that holds.
-- An [independent benchmark](@/docs/benchmarks.md) that reports every cell, including losses.
-
-mrun has no on-disk cache that survives a restart. Its speculative decoding runs only while a
-single request is decoding.
-
-## Why not just use mlx-lm's server?
-
-mlx-lm is the reference implementation, and mrun checks its output against it. On an M4 Pro,
-mrun's prefill is 92–98 % and its decode 94–108 % of mlx-lm 0.32.0 on Qwen3-8B and Qwen3.5-9B
-(see [Benchmarks](@/docs/benchmarks.md)). mrun adds the Anthropic Messages and OpenAI Responses
-APIs, admission control, a bounded queue, a memory budget and an explanation for every cache miss.
+mrun serves Chat Completions, Anthropic Messages and Responses on one local port.
+It shows how many tokens each turn reused, where reuse stopped and whether a prompt
+fits the startup memory budget. Cached state lasts for the server session.
+[Compare servers on your workload](@/docs/benchmarks.md).
 
 ## Does the prefix cache change the model's output?
 
-No. Reuse requires identical token ids and model identity, and a request served from the cache
-gets bit-identical output to recomputing its prompt from empty state. `--no-cache` can differ in
-the low bits, because a reply computed token by token rounds differently from the same reply read
-back as a prompt ([details](@/docs/prefix-cache.md#exactness)).
+With the same model, tokens and chunk schedule, a cache hit must match recomputation.
+Disabling the cache can change the chunk schedule and floating-point rounding.
+[How exact reuse works](@/docs/prefix-cache.md#exactness)
 
 ## Does speculative decoding change the output?
 
-No. mrun drafts the next tokens with the alias's DFlash drafter or from earlier text in the prompt
-and the reply, checks up to 7 at once on the GPU, and keeps a drafted token only where plain
-decoding would have produced it, sampled with the same random draw. Replies are identical with
-`--speculation off`; it only saves passes. It drafts only while that is measured faster on the
-request.
+The model verifies each proposal against ordinary decoding using the same random draws.
+Drafting can save time or add overhead. [Compare both modes](@/docs/benchmarks.md#measured-results).
 
 ## Which models are supported?
 
@@ -72,8 +53,8 @@ No. mrun runs MLX-format models from Hugging Face, such as those published by ml
 
 ## Do MCP servers and skills work?
 
-Yes. They run in your agent, which sends their tools and instructions to mrun like any others.
-mrun's own chats can call MCP servers too, sandboxed and asking before each call. See
+Yes. Your coding agent manages its tools and skills. In mrun Chat, **Add skill** imports a local
+`SKILL.md` as user instructions. MCP servers and permissions are configured separately. See
 [MCP and skills](@/docs/mcp-and-skills.md).
 
 ## Does it run on Linux, Windows or NVIDIA GPUs?
@@ -90,11 +71,10 @@ Each lane keeps its conversation, and the prefix cache keeps the others as branc
 
 ## Does mrun send any data anywhere?
 
-No. It listens on loopback only, has no telemetry and does not log prompts. After `mrun pull` it
-works offline. Agents run their own tools; in mrun's chats, `search`, `fetch`, `browser` and
-remote MCP servers reach the network only on a call you allow. Two opt-in exceptions: a
-[Mac pool](@/docs/pool.md) sends a member's prompts to the host Mac, and
-[`mrun cloud`](@/docs/cloud.md) sends prompts to a rented RunPod GPU.
+Local inference stays on your Mac and works offline once weights are available.
+Model downloads, connected agents and network tools can contact external services.
+A [Mac pool](@/docs/pool.md) sends prompts to the host. [Remote GPU](@/docs/cloud.md)
+sends them to RunPod. Both require opting in. Recording a trace saves prompts locally.
 
 ## How good is a local model compared to a frontier API?
 

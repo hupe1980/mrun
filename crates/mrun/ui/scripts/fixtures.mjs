@@ -3,6 +3,7 @@
 
 const gib = 1024 ** 3;
 const finished = (id, f) => ({
+  timing: { queue_us: 45000, prefill_us: 210000, worker_ttft_us: 265000, committed_tokens: 210, first_commit_us: 266000, last_commit_us: 5240000, total_us: 5290000, client_useful_us: null },
   id, api: "messages", generated: 210, ttft_ms: 310, decode_tps: 42.1, stop: "end", divergence: null, message: null, unreused: 0, ...f,
 });
 
@@ -32,7 +33,12 @@ export const status = {
     finished(8, { prompt_tokens: 14380, cached: 14212, processed: 168, cause: "diverged", message: { index: 3, role: "user" } }),
     finished(9, { prompt_tokens: 22480, cached: 20500, processed: 1980, cause: "diverged", message: { index: 6, role: "tool" } }),
     finished(10, { prompt_tokens: 24100, cached: 24060, processed: 40, cause: null, speculation: { drafted: 168, accepted: 131, passes: 52 } }),
-    finished(11, { prompt_tokens: 26000, cached: 0, processed: 26000, cause: "evicted" }),
+    finished(11, { speculation: { drafted: 9, accepted: 4, passes: 3 }, verification: {
+      bins: [
+        { source: "lookup", proposed: 3, checked: 3, rows: 3, accepted: 0, count: 1 },
+        { source: "lookup", proposed: 3, checked: 3, rows: 4, accepted: 2, count: 2 },
+      ], dropped: 0,
+    }, prompt_tokens: 26000, cached: 0, processed: 26000, cause: "evicted" }),
   ],
   lanes: { configured: 2, busy: 2 },
   speculation: { mode: "auto", drafted: 4120, accepted: 3190, passes: 1450 },
@@ -46,7 +52,7 @@ const model = (m) => ({
 export const models = [
   model({ name: "qwen3.6", alias: "qwen3.6", repo: "mlx-community/Qwen3.6-35B-A3B-4bit", size: 19.4 * gib, recommended: true, serving: true, max_context: 221819, verdict: "Fits with 221,819 tokens." }),
   model({ name: "qwen3.5", alias: "qwen3.5", repo: "mlx-community/Qwen3.5-9B-4bit", size: 5.57 * gib, preview: true, memory: { fixed: 6.4 * gib, per_token: 33 * 1024 }, verdict: "Fits with 262,144 tokens." }),
-  model({ name: "mlx-community/Qwen3-8B-4bit", alias: null, repo: "mlx-community/Qwen3-8B-4bit", size: 4.3 * gib, fit: "tight", max_context: 40960, memory: { fixed: 5.2 * gib, per_token: 144 * 1024 }, verdict: "Fits with 40,960 tokens, less than the 65,536 coding agents need." }),
+  model({ name: "mlx-community/Qwen3-8B-4bit", alias: null, repo: "mlx-community/Qwen3-8B-4bit", size: 4.3 * gib, fit: "tight", max_context: 40960, memory: { fixed: 5.2 * gib, per_token: 144 * 1024 }, verdict: "Fits with 40,960 tokens. Enough context for Codex, below the minimum for Claude Code and OpenCode." }),
   model({ name: "qwen3.8-big", alias: "qwen3.8-big", repo: "mlx-community/Qwen3.8-235B-A22B-4bit", size: 124 * gib, pulled: false, fit: "wont_fit", verdict: "Does not fit the budget of 32 GB." }),
 ];
 

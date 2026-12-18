@@ -92,7 +92,7 @@ pub fn write_tiny_qwen3_with(dir: &Path, shape: TinyQwen3) -> Result<(), tensor:
     let mut tensors: Vec<(String, Array)> = Vec::new();
     let mut dense = |name: String, rows: i32, cols: i32, seed: &mut u64| {
         let data = noise(seed, (rows * cols) as usize, 0.3);
-        tensors.push((name, Array::from_f32(&data, &[rows, cols])));
+        tensors.push((name, Array::try_from_f32(&data, &[rows, cols]).unwrap()));
     };
     dense("model.embed_tokens.weight".into(), vocab, HIDDEN, &mut seed);
     dense("lm_head.weight".into(), vocab, HIDDEN, &mut seed);
@@ -131,7 +131,7 @@ pub fn write_tiny_qwen3_with(dir: &Path, shape: TinyQwen3) -> Result<(), tensor:
             .iter()
             .map(|x| 1.0 + x)
             .collect();
-        tensors.push((name, Array::from_f32(&data, &[n])));
+        tensors.push((name, Array::try_from_f32(&data, &[n]).unwrap()));
     };
     for i in 0..LAYERS {
         let p = format!("model.layers.{i}");
@@ -185,7 +185,7 @@ pub fn write_tiny_dflash(
     let mut tensors: Vec<(String, Array)> = Vec::new();
     let mut dense = |name: String, rows: i32, cols: i32, seed: &mut u64| {
         let data = noise(seed, (rows * cols) as usize, 0.3);
-        tensors.push((name, Array::from_f32(&data, &[rows, cols])));
+        tensors.push((name, Array::try_from_f32(&data, &[rows, cols]).unwrap()));
     };
     dense(
         "fc.weight".into(),
@@ -230,7 +230,7 @@ pub fn write_tiny_dflash(
             .iter()
             .map(|x| 1.0 + x)
             .collect();
-        tensors.push((name, Array::from_f32(&data, &[n])));
+        tensors.push((name, Array::try_from_f32(&data, &[n]).unwrap()));
     };
     for i in 0..LAYERS {
         let p = format!("layers.{i}");
@@ -258,15 +258,11 @@ pub fn fixture(name: &str) -> PathBuf {
 
 /// Loads `dir` on the CPU backend with a 16 GiB device, optionally lowering the budget.
 pub fn load_cpu(dir: &Path, budget: Option<u64>) -> Result<NuvecEngine, NuvecLoadError> {
-    load_on(dir, budget, true)
-}
-
-fn load_on(dir: &Path, budget: Option<u64>, cpu: bool) -> Result<NuvecEngine, NuvecLoadError> {
     NuvecEngine::load(
         dir,
         LoadOptions {
             identity: dir.display().to_string(),
-            cpu,
+            backend: tensor::Backend::Cpu,
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,

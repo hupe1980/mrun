@@ -513,7 +513,7 @@ impl Engine for ScriptedEngine {
         last: u32,
         draft: &[u32],
         sampling: &Sampling,
-    ) -> Result<Vec<u32>, EngineError> {
+    ) -> Result<mrun_engine::Verification, EngineError> {
         if self.max_draft > 0 && draft.len() > self.max_draft as usize {
             return Err(EngineError::DraftTooLong {
                 draft: draft.len() as u32,

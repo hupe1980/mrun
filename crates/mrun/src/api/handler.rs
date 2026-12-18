@@ -110,7 +110,7 @@ fn auxiliary(headers: &HeaderMap) -> bool {
 }
 
 /// The loaded model, unless the server is loading or shutting down.
-fn accepting(state: &ServerState) -> Result<Arc<Loaded>, ApiError> {
+pub(super) fn accepting(state: &ServerState) -> Result<Arc<Loaded>, ApiError> {
     if state.tracker.stage() != Stage::Serving {
         return Err(
             ApiError::new(ErrorKind::Overloaded, "the server is shutting down").with_retry_after(5),

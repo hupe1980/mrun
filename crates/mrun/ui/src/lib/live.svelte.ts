@@ -32,6 +32,7 @@ class Live {
       this.app = await host.state();
       this.unauthorized = false;
     } catch (e) {
+      this.reachable = false;
       if (e instanceof HostError && e.status === 401) this.unauthorized = true;
       return;
     }
@@ -76,12 +77,12 @@ class Live {
     }
   }
 
-  start(): void {
+  start(): () => void {
     const run = () => void this.tick();
     run();
     void this.refreshModels();
     this.#timer = setInterval(run, 1000);
-    document.addEventListener("visibilitychange", () => {
+    const visibility = () => {
       if (document.hidden && this.#timer) {
         clearInterval(this.#timer);
         this.#timer = null;
@@ -89,7 +90,13 @@ class Live {
         run();
         this.#timer = setInterval(run, 1000);
       }
-    });
+    };
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      document.removeEventListener("visibilitychange", visibility);
+      if (this.#timer !== null) clearInterval(this.#timer);
+      this.#timer = null;
+    };
   }
 }
 

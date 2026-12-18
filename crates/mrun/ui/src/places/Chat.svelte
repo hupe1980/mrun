@@ -3,13 +3,16 @@
   // A flat list of chats, a reply that streams and stops on Esc keeping what arrived, a stats
   // line under each reply, and the inspector for the system prompt and sampling (FR-010a).
   import { onMount, tick } from "svelte";
+  import SkillReview from "../components/SkillReview.svelte";
   import Attachments from "../components/Attachments.svelte";
   import Inspector from "../components/Inspector.svelte";
   import Message from "../components/Message.svelte";
   import Symbol from "../components/Symbol.svelte";
   import ToolsPicker from "../components/ToolsPicker.svelte";
-  import { blocks, estimate, fence, readAttachment } from "../lib/attach";
-  import { countTokens, host, streamMessages } from "../lib/api";
+  import { ask as confirmAction, asking } from "../lib/ask.svelte";
+  import { readSkill } from "../lib/skill";
+  import { blocks, fence, readAttachment } from "../lib/attach";
+  import { promptFit, type Fit, host, streamMessages } from "../lib/api";
   import { exportMarkdown, searchHit, tokens } from "../lib/format";
   import { copyText } from "../lib/clipboard";
   import { live } from "../lib/live.svelte";
@@ -19,11 +22,12 @@
 
   let { active }: { active: boolean } = $props();
 
+  let sequence = 0;
   const fresh = (): Chat => {
     const now = new Date().toISOString();
     return {
       id: Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join(""),
-      title: "New Chat",
+      title: ++sequence === 1 ? "New Chat" : `New Chat ${sequence}`,
       created: now,
       updated: now,
       model: null,
@@ -38,17 +42,12 @@
   // svelte-ignore state_referenced_locally
   let currentId = $state(chats[0]!.id);
   let query = $state("");
-  let draft = $state("");
   let streaming = $state<AbortController | null>(null);
   /** The running reply, so Edit and Regenerate can stop it and wait (019 FR-004). */
   let running: Promise<void> | null = null;
-  /** The index of the question being edited in place. */
-  let editing = $state<number | null>(null);
-  /** Files waiting for the next message, and the ones refused with their reason (020 US1). */
-  let pending = $state<Attachment[]>([]);
   /** The served model reads images (009, `/v1/models` `input_modalities`). */
   let vision = $state(false);
-  let refused = $state<{ name: string; reason: string }[]>([]);
+
   let picker: HTMLInputElement | undefined = $state();
   let dragging = $state(false);
   let inspector = $state(false);
@@ -77,6 +76,135 @@
   const ask = $derived(keep === null && current.messages.length === 0 && chats.length === 1);
   const ready = $derived(live.state !== "stopped" && live.state !== "loading" && model !== null);
   const toolsOn = $derived(current.tools ?? []);
+  type Slot = { id: number; bytes: number; name: string; skill: boolean; item?: Attachment };
+  function empty() {
+    return { text: "", bytes: 0, slots: [] as Slot[], editing: null as number | null, editText: "",
+      refused: [] as { name: string; reason: string }[], notice: "", destination: "", unknown: false, locked: false };
+  }
+  type Draft = ReturnType<typeof empty>;
+  // Separate from Chat so serialization, search and exports can only see committed turns.
+  // svelte-ignore state_referenced_locally
+  let drafts = $state<Record<string, Draft>>({ [currentId]: empty() });
+  const work = $derived(drafts[currentId]!);
+  const pending = $derived(work.slots.flatMap(s => s.item ? [s.item] : []));
+  const files = $derived(work.slots.flatMap(s => !s.skill && s.item ? [s.item] : []));
+  const reading = $derived(work.slots.length !== pending.length);
+  const occupied = (d?: Draft) => !!d && Boolean(d.text || d.slots.length || d.editing !== null || d.refused.length || d.unknown);
+  let slotId = 0;
+  let skillPicker = $state<HTMLInputElement>();
+  let submitting = $state("");
+  let fit = $state<Fit | null>(null);
+  let fitStatus = $state("");
+  let check: AbortController | undefined;
+  const remote = $derived(Boolean(live.status?.remote || live.status?.pod || live.status?.pool));
+  const generation = $derived(live.status?.generation);
+  const destination = $derived(JSON.stringify([model, generation, live.status?.model?.identity, live.status?.pod?.id,
+    live.status?.pool?.name, remote, live.app?.server.port]));
+  const changed = $derived(Boolean(work.destination && work.destination !== destination));
+  const canCheck = $derived(!changed && !work.unknown && work.editing === null && ready && !remote && !!generation && !reading && !work.locked && !streaming && !toolsBusy);
+  const hasInput = $derived(Boolean(work.text.trim() || pending.length));
+  const blocked = $derived(work.editing !== null || !hasInput || !ready || reading || work.locked || work.unknown || changed || !!fit?.remove);
+
+  function invalidate() {
+    check?.abort();
+    check = undefined;
+    fit = null;
+    fitStatus = "";
+  }
+
+  // Observe only small settings and revision signals. Never render a prompt per keystroke.
+  $effect(() => {
+    void [currentId, destination, ready, active, thinkingFamily, work.text, pending,
+      current.system, current.thinking, current.messages.length, JSON.stringify(current.sampling),
+      JSON.stringify(current.tools), tools.list, work.editing];
+    invalidate();
+    return () => check?.abort();
+  });
+
+  async function review() {
+    if (!canCheck || !generation || !hasInput || check || fit) return;
+    const controller = new AbortController();
+    check = controller;
+    fitStatus = "Checking fit…";
+    const timeout = setTimeout(() => {
+      if (check !== controller) return;
+      invalidate();
+      fitStatus = "Check timed out. Try again.";
+    }, 2000);
+    try {
+      const result = await promptFit(proposal().body, generation, controller.signal);
+      if (controller.signal.aborted) return;
+      fit = result;
+      fitStatus = "";
+    } catch {
+      if (!controller.signal.aborted) fitStatus = "Fit unavailable. Check the local model and retry.";
+    } finally {
+      clearTimeout(timeout);
+      if (check === controller) check = undefined;
+    }
+  }
+
+  function reserve(d: Draft, delta: number) {
+    if (delta <= 0 && occupied(d)) { d.notice = ""; return true; }
+    const all = Object.values(drafts);
+    if ((!occupied(d) && all.filter(occupied).length >= 8) ||
+        all.reduce((n, x) => n + x.bytes + x.slots.reduce((a,b) => a + b.bytes, 0), 0) + delta > 32 * 1024 ** 2) {
+      d.notice = "Draft limit reached (8 drafts or 32 MiB). Remove a file or discard a draft.";
+      return false;
+    }
+    d.notice = "";
+    if (!occupied(d)) d.destination = destination;
+    return true;
+  }
+
+  function typeText(value: string, editing = false) {
+    const key = editing ? "editText" : "text";
+    // A long paste followed by typing must not allocate a copy of the entire draft twice per key.
+    const old = work[key];
+    const delta = value.startsWith(old) && !/[\uD800-\uDBFF]$/.test(old)
+      ? new TextEncoder().encode(value.slice(old.length)).length
+      : new TextEncoder().encode(value).length - new TextEncoder().encode(old).length;
+    if (work.locked || !reserve(work,delta)) { if (!editing && composer) composer.value = work.text; return; }
+    work.bytes += delta;
+    work[key] = value;
+    if (!occupied(work)) work.destination = "";
+    invalidate();
+  }
+
+  function select(id: string) {
+    drafts[id] ??= empty();
+    currentId = id;
+    toolsOpen = false;
+    invalidate();
+    void tick().then(() => composer?.focus());
+  }
+
+  async function confirmLoss(id: string, deleting: boolean) {
+    const owner = drafts[id];
+    const selection = currentId;
+    const chat = chats.find(c => c.id === id);
+    if (!chat || owner?.locked || asking.question) return false;
+    const text = owner?.text;
+    const edit = owner?.editText;
+    const slots = owner?.slots;
+    const answer = await confirmAction(
+      deleting ? `Delete “${chat.title}” and its draft?` : `Discard draft in “${chat.title}”?`,
+      deleting ? "Delete" : "Discard",
+      { destructive: true, detail: deleting ? "This removes the conversation and unsent work." : "Sent messages will stay." },
+    );
+    return answer && selection === currentId && drafts[id] === owner && owner?.text === text &&
+      owner?.editText === edit && owner?.slots === slots && !owner?.locked && submitting !== id;
+  }
+
+  async function discard() {
+    const id = currentId;
+    if (await confirmLoss(id, false)) {
+      drafts[id] = empty();
+      invalidate();
+    }
+    composer?.focus();
+  }
+
   // The privacy line names the remote hosts this chat's tools reach (FR-008).
   $effect(() => {
     tools.hosts = toolsOn
@@ -91,12 +219,13 @@
   onMount(async () => {
     if (live.app?.prefs?.keep_chats) {
       try {
+        const initial = currentId;
         const list = await host.chats();
         const loaded = await Promise.all(list.map((c) => host.chat(c.id)));
-        if (loaded.length) {
-          chats = [...loaded, ...chats.filter((c) => c.messages.length)];
-          if (!chats.length) chats = [fresh()];
-          currentId = chats[0]!.id;
+        if (loaded.length && live.app?.prefs?.keep_chats) {
+          const untouched = initial === currentId && !occupied(work) && !current.messages.length;
+          chats = [...chats.filter(c => !untouched || c.id !== initial), ...loaded.filter(c => !chats.some(x => x.id === c.id))];
+          if (untouched && chats.length) select(chats[0]!.id);
         }
       } catch {
         /* kept chats unreadable: start empty */
@@ -106,10 +235,13 @@
 
   // The model's own sampling defaults and whether it thinks (from the public models route).
   $effect(() => {
+    const expected = destination;
+    vision = thinkingFamily = false;
     if (!model) return;
     host
       .modelInfo(model)
       .then((info) => {
+        if (expected !== destination) return;
         const d = (info as any).defaults;
         if (d) defaults = d;
         thinkingFamily = Boolean((info as any).thinking);
@@ -124,9 +256,10 @@
 
   function newChat() {
     const c = fresh();
-    chats = [c, ...chats.filter((x) => x.messages.length > 0)];
-    currentId = c.id;
-    void tick().then(() => composer?.focus());
+    chats = [c, ...chats.filter(x => x.messages.length || occupied(drafts[x.id]) || x.id === submitting)];
+    for (const id of Object.keys(drafts)) if (!chats.some(x => x.id === id)) delete drafts[id];
+    query = "";
+    select(c.id);
   }
 
   async function choose(keepChats: boolean) {
@@ -172,79 +305,54 @@
     ];
   }
 
-  async function send(text = draft.trim()) {
-    if ((!text && !pending.length) || streaming || toolsBusy || !ready) return;
+  function proposal() {
+    const question: Msg = { role: "user", text: work.text.trim(), ...(pending.length ? { attachments: pending } : {}) };
+    return { question, body: request({ ...current, messages: [...current.messages, question] }) };
+  }
+
+  type Submission = { body: Record<string, unknown>; accept: () => void };
+  async function send() {
+    if (blocked || streaming || toolsBusy || submitting || asking.question) return;
     const chat = current;
-    const files = pending;
-    draft = "";
-    pending = [];
-    refused = [];
-    if (chat.messages.length === 0) chat.title = (text.split("\n")[0] || files[0]!.name).slice(0, 60);
-    chat.model = model;
-    chat.messages.push(files.length ? { role: "user", text, attachments: files } : { role: "user", text });
-    await reply(chat);
-  }
-
-  // The server's count for a file alone: one user message with it, minus an empty one (the
-  // template's own tokens; research R2), per model.
-  let overhead: { model: string; tokens: number } | null = null;
-  async function fileTokens(a: Attachment): Promise<number> {
-    if (overhead?.model !== model) overhead = { model: model!, tokens: await countTokens({ model, messages: [{ role: "user", content: "" }] }) };
-    const one = a.image ? blocks({ text: "", attachments: [a] }) : fence(a.name, a.text);
-    const all = await countTokens({ model, messages: [{ role: "user", content: one }] });
-    return Math.max(0, all - overhead.tokens);
-  }
-
-  /** Tokens the chat would send now, with the files waiting; `null` without a server. */
-  async function conversationTokens(files: Attachment[]): Promise<number | null> {
-    if (!ready) return null;
-    const draftChat = { ...current, messages: [...current.messages, { role: "user" as const, text: draft, attachments: files }] };
-    const body = request(draftChat);
-    return countTokens({ model: body.model, system: body.system, messages: body.messages });
-  }
-
-  /** Reads, counts and checks each file against what is left of the context (FR-001–FR-003). */
-  async function addFiles(files: Iterable<File>) {
-    const capacity = live.status?.budget?.kv_capacity_tokens ?? null;
-    for (const file of files) {
-      const read = await readAttachment(file, vision);
-      if (!read.ok) {
-        refused = [...refused, { name: read.name, reason: read.reason }];
-        continue;
-      }
-      const a = read.attachment;
-      try {
-        if (ready) {
-          a.tokens = await fileTokens(a);
-          a.estimated = false;
-        }
-        const used = await conversationTokens(pending);
-        if (capacity !== null && used !== null && used + a.tokens > capacity) {
-          const left = Math.max(0, capacity - used);
-          refused = [...refused, { name: a.name, reason: `${tokens(a.tokens)} tokens; ${tokens(left)} are left in this chat's context.` }];
-          continue;
-        }
-      } catch {
-        a.tokens = estimate(a.bytes);
-        a.estimated = true;
-      }
-      pending = [...pending, a];
+    const owner = work;
+    const { question, body } = proposal();
+    owner.locked = true;
+    owner.notice = "";
+    invalidate();
+    try {
+      await reply(chat, { body, accept() {
+        if (drafts[chat.id] !== owner) return;
+        if (!chat.messages.length) chat.title = (question.text.split("\n")[0] || question.attachments?.[0]?.name || "Chat").slice(0,60);
+        chat.model = String(body.model);
+        chat.messages.push(question);
+        drafts[chat.id] = empty();
+      } });
+    } finally {
+      owner.locked = false;
     }
   }
 
-  // Counts belong to a model: take them again when the served model changes (Edge Cases).
-  let countedFor: string | null = null;
-  $effect(() => {
-    const m = model;
-    if (!m || m === countedFor) return;
-    countedFor = m;
-    const files = pending;
-    if (!files.length) return;
-    void Promise.all(files.map(async (a) => ({ ...a, tokens: await fileTokens(a).catch(() => estimate(a.bytes)), estimated: false }))).then(
-      (recounted) => (pending = recounted),
-    );
-  });
-
+  async function addFiles(files: Iterable<File>, skill = false) {
+    const d = work;
+    if (d.locked || asking.question) return;
+    const id = currentId;
+    for (const file of files) {
+      if (d.slots.length >= 32) { d.notice = "Remove a file before adding more (32 per draft)."; break; }
+      if (!reserve(d, file.size)) break;
+      const slot = ++slotId;
+      d.slots.push({ id: slot, bytes: file.size, name: file.name.slice(0,255), skill });
+      const read = skill ? readSkill(file) : readAttachment(file, vision);
+      void read.catch(() => ({ ok: false as const, name: file.name, reason: "Could not read the file." })).then(result => {
+        if (drafts[id] !== d) return;
+        const target = d.slots.find(s => s.id === slot);
+        if (!target) return;
+        if (!result.ok) {
+          d.refused = [...d.refused.slice(-7), { name: result.name, reason: result.reason }];
+          d.slots = d.slots.filter(s => s !== target);
+        } else target.item = { ...result.attachment, estimated: true };
+      });
+    }
+  }
   function onDrop(e: DragEvent) {
     dragging = false;
     if (!e.dataTransfer?.files.length) return;
@@ -261,24 +369,28 @@
   }
 
   async function exportChat(c: Chat, save: boolean) {
+    const owner = work;
     const text = exportMarkdown(c, fence);
     if (!save) {
-      if (!(await copyText(text))) refused = [{ name: c.title, reason: "Couldn't copy." }];
+      if (!(await copyText(text))) owner.refused = [{ name: c.title, reason: "Couldn't copy." }];
       return;
     }
-    await host.exportChat(c.title, text).catch((e) => (refused = [{ name: c.title, reason: String((e as Error).message) }]));
+    await host.exportChat(c.title, text).catch((e) => (owner.refused = [{ name: c.title, reason: String((e as Error).message) }]));
   }
 
-  function reply(chat: Chat): Promise<void> {
-    running = converse(chat).finally(() => (running = null));
+  function reply(chat: Chat, submission?: Submission): Promise<void> {
+    submitting = chat.id;
+    running = converse(chat, submission).finally(() => { running = null; submitting = ""; });
     return running;
   }
 
   /** Replies, runs the tools a reply calls (each allowed first), and replies again (FR-005). */
-  async function converse(chat: Chat) {
+  async function converse(chat: Chat, submission?: Submission) {
+    const target = destination;
     for (let round = 1; ; round++) {
-      const msg = await replyNow(chat);
-      if (!msg.tools?.length || msg.error || msg.stats?.stop === "stopped") return;
+      if (destination !== target) return;
+      const msg = await replyNow(chat, round === 1 ? submission : undefined);
+      if (destination !== target || !msg.tools?.length || msg.error || msg.stats?.stop === "stopped") return;
       if (!(await runTools(chat, msg))) return;
       await persist(chat);
       if (round >= ROUNDS) {
@@ -358,10 +470,20 @@
     }
   }
 
-  async function replyNow(chat: Chat): Promise<Msg> {
-    const body = request(chat);
-    chat.messages.push({ role: "assistant", text: "" });
-    const msg = chat.messages[chat.messages.length - 1] as Msg;
+  async function replyNow(chat: Chat, submission?: Submission) {
+    const body = submission?.body ?? request(chat);
+    const owner = drafts[chat.id]!;
+    let accepted = false;
+    let complete = false;
+    let msg: Msg = { role: "assistant", text: "" };
+    function accept() {
+      if (accepted) return;
+      accepted = true;
+      submission?.accept();
+      chat.messages.push(msg);
+      msg = chat.messages.at(-1)!;
+    }
+    if (!submission) accept();
     const controller = new AbortController();
     streaming = controller;
     const started = performance.now();
@@ -373,6 +495,11 @@
     void scrollDown();
     try {
       for await (const ev of streamMessages(body, controller.signal)) {
+        if (ev.type === "usage") accept();
+        if (!accepted) {
+          if (ev.type === "error" && ev.refused) owner.notice = "Message refused. Check the input and context size, then try again.";
+          continue;
+        }
         switch (ev.type) {
           case "meta":
             stats.miss = ev.miss;
@@ -403,6 +530,7 @@
             output = ev.tokens;
             break;
           case "stop":
+            complete = true;
             stats.stop = ev.reason === "max_tokens" ? "length" : ev.reason === "tool_use" ? "tools" : "end";
             break;
           case "speculation":
@@ -433,6 +561,15 @@
         stats.stop = "error";
       }
     }
+    if (!accepted) {
+      streaming = null;
+      if (!owner.notice) owner.unknown = true;
+      return { role: "assistant", text: "", error: "Not confirmed" } as Msg;
+    }
+    if (!complete && !msg.error && stats.stop !== "stopped") {
+      msg.error = "The reply ended before completion.";
+      stats.stop = "error";
+    }
     const end = performance.now();
     if (first !== null) {
       stats.ttft_ms = first - started;
@@ -449,7 +586,7 @@
       delete c.raw;
     }
     // A stopped reply's calls never run.
-    if (stats.stop === "stopped") msg.tools = msg.tools?.filter((c) => c.state !== "pending");
+    if (stats.stop === "stopped" || msg.error) msg.tools = msg.tools?.filter((c) => c.state !== "pending");
     msg.stats = stats;
     streaming = null;
     chat.updated = new Date().toISOString();
@@ -466,36 +603,68 @@
 
   /** Stops a running reply (as Stop does) and waits until it has settled. */
   async function settle() {
-    if (!streaming && !toolsBusy) return;
+    if (!running) return;
     stop();
     await running;
   }
 
   async function regenerate() {
-    await settle();
     const chat = current;
-    if (!ready || chat.messages.at(-1)?.role !== "assistant") return;
-    chat.messages.pop();
-    await reply(chat);
+    if (submitting && submitting !== chat.id) return;
+    await settle();
+    if (chat !== current || !ready || changed || submitting || work.unknown || chat.messages.at(-1)?.role !== "assistant") return;
+    const messages = chat.messages.slice(0, -1);
+    await submitRevision(chat, messages, () => { chat.messages = messages; });
   }
 
   function startEdit(index: number) {
-    if (current.messages[index]?.role === "user") editing = index;
+    const m = current.messages[index];
+    if (m?.role !== "user" || work.locked) return;
+    const bytes = new TextEncoder().encode(m.text).length;
+    if (!reserve(work, bytes - new TextEncoder().encode(work.editText).length)) return;
+    work.bytes += bytes - new TextEncoder().encode(work.editText).length;
+    work.editText = m.text;
+    work.editing = index;
+  }
+
+  function cancelEdit() {
+    if (work.locked) return;
+    work.bytes -= new TextEncoder().encode(work.editText).length;
+    work.editText = "";
+    work.editing = null;
+    composer?.focus();
   }
 
   /** Sends an edited question: the chat continues from it, the later turns are dropped. */
   async function commitEdit(index: number, text: string) {
-    await settle();
     const chat = current;
-    editing = null;
-    if (!ready) return;
-    const defaultTitle = index === 0 && chat.title === chat.messages[0]!.text.split("\n")[0]!.slice(0, 60);
-    // The question keeps its files; only its text was edited.
-    const files = chat.messages[index]!.attachments;
-    chat.messages = chat.messages.slice(0, index);
-    chat.messages.push(files?.length ? { role: "user", text, attachments: files } : { role: "user", text });
-    if (defaultTitle) chat.title = text.split("\n")[0]!.slice(0, 60);
-    await reply(chat);
+    if (submitting && submitting !== chat.id) return;
+    await settle();
+    if (chat !== current) return;
+    if (!ready || changed || submitting || work.unknown || work.editing !== index) return;
+    const original = chat.messages[index]!;
+    const messages = [...chat.messages.slice(0,index), { ...original, text }];
+    await submitRevision(chat, messages, () => {
+      if (index === 0 && chat.title === original.text.split("\n")[0]!.slice(0,60))
+        chat.title = text.split("\n")[0]!.slice(0,60);
+      chat.messages = messages;
+      const owner = drafts[chat.id]!;
+      owner.bytes -= new TextEncoder().encode(owner.editText).length;
+      owner.editText = "";
+      owner.editing = null;
+    });
+  }
+
+  async function submitRevision(chat: Chat, messages: Msg[], accept: () => void) {
+    const owner = work;
+    owner.locked = true;
+    owner.notice = "";
+    invalidate();
+    try {
+      await reply(chat, { body: request({ ...chat, messages }), accept });
+    } finally {
+      owner.locked = false;
+    }
   }
 
   function chatMenu(e: MouseEvent | KeyboardEvent, c: Chat) {
@@ -508,16 +677,19 @@
       "-",
       { id: "delete", title: "Delete Chat", destructive: true, enabled: some },
     ]).then((id) => {
-      if (id === "open") currentId = c.id;
+      if (id === "open") select(c.id);
       else if (id === "copy-md" || id === "save-md") void exportChat(c, id === "save-md");
       else if (id === "delete") void remove(c.id);
     });
   }
 
   async function remove(id: string) {
+    if (id === submitting) return;
+    if (occupied(drafts[id]) && !(await confirmLoss(id, true))) return;
+    delete drafts[id];
     chats = chats.filter((c) => c.id !== id);
     if (!chats.length) chats = [fresh()];
-    if (currentId === id) currentId = chats[0]!.id;
+    if (currentId === id) select(chats[0]!.id);
     if (live.app?.prefs?.keep_chats) await host.deleteChat(id).catch(() => {});
   }
 
@@ -527,7 +699,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (!active) return;
+    if (!active || asking.question) return;
     const cmd = e.metaKey || e.ctrlKey;
     if ((e.key === "Escape" || (cmd && e.key === ".")) && (streaming || toolsBusy)) {
       e.preventDefault();
@@ -549,7 +721,7 @@
   }
 
   function onComposerKey(e: KeyboardEvent) {
-    if (e.key === "ArrowUp" && !draft && !streaming) {
+    if (e.key === "ArrowUp" && !work.text && !streaming) {
       // ↑ in an empty composer edits the last question, as in Messages.
       const last = current.messages.map((m) => m.role).lastIndexOf("user");
       if (last >= 0) {
@@ -578,15 +750,16 @@
     <ul>
       {#each visible as { c, hit } (c.id)}
         <li>
-          <button class="item" class:current={c.id === currentId} onclick={() => ((currentId = c.id), (editing = null))} oncontextmenu={(e) => chatMenu(e, c)} onkeydown={(e) => (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && chatMenu(e, c)}>
+          <button class="item" class:current={c.id === currentId} onclick={() => select(c.id)} oncontextmenu={(e) => chatMenu(e, c)} onkeydown={(e) => (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && chatMenu(e, c)}>
             <span class="title">{c.title}</span>
-            {#if hit?.excerpt}
+            {#if occupied(drafts[c.id])}<span class="sub">Draft</span>
+            {:else if hit?.excerpt}
               <span class="sub excerpt">{hit.excerpt}</span>
             {:else}
               <span class="sub">{c.messages.length ? `${Math.ceil(c.messages.length / 2)} ${c.messages.length > 2 ? "turns" : "turn"}` : "Empty"}</span>
             {/if}
           </button>
-          {#if c.messages.length}
+          {#if (c.messages.length || occupied(drafts[c.id])) && submitting !== c.id}
             <button class="del" aria-label="Delete chat {c.title}" onclick={() => remove(c.id)}><Symbol name="trash" size={12} /></button>
           {/if}
         </li>
@@ -614,19 +787,19 @@
         <div class="welcome">
           <div class="mark" aria-hidden="true"><Symbol name="chat" size={28} /></div>
           <h2>Chat with {model ?? "the local model"}</h2>
-          <p>Everything stays on this Mac. Each reply shows how much of the conversation mrun reused instead of reading it again.</p>
+          <p>Review the destination and enabled tools before sending. Each reply shows how much of the conversation mrun reused instead of reading it again.</p>
         </div>
       {:else}
         <div class="messages">
           {#each current.messages as m, i (i)}
             <Message
               message={m}
-              streaming={streaming !== null && i === current.messages.length - 1}
+              streaming={submitting === currentId && streaming !== null && i === current.messages.length - 1}
               last={i === current.messages.length - 1}
-              editing={editing === i}
+              editing={work.editing === i} editText={work.editText} ontype={(v) => typeText(v, true)}
               onedit={() => startEdit(i)}
               oncommit={(text) => void commitEdit(i, text)}
-              oncancel={() => ((editing = null), composer?.focus())}
+              oncancel={cancelEdit}
               onregenerate={() => void regenerate()}
               tools={toolsOn}
               ondecide={onDecide}
@@ -646,15 +819,46 @@
       </div>
     {/if}
 
-    <form class="composer" class:has-files={pending.length || refused.length} onsubmit={(e) => { e.preventDefault(); void send(); }}>
-      <Attachments items={pending} {refused} onremove={(i) => (pending = pending.filter((_, j) => j !== i))} ondismiss={() => (refused = [])} />
+    <form class="composer" aria-label="Message in {current.title}" onsubmit={(e) => { e.preventDefault(); void send(); }}>
+      <div class="review">
+        <button type="button" class="btn plain" disabled={work.locked} onclick={() => skillPicker?.click()} title="Review and attach a local SKILL.md">Add skill</button>
+        <input bind:this={skillPicker} hidden type="file" accept=".md" aria-label="Skill instructions" onchange={(e) => { if (e.currentTarget.files) void addFiles([...e.currentTarget.files], true); e.currentTarget.value = ""; }} />
+        {#if hasInput && !remote && generation}
+          <button type="button" class="btn" disabled={!canCheck} onclick={review}>Check fit</button>
+        {/if}
+        {#if occupied(work)}<button type="button" class="btn plain" disabled={work.locked} onclick={discard}>Discard</button>{/if}
+      </div>
+      {#each work.slots as slot (slot.id)}
+        {#if !slot.item}
+          <button type="button" class="btn" onclick={() => work.slots = work.slots.filter(s => s.id !== slot.id)}>Cancel reading {slot.name}</button>
+        {:else if slot.skill}
+          <SkillReview item={slot.item} disabled={work.locked} onremove={() => {
+            work.slots = work.slots.filter(s => s.id !== slot.id);
+            composer?.focus();
+          }} />
+        {/if}
+      {/each}
+      <Attachments items={files} refused={work.refused} disabled={work.locked} onremove={(i) => { work.slots = work.slots.filter(s => s.item !== files[i]); composer?.focus(); }} ondismiss={() => (work.refused = [])} />
+      <div class="result" role="status" aria-atomic="true">
+        {#if work.unknown}Delivery unknown. Check the conversation before sending again.
+        {:else if work.notice}{work.notice}
+        {:else if changed}Destination changed. Review before sending to {remote ? "the remote or pooled model" : model}.
+        {:else if remote}Remote or pooled destination · Fit unavailable.
+        {:else if fit}
+          {tokens(fit.prompt)} input / {tokens(fit.capacity)} context · {tokens(fit.available)} available · {tokens(fit.requested)} requested.
+          {#if fit.remove}Remove {tokens(fit.remove)} {fit.remove === 1 ? "token" : "tokens"} for a reply. Edit the message or remove a file.
+          {:else if fit.effective < fit.requested}Reply limited to {tokens(fit.effective)} {fit.effective === 1 ? "token" : "tokens"}.{/if}
+        {:else}{fitStatus}{/if}
+      </div>
+      {#if work.unknown}<button type="button" class="btn" onclick={() => work.unknown = false}>I reviewed delivery</button>
+      {:else if changed}<button type="button" class="btn" disabled={!ready} onclick={() => work.destination = destination}>Use current destination</button>{/if}
       <button type="button" class="btn plain icon" onclick={() => picker?.click()} aria-label={vision ? "Attach files or images" : "Attach files"} title={vision ? "Attach Files or Images" : "Attach Files"}>
         <Symbol name="clip" size={16} />
       </button>
       <input bind:this={picker} type="file" multiple hidden tabindex="-1" aria-label="Files to attach" onchange={(e) => { const f = e.currentTarget.files; if (f) void addFiles([...f]); e.currentTarget.value = ""; }} />
       <textarea
         bind:this={composer}
-        bind:value={draft}
+        bind:value={() => work.text, (v) => typeText(v)} readonly={work.locked}
         rows="1"
         placeholder={ready ? `Message ${model}` : "Start the server to chat"}
         aria-label="Message"
@@ -670,7 +874,7 @@
         {#if toolsOpen}
           <ToolsPicker
             bind:on={() => toolsOn, (v) => (current.tools = v)}
-            {model}
+            model={remote ? null : model}
             onclose={() => (toolsOpen = false)}
             onmanage={() => ((toolsOpen = false), window.dispatchEvent(new CustomEvent("mrun:menu", { detail: { item: "settings", target: "tools" } })))}
           />
@@ -682,7 +886,7 @@
       {#if streaming || toolsBusy}
         <button type="button" class="send stop" onclick={stop} aria-label="Stop (Esc)" title="Stop (Esc)"><Symbol name="stop" size={12} /></button>
       {:else}
-        <button type="submit" class="send" disabled={(!draft.trim() && !pending.length) || !ready} aria-label="Send (Return)"><Symbol name="send" size={15} weight={2} /></button>
+        <button type="submit" class="send" disabled={blocked || !!submitting} aria-label="Send (Return)"><Symbol name="send" size={15} weight={2} /></button>
       {/if}
     </form>
   </section>
@@ -694,6 +898,7 @@
 
 <style>
   .chat {
+    position: relative;
     display: flex;
     height: 100%;
     min-height: 0;
@@ -897,5 +1102,30 @@
   .send.stop {
     background: var(--text);
     color: var(--surface);
+  }
+  .review, .result { flex: 1 0 100%; min-width: 0; overflow-wrap: anywhere; }
+  .review { display: flex; flex-wrap: wrap; gap: 4px; }
+  .result { font-size: 13px; }
+  .result:empty { display: none; }
+  .composer { max-height: 75%; overflow-y: auto; }
+  .review button:last-child:not(:first-child) { margin-left: auto; }
+  .item.current .sub { font-weight: 500; }
+
+  .conversation { min-height: 0; }
+  .composer textarea:focus-visible { outline: 2px solid var(--accent); }
+  @media(max-width: 1100px) {
+    .chat > :global(aside) { position: absolute; z-index: 20; inset: 0 0 0 auto; max-width: 100%; }
+  }
+  @media(max-width: 860px) {
+    .chat { flex-direction: column; }
+    .list { width: 100%; height: 128px; }
+    .list-head { padding: 4px; }
+    .hint { display: none; }
+    .welcome { margin: 0 auto; }
+    .scroll { padding: 8px; }
+    .composer { width: calc(100% - 12px); padding: 6px; margin-bottom: 6px; }
+    .composer textarea { order: -1; flex: 1 0 100%; }
+    .ask { flex-wrap: wrap; border-radius: 8px; }
+    .del { opacity: 1; }
   }
 </style>

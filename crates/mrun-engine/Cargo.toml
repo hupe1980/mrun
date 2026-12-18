@@ -1,6 +1,6 @@
 [package]
 name = "mrun-engine"
-description = "Engine contract, model identity and (with the `engine` feature) the nuvec engine for mrun"
+description = "Model loading, memory budgeting and Nuvec inference for mrun on Apple Silicon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,14 +14,13 @@ categories = ["science"]
 default = []
 # The engine on nuvec (a pure-Rust MLX port), pinned exactly. `mrun` turns it on; without it the
 # crate is the engine contract and model identity (the Linux agent).
-engine = ["dep:nuvec", "dep:nuvec-kernels"]
+engine = ["dep:nuvec"]
+cuda = ["engine", "nuvec/cuda"]
 # Tiny random-weight checkpoints for tests (`testing`), shared with `mrun`'s suites.
 test-support = []
 
 [dependencies]
-nuvec = { version = "=0.16.0", optional = true }
-# nuvec's kernel mode (`MODE`: precompiled or runtime), not re-exported by `nuvec`.
-nuvec-kernels = { version = "=0.16.0", optional = true }
+nuvec = { version = "=0.21.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

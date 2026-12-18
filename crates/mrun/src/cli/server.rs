@@ -209,7 +209,7 @@ pub fn request_json(
 }
 
 /// Status and JSON body of a `Connection: close` HTTP/1.1 response.
-fn parse_response(raw: &[u8]) -> Option<(u16, Value)> {
+pub(super) fn parse_response(raw: &[u8]) -> Option<(u16, Value)> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(&raw[..split]).ok()?;
     let status = head.split_whitespace().nth(1)?.parse().ok()?;
@@ -243,6 +243,48 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
         out.extend_from_slice(body.get(..size)?);
         body = body.get(size + 2..)?;
     }
+}
+
+/// One loopback response, including headers, with a total deadline. Never follows redirects.
+pub(super) fn bounded_get(
+    port: u16,
+    path: &str,
+    max_bytes: usize,
+    deadline: std::time::Instant,
+) -> Result<Option<Value>, ()> {
+    let remaining = || deadline.checked_duration_since(Instant::now()).ok_or(());
+    let mut stream = match TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), remaining()?)
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(None),
+        result => result.map_err(|_| ())?,
+    };
+    stream
+        .set_write_timeout(Some(remaining()?))
+        .map_err(|_| ())?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(|_| ())?;
+    let mut raw = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        stream
+            .set_read_timeout(Some(remaining()?))
+            .map_err(|_| ())?;
+        let n = stream.read(&mut buf).map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() + n > max_bytes {
+            return Err(());
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    let (200, body) = parse_response(&raw).ok_or(())? else {
+        return Err(());
+    };
+    Ok(Some(body))
 }
 
 #[cfg(test)]

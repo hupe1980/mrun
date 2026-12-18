@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/mrun"
-title = "mrun — local inference server for coding agents on Apple Silicon"
-description = "mrun runs coding models locally on your Apple Silicon Mac and serves Claude Code, Codex and OpenCode with exact, explained prefix reuse and a memory budget fixed at startup."
+title = "mrun — Local AI server for coding agents on Apple Silicon"
+description = "Run Claude Code, Codex or OpenCode with local models on your Mac. Check memory fit, reuse prompt tokens and compare response times with mrun."
 default_language = "en"
 compile_sass = true
 minify_html = true
@@ -30,4 +30,4 @@ index_format = "elasticlunr_json"
 [extra]
 repo = "https://github.com/hupe1980/mrun"
 # The released minor version on the landing page; the release check compares it with Cargo.toml.
-release = "0.9"
+release = "0.10"

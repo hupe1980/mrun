@@ -497,10 +497,12 @@ pub fn verdict(fit: Option<(Fit, bool)>) -> String {
     if let Some((fit, _)) = fit
         && FitClass::of(&fit) == FitClass::Tight
     {
-        sentence.push_str(&format!(
-            ", less than the {} coding agents need",
-            group(u64::from(mrun_engine::budget::DEFAULT_ALIAS_MIN_TOKENS))
-        ));
+        use crate::cli::clients::Client;
+        sentence.push_str(if fit.max_context >= Client::Codex.min_context() {
+            ". Enough context for Codex, below the minimum for Claude Code and OpenCode"
+        } else {
+            ". Below the minimum context for Codex, Claude Code and OpenCode"
+        });
     }
     sentence.push('.');
     sentence

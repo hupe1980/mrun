@@ -92,8 +92,8 @@ mod tests {
     #[test]
     fn compiled_activations_compute_their_formulas() {
         use_device(Device::Cpu);
-        let g = Array::from_f32(&[-2.0, 0.0, 1.5], &[3]);
-        let x = Array::from_f32(&[1.0, 2.0, -3.0], &[3]);
+        let g = Array::try_from_f32(&[-2.0, 0.0, 1.5], &[3]).unwrap();
+        let x = Array::try_from_f32(&[1.0, 2.0, -3.0], &[3]).unwrap();
         let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
         let expect: Vec<f32> = [(-2.0f32, 1.0f32), (0.0, 2.0), (1.5, -3.0)]
             .iter()
@@ -111,9 +111,9 @@ mod tests {
         assert!((s[2] - 1.5 * sig(1.5)).abs() < 1e-6);
         // g = exp(−exp(A) · softplus(a + dt)).
         let out = compute_g(
-            &Array::from_f32(&[0.5], &[1]),
-            &Array::from_f32(&[0.25], &[1]),
-            &Array::from_f32(&[-1.0], &[1]),
+            &Array::try_from_f32(&[0.5], &[1]).unwrap(),
+            &Array::try_from_f32(&[0.25], &[1]).unwrap(),
+            &Array::try_from_f32(&[-1.0], &[1]).unwrap(),
         )
         .unwrap()
         .item_f32()

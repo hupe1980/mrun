@@ -10,6 +10,7 @@
 //! `stats` (paired ratios, bootstrap intervals).
 
 pub mod canary;
+mod diagnostics;
 pub mod driver;
 pub mod machine;
 pub mod preflight;
@@ -79,6 +80,33 @@ pub struct BenchArgs {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum BenchCommand {
+    /// Freeze replay controls or capture one public session on a fresh local server.
+    Capture {
+        /// Public JSONL file. The selected requests are sent to the loopback server.
+        #[arg(long)]
+        public_trace: PathBuf,
+        /// One-based conversation number, in first appearance order.
+        #[arg(long, default_value_t = 1)]
+        session: usize,
+        #[arg(long, default_value_t = 8484)]
+        port: u16,
+        /// Write a new content-free artifact. Without this flag only print the control digest.
+        #[arg(long, requires = "expect")]
+        out: Option<PathBuf>,
+        /// Require the frozen digest before sending any replay request.
+        #[arg(long, requires = "out")]
+        expect: Option<String>,
+    },
+    /// Compare complete plain and drafted capture files offline.
+    Pair {
+        plain: PathBuf,
+        drafted: PathBuf,
+        /// Control digest frozen before capture.
+        #[arg(long)]
+        expect: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect replay coverage offline, without printing prompts or session identifiers.
     Inspect {
         /// Trace files or directories, in replay order.
@@ -822,6 +850,36 @@ fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
 }
 
 pub fn run(args: BenchArgs) -> u8 {
+    let diagnostic = match &args.command {
+        Some(BenchCommand::Capture {
+            public_trace,
+            session,
+            port,
+            out,
+            expect,
+        }) => Some(runtime().and_then(|rt| {
+            rt.block_on(diagnostics::capture(
+                public_trace,
+                *session,
+                *port,
+                out.as_deref().zip(expect.as_deref()),
+            ))
+            .map_err(|why| CliError::new(Code::InvalidArguments, why))
+        })),
+        Some(BenchCommand::Pair {
+            plain,
+            drafted,
+            expect,
+            json,
+        }) => Some(
+            diagnostics::pair(plain, drafted, expect, *json)
+                .map_err(|why| CliError::new(Code::InvalidArguments, why)),
+        ),
+        _ => None,
+    };
+    if let Some(result) = diagnostic {
+        return crate::cli::exit(result);
+    }
     if let Some(BenchCommand::Inspect { traces, json }) = &args.command {
         return crate::cli::exit(inspect(traces, *json));
     }

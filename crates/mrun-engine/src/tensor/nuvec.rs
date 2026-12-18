@@ -7,7 +7,7 @@
 //! that caused it. Shapes and axes are `i32`. Arrays are `Send` (nuvec's are); the engine still
 //! keeps them on its worker thread, whose default stream follows [`use_device`].
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::CStr;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -38,7 +38,6 @@ fn ok_all(arrays: Vec<nv::Array>) -> Result<Vec<Array>> {
     arrays.into_iter().map(ok).collect()
 }
 thread_local! {
-    static DEVICE: Cell<Device> = const { Cell::new(Device::Default) };
     /// The error a compiled graph returned (nuvec's `compile` sees only its own error type).
     static GRAPH_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -54,7 +53,6 @@ pub enum Device {
 /// Selects the device for operations on this thread (nuvec's per-thread default stream); call
 /// before the first operation.
 pub fn use_device(device: Device) {
-    DEVICE.with(|d| d.set(device));
     let target = match device {
         Device::Cpu => nv::Device::cpu(),
         Device::Default => nv::default_device(),
@@ -68,9 +66,45 @@ pub fn metal_available() -> bool {
     *AVAILABLE.get_or_init(nv::metal::is_available)
 }
 
-/// Whether this thread's operations run on the GPU (Metal present and not [`Device::Cpu`]).
+/// Requested decoder backend. Auto uses Metal when available and CPU otherwise.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Backend {
+    #[default]
+    Auto,
+    Cpu,
+    Metal,
+    Cuda,
+}
+
+impl Backend {
+    /// Scope initialization so any load failure restores the worker's previous stream.
+    pub(crate) fn load_worker<T, E: From<Error>>(
+        self,
+        load: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.load_with_probe(nv::Device::from_backend, load)
+    }
+
+    fn load_with_probe<T, E: From<Error>>(
+        self,
+        resolve: impl FnOnce(&str) -> nv::Result<nv::Device>,
+        load: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let target = match self {
+            Self::Auto => nv::default_device(),
+            Self::Cpu => resolve("cpu").map_err(Error::from)?,
+            Self::Metal => resolve("metal").map_err(Error::from)?,
+            Self::Cuda => return Err(Error("CUDA decoder unavailable: device memory admission and decoder operations are not qualified".into()).into()),
+        };
+        let worker = nv::with_stream(target, load)?;
+        nv::set_default_stream(nv::Stream::default_for(target));
+        Ok(worker)
+    }
+}
+
+/// Whether the active stream runs on a GPU.
 pub fn on_gpu() -> bool {
-    DEVICE.with(Cell::get) != Device::Cpu && metal_available()
+    nv::default_stream().device != nv::Device::cpu()
 }
 
 /// Element types used by mrun.
@@ -163,28 +197,45 @@ fn wrap(arrays: Vec<nv::Array>) -> Vec<Array> {
 }
 
 impl Array {
-    /// The caller guarantees `data.len()` equals the shape's element count (as with MLX, whose
-    /// constructor asserts it); a violation is a programming error and panics.
-    fn from_data<T: nv::Element>(data: &[T], shape: &[i32]) -> Self {
-        match nv::Array::from_slice(data, shape).check() {
-            Ok(a) => Self(a),
-            Err(e) => panic!("data does not match shape {shape:?}: {e}"),
-        }
+    fn from_data<T: nv::Element>(data: &[T], shape: &[i32]) -> Result<Self> {
+        nv::Array::from_slice(data, shape)
+            .check()
+            .map(Self)
+            .map_err(|e| {
+                let backend = nv::default_stream().device.backend();
+                let hint = if e.is_oom() {
+                    " (reduce the allocation or worker concurrency)"
+                } else if matches!(
+                    &e,
+                    nv::Error::Op {
+                        kind: nv::OpErrorKind::UnsupportedDType(_),
+                        ..
+                    }
+                ) {
+                    " (choose a supported element type or use a CPU worker)"
+                } else {
+                    ""
+                };
+                Error(format!(
+                    "{backend} upload of {} {shape:?} failed: {e}{hint}",
+                    std::any::type_name::<T>()
+                ))
+            })
     }
 
-    pub fn from_u8(data: &[u8], shape: &[i32]) -> Self {
+    pub fn try_from_u8(data: &[u8], shape: &[i32]) -> Result<Self> {
         Self::from_data(data, shape)
     }
 
-    pub fn from_u32(data: &[u32], shape: &[i32]) -> Self {
+    pub fn try_from_u32(data: &[u32], shape: &[i32]) -> Result<Self> {
         Self::from_data(data, shape)
     }
 
-    pub fn from_f32(data: &[f32], shape: &[i32]) -> Self {
+    pub fn try_from_f32(data: &[f32], shape: &[i32]) -> Result<Self> {
         Self::from_data(data, shape)
     }
 
-    pub fn from_bool(data: &[bool], shape: &[i32]) -> Self {
+    pub fn try_from_bool(data: &[bool], shape: &[i32]) -> Result<Self> {
         Self::from_data(data, shape)
     }
 
@@ -438,7 +489,7 @@ impl Pipe {
 
     /// Sends `words` to the next rank now.
     pub fn send_words(&self, words: &[u32]) -> Result<()> {
-        self.send(&Array::from_u32(words, &[words.len() as i32]))?
+        self.send(&Array::try_from_u32(words, &[words.len() as i32])?)?
             .eval()
     }
 
@@ -652,10 +703,9 @@ pub fn quantize(w: &Array, group_size: i32, bits: i32) -> Result<Quantized> {
 }
 
 impl Quantized {
-    /// Bytes of codes, scales and biases.
-    pub fn bytes(&self) -> u64 {
-        let size = |a: &nv::Array| a.size() as u64 * Dtype::from_raw(a.dtype()).size();
-        size(&self.0.weight) + size(&self.0.scales) + self.0.biases.as_ref().map_or(0, size)
+    /// Logical bytes of packed codes and parameters, excluding execution scratch.
+    pub fn bytes(&self) -> Result<u64> {
+        Ok(self.0.nbytes()? as u64)
     }
 }
 
@@ -981,6 +1031,8 @@ pub mod memory {
     }
 
     pub fn clear_cache() {
+        // CPU streams on a Metal Mac also use the shared buffer allocator. Retaining
+        // oversized free blocks here can exceed the transient bound on the next KV move.
         memory::clear_cache();
     }
 
@@ -1019,10 +1071,17 @@ pub fn gpu_info_string(key: &CStr) -> Option<String> {
     }
 }
 
-/// The numerics class of this process (FR-027, D044; 016 FR-008, FR-016): backend nuvec, whether
+/// The numerics class of the active stream (FR-027, D044; 016 FR-008, FR-016): backend nuvec, whether
 /// nuvec runs its NAX kernels (they change the bits), and the GPU architecture (`cpu` without
-/// Metal). Asked once.
+/// Metal). Metal properties are cached once.
 pub fn numerics() -> crate::engine::Numerics {
+    let backend = nv::default_stream().device.backend();
+    if backend != "metal" {
+        return crate::engine::Numerics {
+            nax: false,
+            gpu_arch: backend.into(),
+        };
+    }
     static NUMERICS: OnceLock<crate::engine::Numerics> = OnceLock::new();
     NUMERICS
         .get_or_init(|| crate::engine::Numerics {
@@ -1046,9 +1105,9 @@ pub fn backend_info() -> crate::engine::BackendInfo {
     use crate::engine::Kernels;
     crate::engine::BackendInfo {
         version: nv::VERSION,
-        kernels: match nuvec_kernels::MODE {
-            nuvec_kernels::MetallibMode::Precompiled => Kernels::Precompiled,
-            nuvec_kernels::MetallibMode::RuntimeSource => Kernels::Runtime,
+        kernels: match nv::metal::METALLIB_MODE {
+            nv::metal::MetallibMode::Precompiled => Kernels::Precompiled,
+            nv::metal::MetallibMode::RuntimeSource => Kernels::Runtime,
             _ => Kernels::Unavailable,
         },
     }
@@ -1078,7 +1137,7 @@ pub fn nax_status() -> String {
 }
 
 /// Whether this build has NAX kernels (nuvec's NAX metallib, or its sources).
-pub const NAX_COMPILED: bool = !matches!(nuvec_kernels::NAX_MODE, nuvec_kernels::NaxMode::Absent);
+pub const NAX_COMPILED: bool = !matches!(nv::metal::NAX_MODE, nv::metal::NaxMode::Absent);
 
 /// Loads every tensor of a `.safetensors` file: mapped when every tensor is aligned to its
 /// element size (data read on use), else read here in parallel (mlx-community files).
@@ -1122,10 +1181,24 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_metal_refuses_before_loading() {
+        let previous = nv::default_stream();
+        let result: Result<()> = Backend::Metal.load_with_probe(
+            |name| {
+                assert_eq!(name, "metal");
+                Err(nv::Error::Backend("Metal is unavailable".into()))
+            },
+            || panic!("load attempted"),
+        );
+        assert!(result.unwrap_err().0.contains("Metal is unavailable"));
+        assert_eq!(nv::default_stream(), previous);
+    }
+
+    #[test]
     fn errors_become_results() {
         cpu();
-        let a = Array::from_f32(&[1.0, 2.0, 3.0], &[3]);
-        let b = Array::from_f32(&[1.0, 2.0], &[2]);
+        let a = Array::try_from_f32(&[1.0, 2.0, 3.0], &[3]).unwrap();
+        let b = Array::try_from_f32(&[1.0, 2.0], &[2]).unwrap();
         let err = add(&a, &b).and_then(|c| c.eval().map(|()| c)).unwrap_err();
         assert!(
             err.0.contains("broadcast") || err.0.contains("shape"),
@@ -1137,8 +1210,8 @@ mod tests {
     #[test]
     fn slices_and_updates() {
         cpu();
-        let a = Array::from_f32(&[0.0; 6], &[2, 3]);
-        let u = Array::from_f32(&[7.0, 8.0], &[1, 2]);
+        let a = Array::try_from_f32(&[0.0; 6], &[2, 3]).unwrap();
+        let u = Array::try_from_f32(&[7.0, 8.0], &[1, 2]).unwrap();
         let b = slice_update(&a, &u, &[1, 1], &[2, 3]).unwrap();
         assert_eq!(b.to_vec_f32().unwrap(), [0.0, 0.0, 0.0, 0.0, 7.0, 8.0]);
         let s = slice(&b, &[1, 0], &[2, 2]).unwrap();
@@ -1149,7 +1222,7 @@ mod tests {
     #[test]
     fn deep_copy_does_not_alias() {
         cpu();
-        let a = Array::from_f32(&[-0.0, 1.5, f32::NAN], &[3]);
+        let a = Array::try_from_f32(&[-0.0, 1.5, f32::NAN], &[3]).unwrap();
         let b = deep_copy(&a).unwrap();
         assert_ne!(a.buffer_id().unwrap(), b.buffer_id().unwrap());
         let v = b.to_vec_f32().unwrap();
@@ -1161,7 +1234,7 @@ mod tests {
     #[test]
     fn argmax_and_logsumexp() {
         cpu();
-        let a = Array::from_f32(&[0.1, 3.0, -1.0, 2.0], &[1, 4]);
+        let a = Array::try_from_f32(&[0.1, 3.0, -1.0, 2.0], &[1, 4]).unwrap();
         assert_eq!(argmax(&a, -1, false).unwrap().item_u32().unwrap(), 1);
         let lse = logsumexp(&a, -1, true).unwrap().item_f32().unwrap();
         let expect = [0.1f32, 3.0, -1.0, 2.0]
@@ -1178,13 +1251,14 @@ mod tests {
         let q: Vec<u32> = (0..2 * 8)
             .map(|i| 0x7654_3210u32.rotate_left(i * 4))
             .collect();
-        let w = Array::from_u32(&q, &[2, 8]);
-        let scales = Array::from_f32(&[0.5, 0.25], &[2, 1]);
-        let biases = Array::from_f32(&[-1.0, 0.5], &[2, 1]);
-        let x = Array::from_f32(
+        let w = Array::try_from_u32(&q, &[2, 8]).unwrap();
+        let scales = Array::try_from_f32(&[0.5, 0.25], &[2, 1]).unwrap();
+        let biases = Array::try_from_f32(&[-1.0, 0.5], &[2, 1]).unwrap();
+        let x = Array::try_from_f32(
             &(0..64).map(|i| i as f32 / 64.0).collect::<Vec<_>>(),
             &[1, 64],
-        );
+        )
+        .unwrap();
         let wq = Quantized::new(w.clone(), scales.clone(), Some(biases), 64, 4).unwrap();
         let y = quantized_matmul(&x, &wq).unwrap();
         let dense = dequantize(&wq).unwrap();
@@ -1194,7 +1268,7 @@ mod tests {
             assert!((a - b).abs() < 1e-3, "{y:?} vs {r:?}");
         }
         // Rows of a quantized table, as an embedding looks them up.
-        let row = dequantize(&wq.take(&Array::from_u32(&[1], &[1])).unwrap()).unwrap();
+        let row = dequantize(&wq.take(&Array::try_from_u32(&[1], &[1]).unwrap()).unwrap()).unwrap();
         assert_eq!(row.to_vec_f32().unwrap(), dense.to_vec_f32().unwrap()[64..]);
         // Without biases: `code · scale`.
         let plain = dequantize(&Quantized::new(w, scales, None, 64, 4).unwrap()).unwrap();
@@ -1209,7 +1283,7 @@ mod tests {
     fn buffer_ids_see_shared_storage() {
         cpu();
         let a = add(
-            &Array::from_f32(&[1.0; 6], &[2, 3]),
+            &Array::try_from_f32(&[1.0; 6], &[2, 3]).unwrap(),
             &Array::scalar_f32(1.0),
         )
         .unwrap();
@@ -1255,9 +1329,9 @@ mod tests {
     #[test]
     fn sdpa_causal_attends_to_the_past_only() {
         cpu();
-        let q = Array::from_f32(&[0.0; 2], &[1, 1, 2, 1]);
-        let k = Array::from_f32(&[0.0; 2], &[1, 1, 2, 1]);
-        let v = Array::from_f32(&[1.0, 3.0], &[1, 1, 2, 1]);
+        let q = Array::try_from_f32(&[0.0; 2], &[1, 1, 2, 1]).unwrap();
+        let k = Array::try_from_f32(&[0.0; 2], &[1, 1, 2, 1]).unwrap();
+        let v = Array::try_from_f32(&[1.0, 3.0], &[1, 1, 2, 1]).unwrap();
         let o = fast::scaled_dot_product_attention(&q, &k, &v, 1.0, fast::Mask::Causal, u64::MAX)
             .unwrap();
         assert_eq!(o.to_vec_f32().unwrap(), [1.0, 2.0]);
@@ -1266,7 +1340,8 @@ mod tests {
     #[test]
     fn shape_ops() {
         cpu();
-        let a = Array::from_f32(&(0..12).map(|i| i as f32).collect::<Vec<_>>(), &[2, 6]);
+        let a =
+            Array::try_from_f32(&(0..12).map(|i| i as f32).collect::<Vec<_>>(), &[2, 6]).unwrap();
         let parts = split_sections(&a, &[2, 5], 1).unwrap();
         let shapes: Vec<_> = parts.iter().map(Array::shape).collect();
         assert_eq!(shapes, [vec![2, 2], vec![2, 3], vec![2, 1]]);
@@ -1279,12 +1354,12 @@ mod tests {
         let e = expand_dims(&a, &[-2, -3]).unwrap();
         assert_eq!(e.shape(), [2, 1, 1, 6]);
         assert_eq!(squeeze(&e, &[1, 2]).unwrap().shape(), [2, 6]);
-        let r = repeat(&Array::from_f32(&[1.0, 2.0], &[1, 2, 1]), 2, 1).unwrap();
+        let r = repeat(&Array::try_from_f32(&[1.0, 2.0], &[1, 2, 1]).unwrap(), 2, 1).unwrap();
         assert_eq!(r.to_vec_f32().unwrap(), [1.0, 1.0, 2.0, 2.0]);
         let s = stack(&[&parts[2], &parts[2]], 0).unwrap();
         assert_eq!(s.shape(), [2, 2, 1]);
         let q = floor_divide(
-            &Array::from_u32(&[7, 8, 9], &[3]),
+            &Array::try_from_u32(&[7, 8, 9], &[3]).unwrap(),
             &scalar(4.0, Dtype::Uint32).unwrap(),
         );
         assert_eq!(q.unwrap().to_vec_u32().unwrap(), [1, 2, 2]);
@@ -1295,14 +1370,14 @@ mod tests {
     #[test]
     fn floor_divide_rounds_down() {
         cpu();
-        let a = Array::from_f32(&[7.0, -7.0, 7.0, -7.0, 6.0], &[5]);
-        let b = Array::from_f32(&[2.0, 2.0, -2.0, -2.0, 3.0], &[5]);
+        let a = Array::try_from_f32(&[7.0, -7.0, 7.0, -7.0, 6.0], &[5]).unwrap();
+        let b = Array::try_from_f32(&[2.0, 2.0, -2.0, -2.0, 3.0], &[5]).unwrap();
         let q = astype(&a, Dtype::Int32)
             .and_then(|a| floor_divide(&a, &astype(&b, Dtype::Int32)?)?.to_vec_f32());
         assert_eq!(q.unwrap(), [3.0, -4.0, -4.0, 3.0, 2.0]);
         let big: Vec<u32> = (0..64).map(|i| (1 << 23) + i * 8191).collect();
         let k = scalar(8.0, Dtype::Uint32).unwrap();
-        let got = floor_divide(&Array::from_u32(&big, &[64]), &k)
+        let got = floor_divide(&Array::try_from_u32(&big, &[64]).unwrap(), &k)
             .unwrap()
             .to_vec_u32()
             .unwrap();
@@ -1313,7 +1388,7 @@ mod tests {
     #[test]
     fn precise_softmax_rounds_once() {
         cpu();
-        let input = Array::from_f32(&[0.5, 1.0, 2.0], &[1, 3]);
+        let input = Array::try_from_f32(&[0.5, 1.0, 2.0], &[1, 3]).unwrap();
         let a = astype(&input, Dtype::Bfloat16).unwrap();
         let p = softmax(&a, -1, true).unwrap();
         assert_eq!(p.dtype(), Dtype::Bfloat16);
@@ -1329,8 +1404,8 @@ mod tests {
     #[test]
     fn depthwise_conv1d() {
         cpu();
-        let x = Array::from_f32(&[1.0, 10.0, 2.0, 20.0, 3.0, 30.0], &[1, 3, 2]);
-        let w = Array::from_f32(&[1.0, 2.0, 0.5, -1.0], &[2, 2, 1]);
+        let x = Array::try_from_f32(&[1.0, 10.0, 2.0, 20.0, 3.0, 30.0], &[1, 3, 2]).unwrap();
+        let w = Array::try_from_f32(&[1.0, 2.0, 0.5, -1.0], &[2, 2, 1]).unwrap();
         let y = conv1d(&x, &w, 1, 0, 1, 2).unwrap();
         assert_eq!(y.shape(), [1, 2, 2]);
         assert_eq!(y.to_vec_f32().unwrap(), [5.0, -15.0, 8.0, -20.0]);
@@ -1345,12 +1420,13 @@ mod tests {
         let experts: Vec<f32> = (0..3)
             .flat_map(|e| eye.iter().map(move |v| v * (e + 1) as f32))
             .collect();
-        let w = Array::from_f32(&experts, &[3, 64, 64]);
-        let x = Array::from_f32(
+        let w = Array::try_from_f32(&experts, &[3, 64, 64]).unwrap();
+        let x = Array::try_from_f32(
             &(0..2 * 64).map(|i| (i % 7) as f32).collect::<Vec<_>>(),
             &[2, 1, 64],
-        );
-        let idx = Array::from_u32(&[2, 0], &[2]);
+        )
+        .unwrap();
+        let idx = Array::try_from_u32(&[2, 0], &[2]).unwrap();
         let dense = gather_mm(&x, &transpose(&w, &[0, 2, 1]).unwrap(), &idx, true).unwrap();
         assert_eq!(dense.shape(), [2, 1, 64]);
         let d = dense.to_vec_f32().unwrap();
@@ -1369,11 +1445,11 @@ mod tests {
         cpu();
         let graph: Graph = |a| Ok(vec![multiply(&add(&a[0], &a[1])?, &a[1])?]);
         let compiled = Compiled::new(graph, true).unwrap();
-        let x = Array::from_f32(&[1.0, 2.0], &[2]);
-        let y = Array::from_f32(&[3.0, 4.0], &[2]);
+        let x = Array::try_from_f32(&[1.0, 2.0], &[2]).unwrap();
+        let y = Array::try_from_f32(&[3.0, 4.0], &[2]).unwrap();
         let out = compiled.call(&[&x, &y]).unwrap();
         assert_eq!(out[0].to_vec_f32().unwrap(), [12.0, 24.0]);
-        let z = Array::from_f32(&[1.0; 3], &[3]);
+        let z = Array::try_from_f32(&[1.0; 3], &[3]).unwrap();
         assert_eq!(
             compiled.call(&[&z, &z]).unwrap()[0].to_vec_f32().unwrap(),
             [2.0; 3]
@@ -1392,8 +1468,8 @@ mod tests {
         cpu();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.safetensors");
-        let a = Array::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
-        let b = Array::from_u32(&[7], &[1]);
+        let a = Array::try_from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
+        let b = Array::try_from_u32(&[7], &[1]).unwrap();
         save_safetensors(&path, &[("a", &a), ("b", &b)]).unwrap();
         let loaded = load_safetensors(&path).unwrap();
         let names: Vec<&str> = loaded.iter().map(|(n, _)| n.as_str()).collect();
@@ -1407,7 +1483,7 @@ mod tests {
         cpu();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.safetensors");
-        let a = Array::from_f32(&[1.0, 2.0], &[2]);
+        let a = Array::try_from_f32(&[1.0, 2.0], &[2]).unwrap();
         save_safetensors(&path, &[("keep.weight", &a), ("vision_tower.w", &a)]).unwrap();
         let loaded = load_safetensors_filtered(&path, |name| !name.starts_with("vision")).unwrap();
         let names: Vec<&str> = loaded.iter().map(|(n, _)| n.as_str()).collect();
@@ -1417,11 +1493,12 @@ mod tests {
     #[test]
     fn runtime_rank_slices() {
         cpu();
-        let a = Array::from_f32(&(0..24).map(|i| i as f32).collect::<Vec<_>>(), &[2, 3, 4]);
+        let a = Array::try_from_f32(&(0..24).map(|i| i as f32).collect::<Vec<_>>(), &[2, 3, 4])
+            .unwrap();
         let s = slice(&a, &[1, 0, 2], &[2, 2, 4]).unwrap();
         assert_eq!(s.shape(), [1, 2, 2]);
         assert_eq!(s.to_vec_f32().unwrap(), [14.0, 15.0, 18.0, 19.0]);
-        let u = Array::from_f32(&[-1.0; 4], &[1, 2, 2]);
+        let u = Array::try_from_f32(&[-1.0; 4], &[1, 2, 2]).unwrap();
         let b = slice_update(&a, &u, &[1, 0, 2], &[2, 2, 4]).unwrap();
         assert_eq!(
             slice(&b, &[1, 0, 2], &[2, 2, 4])

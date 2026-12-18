@@ -3,10 +3,11 @@
   // Agents, like Internet Accounts: each client, whether it is connected to this mrun, and one
   // button. Connect does exactly what `mrun connect <client> --write` does, Disconnect what
   // `--restore` does, and both show the files they changed (FR-015).
-  import { onMount } from "svelte";
+  import { onMount, onDestroy } from "svelte";
+  import ContextOptions from "../components/ContextOptions.svelte";
   import ActionMenu from "../components/ActionMenu.svelte";
   import Symbol from "../components/Symbol.svelte";
-  import { host } from "../lib/api";
+  import { host, type LaunchCheck } from "../lib/api";
   import { jobs } from "../lib/jobs.svelte";
   import { copyText } from "../lib/clipboard";
   import { live } from "../lib/live.svelte";
@@ -57,11 +58,76 @@
     } else onError("Couldn't copy.");
   }
 
+  let selected = $state("");
+  let result = $state<LaunchCheck | null>(null);
+  let failed = $state(false);
+  let pending: AbortController | undefined;
+  let trigger: HTMLButtonElement | undefined;
+  function dismiss() {
+    pending?.abort();
+    pending = undefined;
+    selected = "";
+    result = null;
+  }
+  function closeCheck() {
+    dismiss();
+    trigger?.focus();
+  }
+  onDestroy(dismiss);
+  // A result belongs to one destination, even when the row survives a server change.
+  const identity = $derived(live.status?.model?.identity);
+  const serverReady = $derived(live.state !== "stopped" && live.state !== "loading" && live.state !== "failed");
+  $effect(() => {
+    void port;
+    void modelId;
+    void serverReady;
+    void identity;
+    void live.status?.generation;
+    void live.reachable;
+    dismiss();
+  });
+
+  async function check(client: string, button: HTMLButtonElement) {
+    dismiss();
+    trigger = button;
+    selected = client;
+    failed = false;
+    const request = new AbortController();
+    pending = request;
+    const timer = setTimeout(() => request.abort(), 2000);
+    try {
+      const r = await host.checkLaunch(client, request.signal);
+      if (pending !== request) return;
+      if (r.client !== client || r.port !== port || r.schema_version !== 1) throw new Error();
+      result = r;
+      // Never refresh the connect listing here. It can execute client --version.
+      if (live.agents && (r.state === "ready" || r.reason === "client_missing")) {
+        const installed = r.state === "ready";
+        live.agents = live.agents.map(a => a.client === client && a.installed !== installed
+          ? { ...a, installed, version: null } : a);
+      }
+    } catch {
+      if (pending === request) failed = true;
+    } finally {
+      clearTimeout(timer);
+      if (pending === request) pending = undefined;
+    }
+  }
+
   async function act(kind: "connect" | "disconnect", a: AgentEntry) {
     const job = await jobs.run(kind, a.client);
     if (job.state === "failed") onError(job.error ?? `${names[a.client]?.title} could not be changed.`);
     const now = live.agents?.find((x) => x.client === a.client);
     if (now) changed[a.client] = now.files;
+  }
+
+  function rowKey(e: KeyboardEvent, a: AgentEntry) {
+    if (e.key === "Escape" && selected === a.client) {
+      e.stopPropagation();
+      closeCheck();
+    } else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+      menu(e, a);
+    }
   }
 
   function menu(e: MouseEvent | KeyboardEvent, a: AgentEntry) {
@@ -80,7 +146,7 @@
 </script>
 
 <div class="agents">
-  <p class="page-lede">Connect a coding agent to the model on this Mac. mrun writes the agent’s settings, keeps a backup, and puts them back when you disconnect.</p>
+  <p class="page-lede">Check a one-session launch without changing anything. Connect saves the agent’s settings until you disconnect.</p>
 
   {#if agents === null}
     <ul class="card list" aria-busy="true" aria-label="Loading agents">
@@ -97,7 +163,7 @@
         {@const n = names[a.client] ?? { title: a.client, site: "" }}
         <!-- Right-click and Shift-F10 reach the row's actions; its buttons stay the primary way. -->
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <li oncontextmenu={(e) => menu(e, a)} onkeydown={(e) => (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && menu(e, a)}>
+        <li oncontextmenu={(e) => menu(e, a)} onkeydown={(e) => rowKey(e, a)}>
           <div class="icon" class:on={a.connected} aria-hidden="true"><Symbol name="agents" size={18} /></div>
           <div class="main">
             <div class="name">{n.title}{#if a.version}<span class="ver">{a.version}</span>{/if}</div>
@@ -117,15 +183,49 @@
             {/if}
           </div>
           <div class="actions">
+            {#if Object.hasOwn(names, a.client)}
+              <button class="btn" class:primary={selected === a.client && (failed || (result !== null && result.state !== "ready"))}
+                aria-label="{selected === a.client ? 'Check again' : 'Check launch'} for {n.title}" aria-expanded={selected === a.client}
+                onclick={(event) => check(a.client, event.currentTarget)}>{selected === a.client ? "Check again" : "Check launch"}</button>
+            {/if}
             {#if a.installed}
               {#if a.connected}
                 <button class="btn" disabled={jobs.running("disconnect", a.client)} onclick={() => act("disconnect", a)}>Disconnect</button>
               {:else}
-                <button class="btn primary" disabled={Boolean(a.refusal) || jobs.running("connect", a.client)} onclick={() => act("connect", a)}>Connect</button>
+                <button class="btn" class:primary={selected !== a.client} disabled={Boolean(a.refusal) || jobs.running("connect", a.client)} onclick={() => act("connect", a)}>Connect permanently</button>
               {/if}
             {/if}
             <ActionMenu kind={a.connected ? "disconnect" : "connect"} target={a.client} label="More for {n.title}" />
           </div>
+          {#if selected === a.client}
+            {@const command = `mrun launch ${selected} --port ${port}`}
+            <div class="verdict">
+              <div role="status" aria-atomic="true">
+                {#if failed}
+                  <strong>Check unavailable</strong> · Check the server and try again.
+                {:else if result}
+                  <strong class:ready={result.state === "ready"}>{({ ready: "Ready", blocked: "Blocked", action_required: "Action needed", unknown: "Unknown" })[result.state]}</strong>
+                  · {n.title} · {result.destination === "local" ? "This Mac" : "Unverified destination"} · Port {port}
+                  <p>{result.reason.replaceAll("_", " ")} · {result.model === "unknown" ? "Model unknown" : result.model}</p>
+                  <p>{result.context_tokens === null ? "Context unknown" : `${result.context_tokens.toLocaleString()} tokens (${result.provenance})`} · {result.required_tokens.toLocaleString()} required</p>
+                  <p>{result.action}</p>
+                {:else}
+                  Checking {n.title}…
+                {/if}
+              </div>
+              {#if result?.reason === "insufficient_context" && result.destination === "local" && result.provenance === "observed" && result.context_tokens !== null}
+                <ContextOptions check={result} />
+              {/if}
+              <div class="commands">
+                <code>{command} --check</code>
+                <button class="btn" onclick={() => copy("check", command + " --check")}>{copied === "check" ? "Copied" : "Copy as Command"}</button>
+                {#if result?.state === "ready" && result.destination === "local"}
+                  <button class="btn primary" onclick={() => copy("launch", command)}>{copied === "launch" ? "Copied" : "Copy launch"}</button>
+                {/if}
+                <button class="btn plain" onclick={closeCheck}>Close</button>
+              </div>
+            </div>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -181,6 +281,7 @@
 <style>
   .agents {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--s4);
   }
   .code .lede {
@@ -231,7 +332,8 @@
   .snippet pre {
     margin: 0;
     padding: 10px 12px;
-    overflow-x: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
     font: 12px/1.5 var(--mono);
   }
   .list {
@@ -239,7 +341,21 @@
     margin: 0;
     padding: 0 var(--s4);
   }
+  .verdict {
+    flex-basis: 100%;
+    background: var(--fill);
+    border-radius: 10px;
+    padding: var(--s3);
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .verdict p { margin: 3px 0; }
+  .verdict .ready { color: var(--ready); }
+  .commands { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
+  .commands code { margin-right: auto; }
   .list > li {
+    flex-wrap: wrap;
     display: flex;
     gap: var(--s3);
     align-items: flex-start;
@@ -265,7 +381,7 @@
   }
   .main {
     flex: 1;
-    min-width: 0;
+    min-width: 140px;
   }
   .name {
     font-weight: 600;
@@ -309,7 +425,13 @@
   }
   .actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 4px;
     align-items: center;
+  }
+  @media (max-width: 499px) {
+    .agents .card { padding-inline: 12px; }
+    .sub, .tabs { flex-wrap: wrap; }
+    .actions, .commands code { min-width: 0; }
   }
 </style>

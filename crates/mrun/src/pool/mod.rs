@@ -463,16 +463,18 @@ impl Pool {
             .unwrap_or_default()
     }
 
-    /// `GET /mrun/pool`.
-    pub fn status(&self) -> Value {
-        let me = self.identity().ok().map(|i| i.mac_id());
-        let mut inner = self.inner();
+    /// The public pool summary for status polling. Never opens the credential store.
+    pub(crate) fn summary(&self) -> Value {
+        Self::pool_snapshot(&mut self.inner())
+    }
+
+    fn pool_snapshot(inner: &mut Inner) -> Value {
         let now = Instant::now();
         if let Some(h) = inner.hosting.as_mut() {
             h.waiting.retain(|w| !w.expired(now));
         }
         let address = inner.listening.as_ref().map(|l| l.addr.to_string());
-        let pool = if let Some(h) = &inner.hosting {
+        if let Some(h) = &inner.hosting {
             json!({
                 "role": "host",
                 "name": h.name,
@@ -496,7 +498,14 @@ impl Pool {
             })
         } else {
             Value::Null
-        };
+        }
+    }
+
+    /// `GET /mrun/pool`.
+    pub fn status(&self) -> Value {
+        let me = self.identity().ok().map(|i| i.mac_id());
+        let mut inner = self.inner();
+        let pool = Self::pool_snapshot(&mut inner);
         json!({
             "this": {"mac_id": me, "name": self.config.name, "chip": self.config.chip,
                 "memory_bytes": self.config.memory_bytes},
@@ -1446,6 +1455,25 @@ async fn echo(body: axum::body::Bytes) -> Json<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polling_the_pool_summary_does_not_create_an_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = home.path().join("vault");
+        let pool = Pool::new(PoolConfig {
+            home: home.path().to_owned(),
+            vault: Vault::dir(vault.clone()),
+            port: 0,
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            announce: false,
+            name: "test".into(),
+            chip: "test".into(),
+            memory_bytes: 0,
+        });
+        assert!(pool.summary().is_null());
+        assert!(pool.identity.lock().unwrap().is_none());
+        assert!(!vault.exists());
+    }
 
     #[test]
     fn a_member_sees_its_place_and_counts_only() {

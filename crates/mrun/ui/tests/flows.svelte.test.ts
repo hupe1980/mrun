@@ -4,6 +4,8 @@ import FirstRun from "../src/components/FirstRun.svelte";
 import Inspector from "../src/components/Inspector.svelte";
 import { live } from "../src/lib/live.svelte";
 import type { Chat as ChatT, ModelEntry } from "../src/lib/types";
+import { host } from "../src/lib/api";
+import { snippet } from "../src/lib/snippets";
 import Agents from "../src/places/Agents.svelte";
 import Chat from "../src/places/Chat.svelte";
 import { render, settle, violations } from "./dom";
@@ -88,7 +90,7 @@ describe("agents (US4)", () => {
     stubFetch({
       "/app/agents": [
         { client: "claude-code", installed: true, version: "2.1.0", connected: true, files: [], refusal: null },
-        { client: "codex", installed: true, version: null, connected: false, files: [], refusal: "qwen3.5 leaves 40960 tokens of context; codex needs at least 65536" },
+        { client: "codex", installed: true, version: null, connected: false, files: [], refusal: "qwen3.5 leaves 16384 tokens of context; codex needs at least 32768" },
         { client: "opencode", installed: false, version: null, connected: false, files: [], refusal: null },
       ],
     });
@@ -96,9 +98,9 @@ describe("agents (US4)", () => {
     await settle(12);
     const text = target.textContent ?? "";
     expect(text).toContain("Connected to mrun");
-    expect(text).toContain("codex needs at least 65536");
+    expect(text).toContain("codex needs at least 32768");
     expect(text).toContain("Not installed.");
-    const connect = [...target.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Connect");
+    const connect = [...target.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Connect permanently");
     expect(connect?.disabled).toBe(true);
     expect(await violations()).toEqual([]);
   });
@@ -112,6 +114,7 @@ describe("edit and resend (019 US1)", () => {
         `: mrun {"cached":0,"processed":12,"cause":"new","divergence":null,"message":null,"unreused":0}`,
         `event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":0,"output_tokens":0}}}`,
         `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${text}"}}`,
+        `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}`,
         `event: message_stop\ndata: {"type":"message_stop"}`,
         "",
       ].join("\n\n");
@@ -160,7 +163,7 @@ describe("files in the chat (020 US1)", () => {
       }
       if (url.startsWith("/v1/messages")) {
         bodies.push(JSON.parse(String(init?.body)));
-        return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', { status: 200, headers: { "content-type": "text/event-stream" } });
+        return new Response('event: message_start\ndata: {"type":"message_start"}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n', { status: 200, headers: { "content-type": "text/event-stream" } });
       }
       return new Response(url.startsWith("/v1/models") ? '{"defaults":{}}' : "{}", { status: 200 });
     });
@@ -176,7 +179,7 @@ describe("files in the chat (020 US1)", () => {
     target.dispatchEvent(event);
   };
 
-  it("counts a dropped file with the server and sends it fenced before the question (FR-001–FR-004)", async () => {
+  it("estimates a dropped file locally and sends it fenced before the question (FR-001–FR-004)", async () => {
     const bodies = server(100_000);
     const { target } = render(Chat, { active: true });
     drop(target.querySelector("section.conversation")!, [new File(["fn main() {}\n"], "main.rs")]);
@@ -184,7 +187,7 @@ describe("files in the chat (020 US1)", () => {
     const chip = target.querySelector(".attachments .chip");
     expect(chip?.textContent).toContain("main.rs");
     expect(chip?.textContent).toMatch(/\d+ tokens/);
-    expect(chip?.textContent).not.toContain("about");
+    expect(chip?.textContent).toContain("about");
     const composer = target.querySelector<HTMLTextAreaElement>("textarea[aria-label=Message]")!;
     composer.value = "What does it do?";
     composer.dispatchEvent(new Event("input"));
@@ -195,15 +198,14 @@ describe("files in the chat (020 US1)", () => {
     expect(await violations()).toEqual([]);
   });
 
-  it("refuses a file over the remaining context and an image, each with its reason (FR-003, SC-003)", async () => {
+  it("keeps a large file for review and refuses an unsupported image (FR-003, SC-003)", async () => {
     server(50);
     const { target } = render(Chat, { active: true });
     drop(target.querySelector("section.conversation")!, [new File(["x".repeat(4000)], "big.log"), new File([new Uint8Array([1])], "a.png", { type: "image/png" })]);
     await settle(40);
     const notes = [...target.querySelectorAll(".chip.refused")].map((n) => n.textContent?.replace(/\s+/g, " ").trim());
-    expect(notes[0]).toMatch(/big\.log [\d,]+ tokens; [\d,]+ are left in this chat's context\./);
-    expect(notes[1]).toContain("The served model reads no images");
-    expect(target.querySelectorAll(".attachments .chip:not(.refused)").length).toBe(0);
+    expect(notes[0]).toContain("The served model reads no images");
+    expect(target.querySelector(".attachments .chip:not(.refused)")?.textContent).toContain("big.log");
   });
 });
 
@@ -258,7 +260,7 @@ describe("places keep their state", () => {
     live.reachable = true;
     live.models = [];
     sessionStorage.setItem("mrun.token", "0".repeat(64));
-    const { target } = render(App, {});
+    const { target, destroy } = render(App, {});
     await settle();
     const go = (name: string) =>
       [...target.querySelectorAll<HTMLButtonElement>("li > button")].find((b) => b.textContent?.trim().startsWith(name))!.click();
@@ -274,6 +276,26 @@ describe("places keep their state", () => {
     go("Chat");
     await settle();
     expect(target.querySelector<HTMLTextAreaElement>("textarea")!.value).toBe("Explain the prefix cache");
+    await destroy();
+  });
+
+  it("stops polling and releases the visibility listener on teardown", () => {
+    vi.useFakeTimers();
+    const tick = vi.spyOn(live, "tick").mockResolvedValue(undefined);
+    const models = vi.spyOn(live, "refreshModels").mockResolvedValue(undefined);
+    try {
+      const stop = live.start();
+      vi.advanceTimersByTime(1000);
+      expect(tick).toHaveBeenCalledTimes(2);
+      stop();
+      document.dispatchEvent(new Event("visibilitychange"));
+      vi.advanceTimersByTime(2000);
+      expect(tick).toHaveBeenCalledTimes(2);
+    } finally {
+      tick.mockRestore();
+      models.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -432,6 +454,7 @@ describe("tools: Stop never leaves a call waiting (028)", () => {
     let finish: (r: unknown) => void = () => {};
     const frame = (e: object) => `event: x\ndata: ${JSON.stringify(e)}`;
     const toolReply = [
+      frame({type:"message_start"}),
       frame({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_9", name: "workspace__read", input: {} } }),
       frame({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"a"}' } }),
       frame({ type: "message_delta", delta: { stop_reason: "tool_use" } }),
@@ -478,5 +501,86 @@ describe("tools: Stop never leaves a call waiting (028)", () => {
     expect(doc.querySelector(".card.blocked")).toBeNull();
     expect(button("Stop (Esc)")).toBeUndefined();
     expect(replies).toBe(1);
+  });
+});
+
+describe("launch readiness", () => {
+  const agent = (client: string) => ({ client, installed: true, connected: false, files: [], version: null, refusal: null });
+  const ready = { schema_version: 1, client: "codex", port: 8484, model: "custom", state: "ready", destination: "local", reason: "compatible", required_tokens: 32768, context_tokens: 65536, provenance: "observed", action: "Launch for one session." } as const;
+
+  it("only copies validated client and port, restores focus and escapes shell quotes", async () => {
+    const calls = stubFetch({ "/app/agents": [agent("codex"), agent("$(bad)")], "/app/launch-check/codex": ready });
+    const write = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(navigator.clipboard, "writeText").mockImplementation(write);
+    const label = "private'$(bad)'";
+    expect(snippet("messages", "curl", 8484, label)).toContain("private\\u0027$(bad)\\u0027");
+    live.agents = null;
+    const { target, destroy } = render(Agents, { onError: () => {} });
+    await settle(16);
+    const trigger = target.querySelector<HTMLButtonElement>('[aria-label="Check launch for Codex"]')!;
+    expect(target.querySelectorAll('[aria-label^="Check launch"]').length).toBe(1);
+    expect(calls.some(c => c.includes("launch-check"))).toBe(false);
+    trigger.focus();
+    trigger.click();
+    await settle(16);
+    expect(target.querySelector('[role="status"]')?.textContent).toContain("Ready");
+    expect(await violations()).toEqual([]);
+    const buttons = target.querySelectorAll<HTMLButtonElement>(".verdict button");
+    buttons[0]!.click();
+    buttons[1]!.click();
+    expect(write.mock.calls).toEqual([["mrun launch codex --port 8484 --check"], ["mrun launch codex --port 8484"]]);
+    buttons[2]!.focus();
+    buttons[2]!.click();
+    await settle();
+    expect(document.activeElement).toBe(trigger);
+    expect(target.querySelector(".verdict")).toBeNull();
+    await destroy();
+    vi.restoreAllMocks();
+  });
+
+  it("discards a late reply when another client is selected and offers a retry", async () => {
+    stubFetch({ "/app/agents": [agent("codex"), agent("opencode")] });
+    live.agents = null;
+    let resolve!: (v: typeof ready) => void;
+    const pending = new Promise<typeof ready>((done) => { resolve = done; });
+    vi.spyOn(host, "checkLaunch").mockReturnValueOnce(pending).mockRejectedValueOnce(new Error("SENTINEL"));
+    const { target, destroy } = render(Agents, { onError: () => {} });
+    await settle(16);
+    const buttons = target.querySelectorAll<HTMLButtonElement>('[aria-label^="Check launch"]');
+    buttons[0]!.click();
+    await settle();
+    buttons[1]!.click();
+    resolve(ready);
+    await settle();
+    expect(target.textContent).toContain("Check unavailable");
+    expect(target.textContent).toContain("Check again");
+    expect(target.textContent).not.toContain("Copy launch");
+    expect(target.textContent).not.toContain("SENTINEL");
+    await destroy();
+    vi.restoreAllMocks();
+  });
+});
+
+describe("Conversation ownership", () => {
+  for (const keep of [false,true]) it("isolates unfinished chats and restores focus, history "+keep, async () => {
+    live.app=app(keep);
+    live.status={model:{id:"qwen3.6"},generation:"123",requests:[]} as any;
+    live.reachable=true;
+    const calls=stubFetch({"/app/chats":[]});
+    const {target}=render(Chat,{active:true});
+    const field=target.querySelector<HTMLTextAreaElement>("textarea[aria-label=Message]")!;
+    field.value="Synthetic draft A";
+    field.dispatchEvent(new Event("input"));
+    flushSync();
+    target.querySelector<HTMLButtonElement>("[aria-label^='New chat']")!.click();
+    await settle(10);
+    expect(field.value).toBe("");
+    expect(target.querySelectorAll(".item")).toHaveLength(2);
+    const original=[...target.querySelectorAll<HTMLButtonElement>(".item")].find(b=>b.textContent?.includes("Draft"))!;
+    original.click();
+    await settle(10);
+    expect(field.value).toBe("Synthetic draft A");
+    expect(document.activeElement).toBe(field);
+    expect(JSON.stringify(calls)).not.toContain("Synthetic draft A");
   });
 });

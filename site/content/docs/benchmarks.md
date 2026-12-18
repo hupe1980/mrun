@@ -1,11 +1,10 @@
 +++
 title = "Benchmarks"
-description = "Measured results and how mrun bench measures local inference for coding agents: whole-session replay, paired per-turn comparisons and a truncation canary."
+description = "Replay a coding session on Apple Silicon, compare latency turn by turn and verify the measurements using public captures."
 weight = 100
 +++
 
-`mrun bench` measures fast responses deep into agent sessions, for mrun and other servers on the
-same Mac. Comparisons report every cell, including the ones mrun loses.
+`mrun bench` measures how long an agent waits for each reply. Use a public trace to compare settings on the same Mac. [See the measured results](#measured-results).
 
 ## Inspect a trace before replay
 
@@ -24,105 +23,116 @@ cargo build --locked -p mrun --no-default-features
 
 All 131 requests are main turns. The recordings cover serial sessions. A trace without recorded prompt lengths has an unknown maximum.
 
-## Measured results
+## Compare a session with and without drafting
 
-**nuvec 0.16.0 on the 48 GB M4 Pro, 27–28 November 2026.** Both builds followed the same reference tokens on 11 prompts. Cache and drafting checks compared outputs within the candidate build. Models used 4-bit weights on macOS 27.2.1.
+Use a **public** JSONL fixture you have reviewed. Capture sends its requests to the local
+server. Use a fresh server dedicated to the run, with recording disabled. Do not use
+private recordings here. The comparison measures serial replay time and cannot assess
+whether an agent completed a task.
 
-| Check | qwen3.6 | qwen3.5 preview |
-| --- | --- | --- |
-| Greedy agreement with nuvec 0.14.0 | 2,790/2,816 (99.08%) | 2,706/2,720 (99.49%) |
-| Differences: near ties / other | 13 / 13 | 14 / 0 |
-| Same-schedule cache | 10 cases, 7,329 reused tokens | 10 cases, 7,329 reused tokens |
-| DFlash vs plain decoding | 4 cases, 460 draft tokens accepted | 4 cases, 344 draft tokens accepted |
-| Prompt lookup vs plain decoding | 4 cases, 180 draft tokens accepted | 4 cases, 132 draft tokens accepted |
-
-All cache and draft cases had zero output differences. The numerical tests used a 24 GiB budget for qwen3.6 and 11 GiB for qwen3.5. [Default model manifest](../../qualification/2026-11-28/manifest.json) · [Default model trials](../../qualification/2026-11-28/observations/trials.jsonl) · [Preview manifest](../../qualification/2026-11-27/manifest.json) · [Preview trials](../../qualification/2026-11-27/observations/trials.jsonl)
-
-To reproduce the default model report from the source checkout:
+In one terminal, start a model you have already pulled. Choose a memory cap that fits
+on this Mac and keep it fixed for both runs.
 
 ```sh
-python3 scripts/qualify.py report \
-  --manifest site/static/qualification/2026-11-28/manifest.json \
-  --observations site/static/qualification/2026-11-28/observations \
-  --out benchmark-results/2026-11-28
+mrun serve --model qwen3.5 --budget-gib 10 --lanes 1 --speculation off
 ```
 
-**Reference measurements.** The results below used a 48 GB M4 Pro running macOS 26.
+In another terminal, freeze the comparison before sending the first request. Without
+`--out`, capture reads the trace and server status and prints the digest. The session
+number selects a conversation in order of first appearance.
 
-**Parity with mlx-lm 0.32.0.** Greedy output on 22 prompts up to 8K tokens (256 tokens each),
-Qwen3.5-9B on nuvec 0.12.0: 9 of 22 identical or parted at an exact tie; 13 part after 41–227
-tokens where mlx-lm's top two tokens are one bf16 step apart. Qwen3-8B is not measured on this
-nuvec.
+```sh
+trace=crates/mrun/bench/traces/opencode.jsonl
+expected=$(mrun bench capture --public-trace "$trace" --session 1)
+mrun bench capture --public-trace "$trace" --session 1 --expect "$expected" --out plain.jsonl
+```
 
-**Speed against mlx-lm 0.32.0** (mrun / mlx-lm, best of 2, under background load):
+Stop the dedicated server with Ctrl-C. Repeat the serve command with
+`--speculation lookup`. Once it is ready, run these commands in the second terminal.
 
-| Model | Prefill 1K | Prefill 16K | Decode 1K | Decode 16K |
-| --- | --- | --- | --- | --- |
-| Qwen3-8B 4-bit | 96.8 % | 98.2 % | 99.4 % | 101 % |
-| Qwen3.5-9B 4-bit | 91.6 % | 95.7 % | 93.7 % ¹ | 108 % |
+```sh
+mrun bench capture --public-trace "$trace" --session 1 --expect "$expected" --out drafted.jsonl &&
+  mrun bench pair plain.jsonl drafted.jsonl --expect "$expected"
+```
 
-Qwen3.6-35B-A3B 4-bit on a 4,350-token prompt: prefill 982 / 938 tok/s, decode 86.9 / 87.6 tok/s.
+Both captures require the original digest. A mismatch stops replay before any prompt
+is sent. Check the context capacity and byte budget on the new server. If they differ,
+restart with matching settings or start a new pair.
 
-¹ Under a load average of up to 14; 104 % on a quiet machine.
+The summary separates draft proposals, checks, acceptances, target rows and worker commits. Serial verification has no measured target batch and shows `n/a`.
+The table shows each turn's elapsed time and time to first useful output, measured
+when the replay client receives text or a complete tool call. A positive change means
+drafting was slower. The overall ratio divides summed plain request times by summed
+drafted request times. Status polling, tool work and time between requests are excluded.
+Use `--json` on `pair` for integer microseconds and null for unavailable observations.
 
-**Cancellation.** Interrupting prompt processing at random points: p95 ≤ 215 ms until the next
-request can start, at every measured depth.
+Capture uses greedy sampling and the recorded reply length. It rejects auxiliary
+traffic, arrival offsets, a busy or previously used server, partial replies and dropped
+verification rounds. Use the same binary and machine for both runs. The digest covers
+the selected workload, model content identity, reported runtime and numerical settings,
+cache policy, lanes, context, memory budget and turn count. Even the same requested
+context can result in different byte budgets. A mismatch or a run without any draft
+verification produces no ratio.
 
-**Exact reuse.** A request served from the cache equals recomputing its prompt with the same chunk
-plan, bit for bit, for Qwen3-8B (21 cases) and Qwen3.5-9B (10 cases). The table above reports qwen3.6 coverage on nuvec 0.16.0.
+Files contain counters, timings, verification histograms, an opaque run ID, control
+metadata and a completion checksum. No prompts, token IDs, paths, tool arguments or
+conversation names are exported. The checksum detects accidental corruption. It
+does not authenticate measurements from another person. The offline reader limits
+each file to 64 MiB and each line to 64 KiB. Existing output files are preserved.
 
-**Speculative decoding** (`auto` against `off`, greedy, median ratio of 5 alternating pairs,
-2026-11-17, under a load average of 20–70 from other work on the Mac):
+## Measured results
 
-| Reply | Qwen3.5-9B, DFlash | Qwen3.5-9B, prompt lookup only | Qwen3.6-35B-A3B, DFlash |
-| --- | --- | --- | --- |
-| Code rewritten with one rename (99 tokens) | 1.77× | 1.42× | 1.63× |
-| New code: a date parser with tests (256 tokens) | 1.07× | 0.95× | 1.03× |
-| A short story (256 tokens) | 0.97× | 0.96× | 0.94× |
-| A short math answer (190–226 tokens) | 1.52× | 0.94× | 1.23× |
+**OpenCode session 1, 18 December 2026.** On the 48 GB M4 Pro, lookup drafting
+was slower on five of six turns. Turn three saved 368 ms, enough to leave the
+session 48 ms faster in total. This single fixed-length replay gives no reliable
+reason to change defaults. It measures neither edit quality nor concurrent traffic.
 
-The tokens are identical with and without it, greedy and seeded. mrun's verify is row-exact, so
-each verified row costs more than in a verify that may round differently: DFlash proposes 3 tokens
-per round, where nuvec-lm's inexact verify reaches 2.05× with 7 on the math answer. The MoE model
-gains less: a verify pass reads the experts every drafted token routes to.
+| Serial replay | Total request time | Committed tokens |
+| --- | ---: | ---: |
+| [Drafting off](../../qualification/2026-12-18/replay/plain.jsonl) | 27.994 s | 550 |
+| [Lookup](../../qualification/2026-12-18/replay/drafted.jsonl) | 27.945 s | 550 |
 
-**Parallel lanes** (Qwen3.6-35B-A3B 4-bit, `--lanes 2` against `--lanes 1`, 2026-11-15):
+Lookup accepted 89 of 145 checked proposals. Both runs used the same release-mode
+candidate, Nuvec 0.21.0, four-bit qwen3.5, one lane, prefix caching, a 10 GiB
+budget and 90,534 tokens of capacity. Each started on a fresh server, plain first.
+Cache counts matched on every turn. An earlier attempt stopped on a control mismatch.
+Even a fixed byte cap can yield a slightly different capacity at startup.
 
-| Measure | One lane | Two lanes |
+Recompute the comparison offline from the repository root.
+
+```sh
+dir=site/static/qualification/2026-12-18/replay
+mrun bench pair "$dir/plain.jsonl" "$dir/drafted.jsonl" \
+  --expect 5f54852c6bf3710e4c98de1a224f4487744f0f50133acb7ccc8f5f4a55357d7f
+```
+
+**Nuvec 0.21.0 candidate on the 48 GB M4 Pro, 18 December 2026.** The candidate followed the 0.16.0 build’s greedy tokens on 11 prompts per model, up to 256 tokens each. All 2,816 positions matched for qwen3.6 and all 2,719 for qwen3.5. Both used the same 24 GiB ceiling, macOS 27.2.1, four-bit weights and precompiled Metal kernels. A memory refusal before inference was retried with the original ceiling. The comparison covers both the dependency and mrun changes. It measures token agreement only. The qwen3.5 run does not establish performance or fit on a smaller Mac.
+
+[Agreement manifest](../../qualification/2026-12-18/agreement/manifest.json) · [Per-task counts](../../qualification/2026-12-18/agreement/observations/trials.jsonl)
+
+Separate 0.21.0 tests compared cached execution with fresh computation and speculative decoding with plain decoding. **Zero output differences** across the following cases.
+
+| Check | qwen3.6 · 24 GiB | qwen3.5 preview · 11 GiB |
 | --- | --- | --- |
-| Decode at 4K depth, two requests | 80 tok/s | 120 tok/s together (1.5×) |
-| First token of a 1.8K-token title request sent during a 19K-token prompt (median of 5) | 28.5 s | 2.1 s (alone: 2.2 s) |
-| The 19K-token request itself | 27.8 s | 28.0 s |
-| Largest gap between tokens while the other lane reads a long prompt | — | 0.12 s |
+| Same-schedule cache | 10 cases, 7,329 reused tokens | 10 cases, 7,329 reused tokens |
+| DFlash | 4 cases, 302 accepted tokens | 4 cases, 342 accepted tokens |
+| Prompt lookup | 4 cases, 98 accepted tokens | 4 cases, 169 accepted tokens |
 
-Each lane's output is identical to running its request alone. A 30-minute soak of main turns,
-subagent fan-outs and titles stayed within the budget, every subagent prefix and main turn
-cached.
+[Exactness manifest](../../qualification/2026-12-18/exactness/manifest.json) · [Per-task counts](../../qualification/2026-12-18/exactness/observations/trials.jsonl). These runs establish numerical behavior for the tested cases. They provide no timing or client edit success rate. The preview remains informational.
 
-**Small Macs (simulated).** See [Memory](@/docs/memory.md#smaller-macs).
+Recompute both decisions locally from the checkout.
 
-## Quick check against Ollama
+```sh
+for check in agreement exactness; do
+  dir="site/static/qualification/2026-12-18/$check"
+  python3 scripts/qualify.py report --manifest "$dir/manifest.json" \
+    --observations "$dir/observations" --out "benchmark-results/2026-12-18/$check"
+done
+```
 
-A quick check, **not** the `mrun bench` comparison: no traces, no bootstrap intervals, one model,
-heavy background load.
-
-Setup: M4 Pro 48 GB, Qwen3-8B. mrun runs MLX 4-bit weights; Ollama 0.40.4 runs this model on its
-llama.cpp engine with Q4_K_M weights (not MLX), so weights and kernels differ. Chat Completions,
-greedy, thinking off, 5 repetitions, medians.
-
-| Cell | mrun | Ollama |
-| --- | --- | --- |
-| Cold time to first token, 3.3K-token prompt | **9.06 s** | 9.46 s |
-| Cold time to first token, 13.5K-token prompt | **41.9 s** | 49.7 s |
-| Decode at 3.3K | **45.6 tok/s** | 36.1 tok/s |
-| Decode at 13.5K | **34.2 tok/s** | 26.4 tok/s |
-| Follow-up after a new user message, 3.6K (both recompute ~280 tokens) | 1.23 s | **0.98 s** |
-| Follow-up after a new user message, 13.7K | 1.58 s | **1.56 s** |
-| 4-round tool loop, time to first token per round | **1.94 / 2.53 / 3.26 / 2.86 s** | 2.42 / 3.16 / 4.05 / 3.92 s |
-
-mrun loses both follow-ups: 26 % slower on a short recompute at 3.6K, within 2 % at 13.7K. In the
-tool loop mrun reuses about 45–60 more tokens per round than Ollama (the model's own tool call,
-spliced back into the next prompt).
+For client edit success, see the [client gate](@/docs/clients.md#client-gate).
+For trial collection, see the [contributor guide](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#client-gate).
+[Earlier measurements](https://github.com/hupe1980/mrun/blob/v0.9.0/site/content/docs/benchmarks.md) cover other builds and workloads.
 
 ## Contributed results
 
@@ -214,3 +224,25 @@ Results are written as `result.json` (versioned schema) and `report.md`.
 `mrun serve --record <dir>` records requests and responses as JSON lines; `mrun bench trace
 <record.jsonl> --out <trace.jsonl>` turns a recording into a replayable trace (`--tokenizer` for
 exact token counts). Recordings contain your prompts and code and stay on your machine.
+
+## Verify a packed projection on Apple Silicon
+
+Check packed code order and bfloat16 conversion without downloading a model.
+
+```sh
+cargo test --locked -p mrun-engine --features engine --test worker packed_single_row_preserves_code_order
+cargo test --locked -p mrun-engine --features engine --test worker bf16_cast_preserves_subnormals
+```
+
+For a real matrix, use the [pinned Qwen3 0.6B four-bit snapshot](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8).
+The test reads an existing local file. It checks the revision directory and file SHA-256 before loading the first layer’s key projection.
+
+```sh
+export QWEN3_TEST_SNAPSHOT="$HOME/.cache/huggingface/hub/models--mlx-community--Qwen3-0.6B-4bit/snapshots/73e3e38d981303bc594367cd910ea6eb48349da8"
+NUVEC_PROFILE=1 cargo test --locked -p mrun-engine --features engine \
+  --test worker pinned_qwen3_projection -- --ignored --nocapture
+```
+
+Run it alone because profiling and memory counters are shared across threads. The single-token CPU float32 control checks 1,024 outputs twice and requires less than 4 MiB of additional allocator space. The eight-token control checks 8,192 values twice per precision on CPU and Metal. The test requires two packed Metal kernel launches per precision and checks that additional allocator usage peaks within 16 MiB after input setup. The file, host data and model loading are outside that measurement.
+
+Float32 results should agree exactly. With bfloat16, the CPU reference rounds the product before adding the bias. The Metal reference rounds after addition. Compare each result with its own reference. This check covers a single matrix and gives no decoder throughput or CUDA support verdict.

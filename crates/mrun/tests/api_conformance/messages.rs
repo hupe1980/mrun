@@ -901,3 +901,117 @@ async fn msg_missing_max_tokens_defaults_min_remaining_32768() {
         );
     }
 }
+
+#[tokio::test]
+async fn prompt_fit_matches_messages_without_starting_a_turn() {
+    let server = common::start(&["first"]).await;
+    let status = || async {
+        server
+            .client
+            .get(server.url("/mrun/status"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let before = status().await;
+    let headers = [("x-mrun-generation", before["generation"].as_str().unwrap())];
+    let path = "/mrun/prompt-fit";
+    assert_eq!(server.post(path, &user("private")).await.status, 409);
+    assert_eq!(
+        server
+            .post_with(path, &user("private"), &[("x-mrun-generation", "stale")])
+            .await
+            .status,
+        409
+    );
+    for mut body in [
+        user("hi"),
+        user("🦀 café"),
+        user("file\n```\nx\n```"),
+        user("build\n".repeat(200).as_str()),
+        json!({"system":"review","messages":[{"role":"user","content":"q"}]}),
+        json!({"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a"},{"role":"user","content":"more"}]}),
+        json!({"tools":[{"name":"read","description":"read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"go"}]}),
+        json!({"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}),
+    ] {
+        body["max_tokens"] = json!(512);
+        let count = server.post("/v1/messages/count_tokens", &body).await.json()["input_tokens"]
+            .as_u64()
+            .unwrap();
+        let reply = server.post_with(path, &body, &headers).await;
+        assert_eq!(reply.status, 200, "{}", reply.text);
+        assert_eq!(
+            reply.json(),
+            json!({"prompt":count,"requested":512,"capacity":8192,"available":8192-count,"effective":512,"remove":0})
+        );
+    }
+    let after = status().await;
+    for key in ["requests", "finished", "cache"] {
+        assert_eq!(before[key], after[key]);
+    }
+    assert!(
+        server
+            .post("/v1/messages", &user("hi"))
+            .await
+            .text
+            .contains("first")
+    );
+}
+
+#[tokio::test]
+async fn prompt_fit_boundaries_match_actual_send_admission() {
+    let count_server = common::start(&[]).await;
+    let mut body = user("A question near the context limit.");
+    let input = count_server
+        .post("/v1/messages/count_tokens", &body)
+        .await
+        .json()["input_tokens"]
+        .as_u64()
+        .unwrap() as u32;
+    for requested in [1, 512] {
+        body["max_tokens"] = json!(requested);
+        for (capacity, remove) in [(input + 1, 0), (input, 1), (input - 1, 2)] {
+            let server = common::start_with(
+                &["ok"],
+                Setup {
+                    capacity,
+                    ..Setup::default()
+                },
+            )
+            .await;
+            let status = server
+                .client
+                .get(server.url("/mrun/status"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            let headers = [("x-mrun-generation", status["generation"].as_str().unwrap())];
+            let fit = server
+                .post_with("/mrun/prompt-fit", &body, &headers)
+                .await
+                .json();
+            assert_eq!(fit["prompt"], input);
+            assert_eq!(fit["remove"], remove);
+            assert_eq!(fit["effective"], if remove == 0 { 1 } else { 0 });
+            let actual = server.post("/v1/messages", &body).await;
+            if remove == 0 {
+                assert_eq!(actual.status, 200);
+                assert_eq!(actual.header("x-mrun-max-tokens"), Some("1"));
+            } else {
+                assert_eq!(actual.status, 400);
+                assert!(
+                    actual.json()["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("prompt is too long")
+                );
+            }
+        }
+    }
+}

@@ -6,12 +6,13 @@
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
-  "@type": "SoftwareApplication",
+  "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+  "softwareVersion": "{{ config.extra.release }}",
   "name": "mrun",
   "description": {{ config.description | json_encode | safe }},
   "url": "{{ config.base_url }}/",
   "applicationCategory": "DeveloperApplication",
-  "operatingSystem": "macOS (Apple Silicon)",
+  "operatingSystem": "macOS 15 or later on Apple Silicon",
   "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
   "codeRepository": "{{ config.extra.repo }}",
   "programmingLanguage": "Rust",
@@ -24,12 +25,12 @@
 <section class="hero">
   <div class="wrap hero-grid">
     <div>
-      <p class="eyebrow">Local inference for coding agents · Apple Silicon</p>
-      <h1>Your agent's context,<br><span class="accent">computed once.</span></h1>
-      <p class="lead">Run Claude Code, Codex or OpenCode against a model on your Mac. mrun reuses matching context across turns and shows which tokens it had to read again.</p>
+      <p class="eyebrow">Apple Silicon · macOS 15+ · 16 GB or more</p>
+      <h1>Local models for<br><span class="accent">coding agents.</span></h1>
+      <p class="lead">mrun connects Claude Code, Codex and OpenCode to models on your Mac. Check what fits in memory and see how much of each prompt your agent reuses.</p>
       <div class="cta">
         <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
-        <a class="button ghost" href="{{ config.extra.repo }}" rel="noopener">Star on GitHub</a>
+        <a class="button ghost" href="{{ config.extra.repo }}" rel="noopener">View on GitHub</a>
       </div>
       <p class="status-pill"><span class="dot" aria-hidden="true"></span>{{ config.extra.release }} · <code>brew install hupe1980/tap/mrun</code></p>
     </div>
@@ -42,15 +43,15 @@
 <span class="c-ok">✓</span> serving on http://127.0.0.1:8484
 <span class="c-prompt">$</span> mrun launch claude-code
 <span class="c-dim">turn 12 · 41,203 cached · 618 processed</span></code></pre>
-      <figcaption class="c-dim">Illustrative session on a 48 GB Mac; output abridged.</figcaption>
+      <figcaption class="c-dim">Example on a 48 GB Mac. Available context varies.</figcaption>
     </figure>
   </div>
 </section>
 
 <section class="section">
   <div class="wrap">
-    <h2 class="section-title">Built for the way agents work</h2>
-    <p class="section-lead">A coding agent sends its instructions, tool schemas and conversation history on every turn. Long sessions spend much of their time reading the same tokens.</p>
+    <h2 class="section-title">What happens on the next turn?</h2>
+    <p class="section-lead">When your agent sends the same instructions and history again, mrun can reuse the matching prefix and process only the remaining tokens.</p>
     <div class="cards">
       <article class="card">
         <h3>Exact prefix cache</h3>
@@ -82,12 +83,12 @@
 
 <section class="section alt">
   <div class="wrap">
-    <h2 class="section-title">See what the cache does</h2>
-    <p class="section-lead">Open <code>mrun ui</code> to see live requests, inspect a cache miss or choose a model that fits.</p>
+    <h2 class="section-title">Inspect a session</h2>
+    <p class="section-lead">Open <code>mrun ui</code> to compare turn timings, check a prompt’s size or review skill instructions before sending.</p>
     {%- set shots = [
       ["now.png", "Now: the memory budget, a prompt being read, and the reuse of recent requests"],
-      ["chat.png", "Chat: each reply's reuse, time to first token and speed"],
-      ["models.png", "Models: a fit verdict for this Mac"],
+      ["chat-skill.png", "Chat with a local SKILL.md open for review"],
+      ["timing.png", "Timing details for a local request"],
       ["agents.png", "Agents: connect Claude Code, Codex or OpenCode"]
     ] %}
     <div class="shots">
@@ -141,7 +142,7 @@
 <section class="section">
   <div class="wrap">
     <h2 class="section-title">Compare session latency</h2>
-    <p class="section-lead"><code>mrun bench</code> replays real agent sessions against mrun and other local servers with their prompt caches enabled. Results are published with dates, settings and every losing cell.</p>
+    <p class="section-lead"><code>mrun bench</code> replays real agent sessions against mrun and other local servers with their prompt caches enabled. Compare time to first useful output and total time for each turn.</p>
     <a class="link-arrow" href="{{ get_url(path='@/docs/benchmarks.md') }}">How we benchmark</a>
   </div>
 </section>

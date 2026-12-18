@@ -1,6 +1,6 @@
 +++
 title = "Getting started"
-description = "Build mrun, download a coding model, start the server and launch your coding agent."
+description = "Install mrun on an Apple Silicon Mac, choose a local model and launch Claude Code, Codex or OpenCode."
 weight = 10
 +++
 
@@ -12,7 +12,7 @@ weight = 10
   (Qwen3.5-9B, ≈ 6 GB), a **preview** that gets stuck more often on harder tasks. `mrun ls` shows
   what each alias gets on your Mac. See [Models](@/docs/models.md#aliases) and
   [Memory](@/docs/memory.md).
-- Tested on one Mac (M4 Pro, 48 GB, macOS 26); smaller Macs are simulated with `--budget-gib`. A
+- Tested on a 48 GB M4 Pro. Smaller memory budgets are simulated with `--budget-gib`. A
   [hardware report](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#hardware-reports)
   from another Mac helps.
 
@@ -79,6 +79,7 @@ loaded, or reports why loading failed.
 ## Launch your agent
 
 ```sh
+mrun launch claude-code --check   # optional, read-only
 mrun launch claude-code    # or: codex, opencode
 ```
 

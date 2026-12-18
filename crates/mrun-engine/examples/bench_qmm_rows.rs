@@ -133,15 +133,15 @@ fn weights(p: &Proj) -> tensor::Result<tensor::Quantized> {
             vec![p.out, last]
         }
     };
-    let w = Array::from_u32(&data, &shape(packed));
+    let w = Array::try_from_u32(&data, &shape(packed))?;
     drop(data);
     let s = (e * p.out * groups) as usize;
     let scales = tensor::astype(
-        &Array::from_f32(&vec![0.01; s], &shape(groups)),
+        &Array::try_from_f32(&vec![0.01; s], &shape(groups))?,
         Dtype::Bfloat16,
     )?;
     let biases = tensor::astype(
-        &Array::from_f32(&vec![-0.05; s], &shape(groups)),
+        &Array::try_from_f32(&vec![-0.05; s], &shape(groups))?,
         Dtype::Bfloat16,
     )?;
     tensor::eval(&[&w, &scales, &biases])?;
@@ -167,17 +167,20 @@ fn time(p: &Proj, w: &tensor::Quantized, rows: i32, reps: usize) -> tensor::Resu
             let data: Vec<f32> = (0..rows * p.inp)
                 .map(|i| ((i as f32 + c as f32 * 0.37) * 0.001).sin())
                 .collect();
-            let x = Array::from_f32(&data, &[1, rows, p.inp]);
+            let x = Array::try_from_f32(&data, &[1, rows, p.inp])?;
             tensor::astype(&x, Dtype::Bfloat16)
         })
         .collect::<tensor::Result<_>>()?;
     let refs: Vec<&Array> = xs.iter().collect();
     tensor::eval(&refs)?;
-    let indices = p.experts.map(|(e, k)| {
-        // Distinct experts per row, spread over the range.
-        let ids: Vec<u32> = (0..rows * k).map(|i| ((i * 37 + 5) % e) as u32).collect();
-        Array::from_u32(&ids, &[1, rows, k])
-    });
+    let indices = p
+        .experts
+        .map(|(e, k)| {
+            // Distinct experts per row, spread over the range.
+            let ids: Vec<u32> = (0..rows * k).map(|i| ((i * 37 + 5) % e) as u32).collect();
+            Array::try_from_u32(&ids, &[1, rows, k])
+        })
+        .transpose()?;
     let call = |x: &Array| -> tensor::Result<Array> {
         match &indices {
             None => tensor::quantized_matmul(x, w),

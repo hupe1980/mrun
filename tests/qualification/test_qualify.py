@@ -34,6 +34,66 @@ def classify_one(manifest, rows):
 
 
 class QualificationTests(unittest.TestCase):
+    def test_preflight_is_bounded_and_private(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "private"
+            link = path.with_suffix(".link")
+            link.symlink_to(path)
+            for source, data in [(path, b"x" * (qualify.MAX_FILE + 1)), (link, b"{}"),
+                                 (path, b'{"private":1,"private":2}')]:
+                path.write_bytes(data)
+                with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
+                    self.assertEqual(2, qualify.main(["preflight", "--manifest", str(source)]))
+                self.assertEqual("", out.getvalue())
+                self.assertNotIn(tmp, err.getvalue())
+                self.assertNotIn("private", err.getvalue())
+
+    def test_preflight_is_deterministic_and_does_not_predict_results(self):
+        path = HERE / "manifest.json"
+        args = ["preflight", "--manifest", str(path)]
+        with redirect_stdout(StringIO()) as first:
+            self.assertEqual(0, qualify.main(args + ["--json"]))
+        with redirect_stdout(StringIO()) as second:
+            self.assertEqual(0, qualify.main(args + ["--json"]))
+        self.assertEqual(first.getvalue(), second.getvalue())
+        plan = json.loads(first.getvalue())
+        self.assertTrue(plan["ready"])
+        self.assertEqual(qualify.digest(json.loads(path.read_text())), plan["manifest_id"])
+        ids = [row["id"] for row in plan["cells"]]
+        self.assertEqual(sorted(ids), ids)
+        self.assertEqual(4, len(ids))
+        self.assertNotIn("verdict", plan)
+        with redirect_stdout(StringIO()) as human:
+            self.assertEqual(0, qualify.main(args))
+        for text in (human.getvalue(), first.getvalue()):
+            self.assertNotIn("fixture-machine", text)
+            self.assertNotIn("public-prompt", text)
+
+    def test_preflight_matches_report_and_isolates_optional_issues(self):
+        manifest = frozen("client")
+        cell = manifest["cells"][0]
+        cell["scope"] = manifest["target_scope"] = "physical"
+        cell["trials"] = 2
+        row = classify_one(manifest, [observe(manifest, "pass")])
+        reasons = qualify.preflight(manifest)["cells"][0]["reasons"]
+        self.assertEqual(sorted(set(row["reasons"]) - {"missing-trials"}), reasons)
+        for reason in ("insufficient-trial-design", "missing-collector_sha256", "missing-timeout_seconds"):
+            self.assertIn(reason, reasons)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text(json.dumps(manifest))
+            with redirect_stdout(StringIO()) as human:
+                self.assertEqual(1, qualify.main(["preflight", "--manifest", str(path)]))
+            self.assertIn("10 tasks", human.getvalue())
+        cell["required"] = False
+        manifest["target_scope"] = "fixture"
+        manifest["cells"] += frozen("agreement")["cells"]
+        plan = qualify.preflight(manifest)
+        self.assertTrue(plan["ready"])
+        self.assertTrue(next(c for c in plan["cells"] if not c["required"])["reasons"])
+        cell["required"] = True
+        self.assertIn("scope-mismatch", qualify.preflight(manifest)["cells"][0]["reasons"])
+
     def test_fixtures_have_four_distinct_outcomes(self):
         manifest = qualify.parse(qualify.read_file(HERE / "manifest.json"))
         report = qualify.classify(manifest, qualify.observations(HERE / "observations"))
@@ -113,7 +173,8 @@ class QualificationTests(unittest.TestCase):
         manifest = frozen("agreement")
         cell = manifest["cells"][0]
         cell["scope"] = manifest["target_scope"] = "physical"
-        cell["identity"].update(baseline_numerics=cell["identity"]["numerics"], baseline_kernel_mode="precompiled")
+        cell["identity"].update(gpu="applegpu_g16s", numerics="applegpu_g16s/nuvec",
+                                baseline_numerics="applegpu_g16s/nuvec", baseline_kernel_mode="precompiled")
         cell["environment"] = dict(macos="26.6", model_revision="1234567", baseline_mrun="0.8.0", quantization="affine-4",
                                    kv="bf16", context="65536", budget_bytes="24000000000", lanes="1",
                                    sampling="greedy", chunk_schedule="2048", toolchain="1.99.0", speculation="off")
@@ -123,6 +184,14 @@ class QualificationTests(unittest.TestCase):
             return classify_one(manifest, [observe(manifest, metrics=value)])
 
         self.assertEqual("pass", reviewed()["status"])
+        for field, other in (("model_sha256", "f" * 64), ("candidate_sha256", "e" * 64),
+                             ("gpu", "cpu"), ("numerics", "cpu/nuvec")):
+            with self.subTest(mismatch=field):
+                row = observe(manifest, metrics=value)
+                row["identity"][field] = other
+                result = classify_one(manifest, [row])
+                self.assertEqual("incomparable", result["status"])
+                self.assertIn("identity-mismatch", result["reasons"])
         with patch.dict(manifest, change_axes=["candidate_sha256", "nuvec", "numerics", "kernel_mode",
                                                "revision", "mrun"]):
             for field, placeholder in (("numerics", "unknown"), ("baseline_numerics", "applegpu_g16s/Unset"),

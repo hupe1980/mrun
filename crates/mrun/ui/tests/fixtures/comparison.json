@@ -1,0 +1,10 @@
+[
+  {"case":"tie","field":"total_us","expected":0},
+  {"case":"reverse","swap":true,"field":"queue_us","expected":-800000},
+  {"case":"zero","timing":{"queue_us":0},"field":"queue_us","expected":-100000},
+  {"case":"missing","timing":{"worker_ttft_us":null},"field":"worker_first_us","expected":null},
+  {"case":"interrupted","stop":"stopped","field":"total_us","expected":null},
+  {"case":"unequal length","generated":19,"field":"generated","expected":-51},
+  {"case":"nested","field":"worker_first_us","expected":-800000},
+  {"case":"large","generated":9007199254740991,"field":"generated","expected":9007199254740921}
+]

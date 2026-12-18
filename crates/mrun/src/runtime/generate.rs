@@ -158,6 +158,8 @@ pub struct GenerateRequest {
     pub turn: Option<String>,
     /// Speculative decoding may run (006; the engine handle also applies the server's setting).
     pub speculate: bool,
+    /// Collect worker milestones for the short local status history.
+    pub diagnostics: bool,
     /// A side request (`x-claude-code-request-class: auxiliary`): admitted before normal ones
     /// when a lane frees (011 FR-005).
     pub auxiliary: bool,
@@ -176,6 +178,7 @@ impl GenerateRequest {
             call_fence: None,
             turn: None,
             speculate: true,
+            diagnostics: true,
             auxiliary: false,
         }
     }
@@ -267,6 +270,12 @@ pub struct Stats {
     pub max_tokens: u32,
     /// From the start of `generate` (the worker's dequeue) to the first output token.
     pub ttft: Option<Duration>,
+    /// Elapsed prompt processing including media and lane scheduling, until decode begins.
+    pub prefill_elapsed: Option<Duration>,
+    /// Complete tokens emitted to the worker sink. Offsets start at worker dequeue.
+    pub committed_tokens: u32,
+    pub first_commit: Option<Duration>,
+    pub last_commit: Option<Duration>,
     pub prefill_tps: f64,
     pub decode_tps: f64,
     pub miss: Option<MissReport>,
@@ -293,6 +302,9 @@ pub enum Event {
     },
     /// A verify pass (006) ran: `drafted` tokens checked, `accepted` kept; its tokens follow.
     Verified {
+        model: bool,
+        rows: Option<u32>,
+        checked: u32,
         drafted: u32,
         accepted: u32,
     },
@@ -321,6 +333,7 @@ pub struct Finished {
 /// Progress of one request, used to decide what is committed at the finish.
 #[derive(Debug)]
 struct Turn {
+    diagnostics: bool,
     /// When `generate` was called (the worker's dequeue).
     started: Instant,
     stats: Stats,
@@ -340,12 +353,24 @@ struct Turn {
 }
 
 impl Turn {
-    /// Output tokens whose text was fully emitted.
-    fn committed_output(&self) -> usize {
-        self.text_ends
+    // Stop matching can buffer several tokens. Advance only through complete text
+    // boundaries after a successful send, including a final flush.
+    fn emitted(&mut self, bytes: usize) {
+        self.emitted_bytes += bytes;
+        let start = self.stats.committed_tokens as usize;
+        let added = self.text_ends[start..]
             .iter()
             .take_while(|&&end| end <= self.emitted_bytes)
-            .count()
+            .count();
+        if added > 0 {
+            self.stats.committed_tokens += added as u32;
+            if !self.diagnostics {
+                return;
+            }
+            let at = self.started.elapsed();
+            self.stats.first_commit.get_or_insert(at);
+            self.stats.last_commit = Some(at);
+        }
     }
 }
 
@@ -486,6 +511,7 @@ impl<'a> Job<'a> {
         detok: StreamDecoder<'a>,
     ) -> Self {
         let turn = Turn {
+            diagnostics: request.diagnostics,
             started: Instant::now(),
             stats: Stats {
                 prompt_tokens: request.prompt.len(),
@@ -705,6 +731,10 @@ impl<'a> Job<'a> {
 
     /// The decode phase's context, once the prompt is read.
     fn begin_decode<E: Engine>(&mut self, engine: &E) {
+        self.turn.stats.prefill_elapsed = self
+            .turn
+            .diagnostics
+            .then(|| self.prefill_started.elapsed());
         let (matcher, limit) = self.ready.take().expect("started");
         let mut hook = self.request.hook.take();
         let ignore_eos = hook.as_ref().is_some_and(|hook| hook.ignore_eos());
@@ -769,6 +799,7 @@ impl<'a> Job<'a> {
         // included.
         let room = (d.limit - self.turn.stats.generated_tokens).saturating_sub(1) as usize;
         let last = d.last;
+        let mut model_draft = false;
         let draft = match &d.drafter {
             Some(drafter) if solo && d.mask.is_none() && d.pace.drafting() => {
                 // A full prompt-lookup match costs nothing to make; otherwise the engine's own
@@ -780,7 +811,10 @@ impl<'a> Job<'a> {
                     lookup
                 } else {
                     match engine.draft(last, n.min(MODEL_DRAFT) as u32) {
-                        Ok(model) if !model.is_empty() => model,
+                        Ok(model) if !model.is_empty() => {
+                            model_draft = true;
+                            model
+                        }
                         _ => lookup,
                     }
                 }
@@ -795,13 +829,17 @@ impl<'a> Job<'a> {
             vec![engine.sample(step, &self.request.sampling, mask.as_ref())?]
         } else {
             let sampling = self.request.sampling;
-            let committed = with_memory(engine, store, &mut self.turn.captured, |engine| {
+            let verification = with_memory(engine, store, &mut self.turn.captured, |engine| {
                 engine.verify(last, &draft, &sampling)
             })?;
+            let committed = verification.tokens;
             self.turn.stats.drafted += draft.len() as u32;
             self.turn.stats.accepted += committed.len() as u32 - 1;
             self.turn.stats.passes += 1;
             if !self.sink.send(Event::Verified {
+                model: model_draft,
+                checked: verification.checked,
+                rows: verification.rows,
                 drafted: draft.len() as u32,
                 accepted: committed.len() as u32 - 1,
             }) {
@@ -899,7 +937,7 @@ impl<'a> Job<'a> {
         }) {
             return Ok(Some(FinishReason::Cancelled));
         }
-        turn.emitted_bytes += bytes;
+        turn.emitted(bytes);
         if let Some(stop) = fed.stopped {
             return Ok(Some(FinishReason::Stop {
                 stop: Some(stop),
@@ -923,7 +961,7 @@ impl<'a> Job<'a> {
         let text = matcher.finish();
         let bytes = text.len();
         if bytes > 0 && sink.send(Event::Flush { text }) {
-            turn.emitted_bytes += bytes;
+            turn.emitted(bytes);
         }
     }
 
@@ -983,7 +1021,7 @@ impl<'a> Job<'a> {
             }
             _ => {
                 let prompt = &request.prompt;
-                let shown = turn.committed_output();
+                let shown = turn.stats.committed_tokens as usize;
                 let mut committed = prompt.tokens.clone();
                 committed.extend_from_slice(&turn.output[..shown]);
                 let target = if turn.decoding {
@@ -1440,6 +1478,44 @@ mod tests {
                     "the store mirrors the state"
                 );
                 assert!(!engine.has_pending());
+                // Byte tokenizer fixtures give an independent count of completed text.
+                let emitted: usize = sink
+                    .events
+                    .iter()
+                    .map(|event| match event {
+                        Event::Token { text, .. } | Event::Flush { text } => text.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                let stats = &finished.stats;
+                let mut rounds = (0, 0, 0);
+                for event in &sink.events {
+                    if let Event::Verified {
+                        model,
+                        drafted,
+                        checked,
+                        rows,
+                        accepted,
+                    } = event
+                    {
+                        assert!(!model);
+                        // Serial checking stops at the first mismatch.
+                        assert_eq!(*checked, (*drafted).min(*accepted + 1));
+                        assert!(rows.is_none(), "serial verification has no target batch");
+                        assert!(accepted <= checked);
+                        rounds.0 += 1;
+                        rounds.1 += drafted;
+                        rounds.2 += accepted;
+                    }
+                }
+                assert_eq!(rounds, (stats.passes, stats.drafted, stats.accepted));
+                if leave_after == Some(2) {
+                    assert_eq!(emitted, 0);
+                }
+                assert_eq!(stats.committed_tokens as usize, emitted);
+                assert_eq!(stats.first_commit.is_some(), emitted > 0);
+                assert_eq!(stats.last_commit.is_some(), emitted > 0);
+                assert!(stats.first_commit <= stats.last_commit);
                 // A follow-up reuses what the request left.
                 let live = engine.tokens().to_vec();
                 let mut follow = live.clone();
@@ -1481,6 +1557,9 @@ mod tests {
             }
             let strip = |stats: &Stats| Stats {
                 ttft: None,
+                prefill_elapsed: None,
+                first_commit: None,
+                last_commit: None,
                 prefill_tps: 0.0,
                 decode_tps: 0.0,
                 drafted: 0,
@@ -1525,6 +1604,16 @@ mod tests {
         });
         same_with_speculation(&script, &prompt, 9, None, |_| {});
         same_with_speculation(&script, &prompt, 100, Some(7), |_| {});
+        same_with_speculation(&script, &prompt, 100, Some(0), |_| {});
+        // The first two plain samples set the pace. Buffer both as a possible
+        // stop prefix, then disconnect immediately after the first verification.
+        let (_, accepted) = same_with_speculation(&script, &prompt, 100, Some(2), |r| {
+            r.stop = vec![" brown fox never".into()];
+        });
+        assert!(
+            accepted > 0,
+            "the receiver left after acceptance and before delivery"
+        );
         // EOS as an accepted draft token: the prompt holds it after the copied text.
         let mut prompt = ids("ab");
         prompt.push(SCRIPT_EOS);

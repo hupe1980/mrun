@@ -72,6 +72,11 @@ const server = createServer(async (req, res) => {
   if (path === "/app/command") return json(res, { argv: [], text: "" });
   if (path === "/health") return json(res, { status: "ok" });
   if (path === "/app/models") return json(res, data.models);
+  if (path === "/app/launch-check/codex") return json(res, {
+    schema_version: 1, client: "codex", port: 8484, state: "ready", destination: "local",
+    model: "qwen3.6", required_tokens: 32768, context_tokens: 65536, provenance: "observed",
+    reason: "compatible", action: "Launch for one session."
+  });
   if (path === "/app/agents") return json(res, data.agents);
   if (path === "/app/chats") return json(res, []);
   if (path === "/app/config") return json(res, data.configView);
@@ -114,11 +119,26 @@ await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 mkdirSync(out, { recursive: true });
 
-const browser = await puppeteer.launch({ executablePath: chrome(), headless: true, args: ["--no-proxy-server"] });
+const browser = await puppeteer.launch({
+  executablePath: chrome(),
+  headless: true,
+  pipe: true,
+  protocolTimeout: 30_000,
+  args: ["--no-proxy-server"],
+});
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const written = [];
 try {
-  for (const scheme of ["light", "dark"]) {
+  if (process.argv.includes("--composer")) {
+    const { composer } = await import("./composer.mjs");
+    await composer(browser, base, token, root);
+  } else if (process.argv.includes("--decisions")) {
+    const { decisions } = await import("./decisions.mjs");
+    await decisions(browser, base, token, root);
+  } else if (process.argv.includes("--recovery")) {
+    const { simulate } = await import("./recovery.mjs");
+    await simulate(browser, base, token, root);
+  } else for (const scheme of ["light", "dark"]) {
     const page = await browser.newPage();
     await page.setViewport({ width: 1100, height: 720, deviceScaleFactor: 2 });
     await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: scheme }]);
@@ -138,7 +158,22 @@ try {
       await page.keyboard.press("Enter");
     };
 
+    // The DOM-only tests cannot judge contrast. Audit the rendered launch path too.
+    await page.addScriptTag({ path: join(root, "node_modules/axe-core/axe.min.js") });
+    const audit = async (selector) => {
+      const failures = await page.evaluate(async (selector) => {
+        const report = await window.axe.run(document.querySelector(selector), {
+          runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"],
+        });
+        return report.violations.flatMap((v) => v.nodes.map((n) => `${v.id} ${n.target}: ${n.failureSummary}`));
+      }, selector);
+      errors.push(...failures);
+    };
     await shot("1-now");
+    await page.click(".recent summary");
+    await page.evaluate(() => document.querySelector(".recent details")?.scrollIntoView({ block: "center" }));
+    await shot("1b-timing");
+    await audit(".now");
     const attach = join(mkdtempSync(join(tmpdir(), "mrun-shots-")), "parser.rs");
     writeFileSync(attach, data.sourceFile);
     await go("Chat");
@@ -164,7 +199,7 @@ try {
     await shot("4c-chat-tool-call");
     await page.keyboard.press("Enter");
     await page.waitForSelector(".card.failed", { timeout: 10000 });
-    await (await page.$("input[type=file]")).uploadFile(attach);
+    await (await page.$("input[type=file][multiple]")).uploadFile(attach);
     await page.waitForSelector(".attachments .chip", { timeout: 5000 });
     await page.type("textarea[aria-label=Message]", "Why does this panic on empty input?");
     await shot("4-chat-file");
@@ -186,6 +221,12 @@ try {
     await page.evaluate(() => [...document.querySelectorAll(".sheet button")].find((b) => b.textContent.trim() === "Hide")?.click());
     await go("Agents");
     await shot("7-agents");
+    await page.focus('button[aria-label="Check launch for Codex"]');
+    await page.keyboard.press("Enter");
+    await page.waitForSelector(".verdict .ready", { timeout: 5000 });
+    await shot("7b-check");
+    await audit(".agents");
+    await page.click(".verdict .plain");
     await page.evaluate(() => document.querySelector(".code")?.scrollIntoView({ block: "start" }));
     await shot("8-agents-code");
     await page.keyboard.down("Meta");
@@ -286,4 +327,4 @@ try {
   await browser.close();
   server.close();
 }
-console.log(`${written.length} screenshots in ${out}`);
+if (written.length) console.log(`${written.length} screenshots in ${out}`);

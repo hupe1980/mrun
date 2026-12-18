@@ -1,6 +1,6 @@
 [package]
 name = "mrun-runpod"
-description = "A small RunPod client for mrun's remote GPU mode: pods, GPU types, network volumes, self-stop"
+description = "RunPod client for GPU pricing, pods and network volumes in mrun"
 keywords = ["runpod", "gpu", "cloud"]
 categories = ["api-bindings"]
 version.workspace = true

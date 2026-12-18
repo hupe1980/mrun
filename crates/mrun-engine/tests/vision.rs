@@ -84,7 +84,7 @@ fn stages_against_mlx_vlm() {
     let mine: Vec<f32> = (0..n)
         .flat_map(|i| (0..width).map(move |j| (i as f32 * 0.37 + j as f32 * 0.011).sin()))
         .collect();
-    let patches = Array::from_f32(&mine, &[n, width]);
+    let patches = Array::try_from_f32(&mine, &[n, width]).unwrap();
     let mut stages = Vec::new();
     tower
         .encode_traced(&patches, gh, gw, &CancelToken::new(), &mut stages)
@@ -134,7 +134,7 @@ fn encoding_time() {
             let data: Vec<f32> = (0..n * width)
                 .map(|i| ((i % 97) as f32 / 48.0) - 1.0)
                 .collect();
-            let patches = Array::from_f32(&data, &[n, width]);
+            let patches = Array::try_from_f32(&data, &[n, width]).unwrap();
             let _ = tower.encode(&patches, gh, gw, &CancelToken::new()).unwrap();
             let mut best = f64::MAX;
             for _ in 0..3 {

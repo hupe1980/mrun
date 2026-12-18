@@ -105,6 +105,17 @@ impl Alias {
     /// loads it with `--vision auto` (009) and `--speculation auto` (030): the vision tower, then
     /// the drafter, each only while the model still leaves [`DEFAULT_MIN_CONTEXT`] tokens.
     pub fn fit(&self, device: DeviceMemory) -> Fit {
+        self.fit_for(device, DEFAULT_MIN_CONTEXT, "auto", Some(1))
+    }
+
+    /// The same estimate for an explicit context, vision setting and optional draft lanes.
+    pub(crate) fn fit_for(
+        &self,
+        device: DeviceMemory,
+        need: u32,
+        vision: &str,
+        draft_lanes: Option<u64>,
+    ) -> Fit {
         let info = model_info(
             self.family,
             self.kv_bytes_per_token,
@@ -112,20 +123,24 @@ impl Alias {
             self.max_position,
         );
         let room = |weights: u64| fit(device, weights, &info);
-        let base = if self.vision == 0
-            || room(self.weights).max_context >= DEFAULT_MIN_CONTEXT
-            || room(self.weights - self.vision).max_context < DEFAULT_MIN_CONTEXT
-        {
-            self.weights
-        } else {
-            self.weights - self.vision
-        };
-        match &self.drafter {
-            Some(d) if room(base + d.memory(1)).max_context >= DEFAULT_MIN_CONTEXT => {
-                room(base + d.memory(1))
+        let base = match vision {
+            "off" => self.weights - self.vision,
+            "auto"
+                if self.vision > 0
+                    && room(self.weights).max_context < need
+                    && room(self.weights - self.vision).max_context >= need =>
+            {
+                self.weights - self.vision
             }
-            _ => room(base),
+            _ => self.weights,
+        };
+        if let (Some(d), Some(lanes)) = (&self.drafter, draft_lanes) {
+            let drafted = room(base + d.memory(lanes));
+            if drafted.max_context >= need {
+                return drafted;
+            }
         }
+        room(base)
     }
 
     /// The one line `show`, `launch` and `doctor` print for a preview alias, naming the largest

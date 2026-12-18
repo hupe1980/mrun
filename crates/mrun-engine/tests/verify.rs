@@ -1,5 +1,5 @@
 //! Speculative verification is serial decoding (006 FR-001, FR-002, SC-001): on every tiny
-//! fixture, on Metal (the verify pass) and on the CPU (serial, no pass), greedy and seeded (top-p, repetition penalty), a verify of
+//! fixture, on Metal (the verify pass) and on the CPU, greedy and seeded (top-p, repetition penalty), a verify of
 //! drafts that are right, wrong at each position, reusing a pending step or cut short by the
 //! reservation keeps exactly the tokens serial decoding samples, and every later step has serial
 //! decoding's log-probabilities bit for bit; trims to each position of a verify leave serial
@@ -101,7 +101,10 @@ fn verifies_as_serial_decoding(device: Device) {
             // Right drafts: all kept, plus the sample after them.
             for n in [1, max] {
                 let (mut engine, last) = prompted(name, device, LIMIT);
-                let got = engine.verify(last, &serial.tokens[..n], &sampling).unwrap();
+                let round = engine.verify(last, &serial.tokens[..n], &sampling).unwrap();
+                assert_eq!(round.checked, n as u32);
+                assert_eq!(round.rows, Some(n as u32 + 1));
+                let got = round.tokens;
                 assert_eq!(
                     got,
                     serial.tokens[..=n],
@@ -122,7 +125,7 @@ fn verifies_as_serial_decoding(device: Device) {
                 let mut draft = serial.tokens[..max].to_vec();
                 draft[j] = (draft[j] + 1) % vocab;
                 let (mut engine, last) = prompted(name, device, LIMIT);
-                let got = engine.verify(last, &draft, &sampling).unwrap();
+                let got = engine.verify(last, &draft, &sampling).unwrap().tokens;
                 assert_eq!(
                     got,
                     serial.tokens[..=j],
@@ -143,9 +146,11 @@ fn verifies_as_serial_decoding(device: Device) {
             let step = engine.forward(last).unwrap();
             let first = engine.sample(step, &sampling, None).unwrap();
             assert_eq!(first, serial.tokens[0]);
-            let got = engine
+            let round = engine
                 .verify(first, &serial.tokens[1..=max], &sampling)
                 .unwrap();
+            assert_eq!(round.rows, Some(max as u32));
+            let got = round.tokens;
             assert_eq!(
                 got,
                 serial.tokens[1..=max + 1],
@@ -169,6 +174,9 @@ fn verifies_as_serial_decoding(device: Device) {
                 let got = engine
                     .verify(last, &serial.tokens[..max], &sampling)
                     .unwrap();
+                assert_eq!(got.rows, Some(4));
+                assert_eq!(got.checked, 3);
+                let got = got.tokens;
                 assert!(got.len() <= 4, "{}", what("short reservation"));
                 assert_eq!(
                     got,

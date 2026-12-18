@@ -38,6 +38,20 @@ export interface Miss {
 }
 
 export interface Finished extends Miss {
+  verification?: {
+    bins: { source: "lookup" | "model"; proposed: number; checked: number; rows: number | null; accepted: number; count: number }[];
+    dropped: number;
+  };
+  timing?: {
+    queue_us: number | null;
+    prefill_us: number | null;
+    worker_ttft_us: number | null;
+    committed_tokens: number | null;
+    first_commit_us: number | null;
+    last_commit_us: number | null;
+    total_us: number;
+    client_useful_us: number | null;
+  };
   id: number;
   api: string;
   prompt_tokens: number;
@@ -92,6 +106,10 @@ export interface Excerpt {
 }
 
 export interface Status {
+  schema_version?: number;
+  generation?: string;
+  turn_diagnostics?: boolean;
+  remote?: boolean;
   version: string;
   model: { id: string; identity: string; family: string; syntax: string } | null;
   numerics: { backend: string; nax: string; gpu_family: string } | null;

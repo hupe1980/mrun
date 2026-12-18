@@ -200,7 +200,7 @@ pub fn preflight(model: &OpenModel, context: Option<u32>) -> Result<(), CliError
         return Ok(());
     };
     if let Some(context) = context {
-        check_context(device, &model.name, model.weights, &model.info, context)?;
+        return check_context(device, &model.name, model.weights, &model.info, context);
     }
     hub::check_available(device, &model.name, model.weights, &model.info)
 }
@@ -224,7 +224,7 @@ pub fn vision(
             if tower == 0 {
                 return true;
             }
-            let budget = budget_gib.map(|g| g << 30);
+            let budget = budget_gib;
             let need = context.unwrap_or(hub::aliases::DEFAULT_MIN_CONTEXT);
             let room =
                 |weights: u64| hub::fit_with(device, budget, weights, &model.info).max_context;
@@ -288,7 +288,7 @@ pub fn drafter(
     if !required && let Some(device) = hub::device_memory() {
         let tower = if vision { 0 } else { tower_bytes(model) };
         let base = model.weights.saturating_sub(tower);
-        let budget = budget_gib.map(|g| g << 30);
+        let budget = budget_gib;
         let need = context.unwrap_or(hub::aliases::DEFAULT_MIN_CONTEXT);
         let room = |weights: u64| hub::fit_with(device, budget, weights, &model.info).max_context;
         if room(base) >= need && room(base + pin.memory(1)) < need {
@@ -326,7 +326,7 @@ fn fits_target(dir: &std::path::Path, info: &ModelInfo) -> Result<(), String> {
 }
 
 /// Bytes of `model`'s vision tower (009), 0 without one.
-fn tower_bytes(model: &OpenModel) -> u64 {
+pub(super) fn tower_bytes(model: &OpenModel) -> u64 {
     #[cfg(feature = "engine")]
     return mrun_engine::load::weights_bytes_of(
         &model.dir,
@@ -357,8 +357,11 @@ fn check_context(
             format!(
                 "a context of {context} tokens is outside {INITIAL_STATE_TOKENS} to {name}'s {max}"
             ),
-        ));
+        )
+        .hint("choose --context within the model's range, or omit it for automatic sizing"));
     }
+    // A shorter context cannot bypass the startup memory floor (D062).
+    hub::check_available(device, name, weights, info)?;
     let needed = hub::budget_needed(context, weights, info);
     let Ok(plan) = budget::plan(device, Overrides::default()) else {
         return Ok(());
@@ -367,13 +370,23 @@ fn check_context(
         return Ok(());
     }
     let fits = hub::fit(device, weights, info).max_context;
+    let message = format!(
+        "{context} tokens of context for {name} need {}, more than the budget of {}",
+        budget::gib(needed),
+        budget::gib(plan.budget)
+    );
+    if fits < INITIAL_STATE_TOKENS as u32 {
+        return Err(CliError::new(
+            Code::ContextTooLarge,
+            format!(
+                "{message}. Even the minimum context of {INITIAL_STATE_TOKENS} tokens does not fit"
+            ),
+        )
+        .hint("choose a smaller model with 'mrun ls'"));
+    }
     Err(CliError::new(
         Code::ContextTooLarge,
-        format!(
-            "{context} tokens of context for {name} need {}, more than the budget of {}; up to {fits} tokens fit",
-            budget::gib(needed),
-            budget::gib(plan.budget)
-        ),
+        format!("{message}. Up to {fits} tokens fit"),
     ))
 }
 
@@ -420,7 +433,7 @@ pub fn engine_factory(
         identity: model.identity.value.clone(),
         overrides,
         fallback_device: hub::device_memory(),
-        cpu: false,
+        backend: mrun_engine::tensor::Backend::Auto,
         calibration: mrun_engine::calibration::default_path(),
         part: None,
         lanes,
@@ -491,11 +504,32 @@ mod tests {
             error
                 .message
                 .starts_with("200000 tokens of context for m need ")
-                && error.message.contains("tokens fit"),
-            "{}",
-            error.message
         );
+        assert!(error.message.contains("minimum context of 4096"));
+        assert!(error.to_string().contains("smaller model"));
+        assert!(!error.to_string().contains("smaller --context"));
+
+        let limited = DeviceMemory {
+            recommended_working_set: hub::budget_needed(65_536, weights, &info),
+            ..device
+        };
+        let error = check_context(limited, "m", weights, &info, 200_000).unwrap_err();
+        assert_eq!(error.code, Code::ContextTooLarge);
+        assert!(error.message.contains("65536 tokens fit"), "{error}");
+        assert!(error.to_string().contains("smaller --context"));
+
+        let busy = DeviceMemory {
+            available: Some(hub::budget_needed(8192, weights, &info) + 6 * GIB),
+            ..device
+        };
+        for requested in [8192, 200_000] {
+            let error = check_context(busy, "m", weights, &info, requested).unwrap_err();
+            assert_eq!(error.code, Code::MemoryShort);
+            assert!(!error.to_string().contains("smaller --context"));
+        }
+
         let error = check_context(device, "m", weights, &info, 1_000).unwrap_err();
+        assert!(!error.to_string().contains("smaller --context"));
         assert_eq!(
             error.message,
             "a context of 1000 tokens is outside 4096 to m's 262144"

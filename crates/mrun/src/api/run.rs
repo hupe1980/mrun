@@ -16,7 +16,7 @@ use crate::api::model::{
     ToolDef, Usage, Warning,
 };
 use crate::api::sessions::{Fingerprint, Finished};
-use crate::api::status::{Entry, Phase, Stage, Tracker};
+use crate::api::status::{Entry, Phase, Round, Rounds, Stage, Tracker};
 use crate::cache::miss::MissReport;
 use crate::chat::constrain;
 use crate::chat::hook::{Arm, Constraint, RequestHook, SingleCall};
@@ -30,7 +30,6 @@ use crate::runtime::generate::{
 };
 use crate::runtime::handle::{Generation, SubmitError, Ticket};
 use mrun_engine::TokenMask;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -110,7 +109,7 @@ pub async fn start(
         .note_turn(&request.client, &prepared.spliced);
     let prompt_tokens = prepared.rendered.prompt.len();
     let capacity = loaded.handle.budget().kv_capacity_tokens;
-    if prompt_tokens + 1 > capacity {
+    if reply_space(prompt_tokens, capacity).1 != 0 {
         return Err(prompt_too_long(prompt_tokens, capacity));
     }
     let requested_max = request.max_output_tokens.unwrap_or_else(|| {
@@ -160,6 +159,7 @@ pub async fn start(
         excerpt: None,
     };
     let mut generate = GenerateRequest::new(rendered.prompt, requested_max);
+    generate.diagnostics = !args.no_turn_diagnostics;
     generate.sampling = sampling;
     generate.stop = request.stop.clone();
     generate.hook = hook(&loaded, &request, rendered.reasoning_open).boxed();
@@ -175,8 +175,9 @@ pub async fn start(
     })?;
 
     let (tx, events) = mpsc::channel(64);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = tracker.next_id();
     tracker.insert(Entry {
+        queued_at: generation.ticket.submitted(),
         ticket: Some(generation.ticket.clone()),
         member: request.member.clone(),
         ..Entry::queued(id, request.api, prompt_tokens)
@@ -195,6 +196,7 @@ pub async fn start(
         tracker,
         id,
         generating: false,
+        rounds: (!args.no_turn_diagnostics).then(Rounds::default),
         miss: None,
         replay: Some(replay),
         spliced: prepared.spliced.tokens,
@@ -223,6 +225,22 @@ pub struct Prepared {
 /// Renders and splices off the async runtime (templates and tokenization of long prompts take
 /// a while); logs the render's conditions.
 pub async fn prepare(loaded: &Arc<Loaded>, request: &ChatRequest) -> Result<Prepared, ApiError> {
+    prepare_inner(loaded, request, None).await
+}
+
+/// Available reply tokens and minimum input reduction, with one token reserved.
+pub(super) fn reply_space(prompt: u32, capacity: u32) -> (u32, u64) {
+    (
+        capacity.saturating_sub(prompt),
+        (u64::from(prompt) + 1).saturating_sub(u64::from(capacity)),
+    )
+}
+
+pub(super) async fn prepare_inner(
+    loaded: &Arc<Loaded>,
+    request: &ChatRequest,
+    review: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<Prepared, ApiError> {
     let loaded = loaded.clone();
     let request = request.clone();
     tokio::task::spawn_blocking(move || {
@@ -235,8 +253,11 @@ pub async fn prepare(loaded: &Arc<Loaded>, request: &ChatRequest) -> Result<Prep
                 supports_thinking: loaded.supports_thinking,
             },
         )?;
-        for entry in &rendered.logs {
-            eprintln!("mrun: {}", entry.line(request.api));
+        // The blocking task owns the permit even if the HTTP caller disconnects.
+        if review.is_none() {
+            for entry in &rendered.logs {
+                eprintln!("mrun: {}", entry.line(request.api));
+            }
         }
         let ledger = loaded
             .handle
@@ -405,6 +426,7 @@ struct Relay {
     tracker: Arc<Tracker>,
     id: u64,
     generating: bool,
+    rounds: Option<Rounds>,
     miss: Option<MissReport>,
     /// What session replay keeps of the request (025).
     replay: Option<Finished>,
@@ -416,8 +438,6 @@ struct Relay {
     reply: ReplyParts,
 }
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
 impl Relay {
     async fn run(mut self, generation: Generation) {
         let outcome = self.relay(&generation).await;
@@ -426,8 +446,13 @@ impl Relay {
             Outcome::Cancelled => "stopped",
             Outcome::Failed | Outcome::Rejected => "error",
         };
-        self.tracker
-            .finish(self.id, self.miss.as_ref(), stop, self.replay.take());
+        self.tracker.finish(
+            self.id,
+            self.miss.as_ref(),
+            stop,
+            self.replay.take(),
+            self.rounds,
+        );
         self.tracker.metrics.record_outcome(self.api, outcome);
     }
 
@@ -511,7 +536,22 @@ impl Relay {
                     });
                     continue;
                 }
-                Event::Verified { drafted, accepted } => {
+                Event::Verified {
+                    model,
+                    rows,
+                    checked,
+                    drafted,
+                    accepted,
+                } => {
+                    if let Some(rounds) = &mut self.rounds {
+                        rounds.add(Round {
+                            model,
+                            rows,
+                            checked,
+                            proposed: drafted,
+                            accepted,
+                        });
+                    }
                     self.tracker.update(self.id, |entry| {
                         let [d, a, p] = entry.speculation.get_or_insert_default();
                         *d += drafted;
@@ -552,6 +592,13 @@ impl Relay {
             return self.fail(error).await;
         };
         let stats = &finished.stats;
+        self.tracker.update(self.id, |entry| {
+            entry.worker_ttft = stats.ttft;
+            entry.committed = Some(stats.committed_tokens);
+            entry.first_commit = stats.first_commit;
+            entry.last_commit = stats.last_commit;
+            entry.prefill_elapsed = stats.prefill_elapsed;
+        });
         let usage = Usage {
             input: if stats.prompt_tokens > 0 {
                 stats.prompt_tokens
@@ -706,4 +753,16 @@ impl Relay {
         }
         true
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reply_space_boundary() {
+    for requested in [1, 512] {
+        for (p, left, remove) in [(8191, 1, 0), (8192, 0, 1), (8193, 0, 2)] {
+            let (available, deficit) = reply_space(p, 8192);
+            assert_eq!((available.min(requested), deficit), (left, remove));
+        }
+    }
+    assert_eq!(reply_space(u32::MAX, 0), (0, 1 << 32));
 }

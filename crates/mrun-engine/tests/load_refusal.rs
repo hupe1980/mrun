@@ -18,7 +18,7 @@ fn load(dir: &std::path::Path) -> Result<NuvecEngine, NuvecLoadError> {
         dir,
         LoadOptions {
             identity: "refusal".into(),
-            cpu: true,
+            backend: mrun_engine::tensor::Backend::Cpu,
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
@@ -98,7 +98,7 @@ fn an_unknown_tensor_is_refused_without_reading_tensor_data() {
         std::fs::copy(source.join("config.json"), dir.path().join("config.json")).unwrap();
         // The fixture's tensors plus an unknown 8 MiB one.
         let mut tensors = tensor::load_safetensors(&source.join("model.safetensors")).unwrap();
-        let bogus = Array::from_f32(&vec![0.5; 2 << 20], &[2048, 1024]);
+        let bogus = Array::try_from_f32(&vec![0.5; 2 << 20], &[2048, 1024]).unwrap();
         tensors.push((
             "language_model.model.layers.0.mlp.bogus.weight".into(),
             bogus,
@@ -128,4 +128,50 @@ fn an_unknown_tensor_is_refused_without_reading_tensor_data() {
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn cpu_requires_a_live_budget_before_weight_access() {
+    use mrun_engine::budget::BudgetError;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        common::fixture("tiny_qwen3_5").join("config.json"),
+        dir.path().join("config.json"),
+    )
+    .unwrap();
+    let previous = nuvec::default_stream();
+    let attempt = |fallback_device| {
+        NuvecEngine::load(
+            dir.path(),
+            LoadOptions {
+                backend: tensor::Backend::Cpu,
+                fallback_device,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(matches!(attempt(None), Err(NuvecLoadError::NoDevice)));
+    assert!(matches!(
+        attempt(Some(DeviceMemory {
+            physical: 16 * GIB,
+            recommended_working_set: 16 * GIB,
+            available: Some(0),
+            estimated: false
+        })),
+        Err(NuvecLoadError::Budget(BudgetError::NoneAvailable { .. }))
+    ));
+    assert_eq!(previous, nuvec::default_stream());
+}
+
+#[test]
+fn duplicate_shard_tensors_cannot_replace_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = common::fixture("tiny_qwen3_5");
+    std::fs::copy(source.join("config.json"), dir.path().join("config.json")).unwrap();
+    for file in ["first.safetensors", "second.safetensors"] {
+        std::fs::copy(source.join("model.safetensors"), dir.path().join(file)).unwrap();
+    }
+    assert!(
+        matches!(load(dir.path()),Err(NuvecLoadError::Model(LoadError::InvalidConfig{key,reason})) if key=="weights" && reason.contains("duplicate tensor") && reason.contains("second.safetensors"))
+    );
 }

@@ -96,7 +96,8 @@ export function estimate(bytes: number): number {
 
 /** A file as the model reads it: its name, then a fence longer than any backtick run inside. */
 export function fence(name: string, text: string): string {
-  const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((m) => m[0].length));
+  let longest = 0;
+  for (const match of text.matchAll(/`+/g)) longest = Math.max(longest, match[0].length);
   const ticks = "`".repeat(Math.max(3, longest + 1));
   const lang = languages[name.split(".").pop()?.toLowerCase() ?? ""] ?? "";
   return `\`${name}\`:\n${ticks}${lang}\n${text}${text.endsWith("\n") ? "" : "\n"}${ticks}`;

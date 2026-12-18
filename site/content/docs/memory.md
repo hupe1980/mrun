@@ -126,8 +126,12 @@ There is no reserve or memory-fraction setting, and no way to exceed the recomme
 `mrun serve --context 64K` sets the budget to what 64K tokens need: the weights, scratch, the
 linear-attention state with its checkpoints, and the attention state for 64K tokens. The server
 then holds exactly 64K tokens of context. Attention state still grows as conversations do, so
-the setting caps memory rather than reserving it. A context that does not fit is refused before
-loading (E042), with the largest one that does; mrun never loads less than you asked for.
+the setting caps memory. mrun never loads less context than you asked for.
+
+If other apps leave too little room for the startup floor, E041 still applies even with a
+shorter explicit context. Free memory or choose a smaller model. For E042, check the model’s
+range first. When a shorter context fits, mrun reports its estimated maximum. If even the
+4,096-token minimum exceeds the budget, use `mrun ls` to choose another model.
 
 `mrun ls --context 64K` shows what each model needs for it, and Models in the window offers the
 same choice per model with the memory it uses.

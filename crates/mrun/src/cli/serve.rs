@@ -70,6 +70,9 @@ pub struct ServeArgs {
     /// omits them from tool results, giving the tower's memory to the context.
     #[arg(long, env = "MRUN_VISION", default_value = "auto", value_parser = ["auto", "on", "off"])]
     pub vision: String,
+    /// Skip per-turn timing and verification histograms in local status.
+    #[arg(long)]
+    pub no_turn_diagnostics: bool,
     /// Disable prefix reuse across requests.
     #[arg(long, env = "MRUN_NO_CACHE")]
     pub no_cache: bool,
@@ -144,7 +147,7 @@ impl Speculation {
 }
 
 /// A loaded model, shared by every request.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Loaded {
     /// Model id reported in responses.
     pub model_id: String,

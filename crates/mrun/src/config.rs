@@ -114,9 +114,9 @@ pub const TABLES: [(&str, &[&str]); 5] = [
 
 /// Flags that are not settings (017 FR-004): confirmations, one-shot actions, output formats, and
 /// remote mode (`serve --relay`: a file must never make `serve` relay to a pod).
-pub const NOT_SETTINGS: [&str; 15] = [
-    "yes", "dry-run", "json", "write", "restore", "out", "follow", "record", "trace", "info",
-    "quiet", "verbose", "relay", "help", "version",
+pub const NOT_SETTINGS: [&str; 17] = [
+    "yes", "dry-run", "check", "options", "json", "write", "restore", "out", "follow", "record",
+    "trace", "info", "quiet", "verbose", "relay", "help", "version",
 ];
 
 /// Settings shared by several commands under one variable: top-level keys (017 FR-002).

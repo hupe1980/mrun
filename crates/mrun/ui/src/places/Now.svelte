@@ -3,6 +3,7 @@
   // bar; running work has real progress; every recent request shows how much of its prompt was
   // reused, and why not.
   import { ask } from "../lib/ask.svelte";
+  import CompareTurns from "../components/CompareTurns.svelte";
   import BudgetBar from "../components/BudgetBar.svelte";
   import Lane from "../components/Lane.svelte";
   import ReuseRibbon from "../components/ReuseRibbon.svelte";
@@ -21,6 +22,7 @@
   const active = $derived(s?.requests.filter((r) => r.phase !== "queued") ?? []);
   const waiting = $derived(s?.requests.filter((r) => r.phase === "queued") ?? []);
   const speculated = $derived(s?.speculation && s.speculation.mode !== "off" && s.speculation.passes > 0 ? s.speculation : null);
+  const elapsed = (us: number | null) => us == null ? "Unavailable" : us > 0 && us < 1000 ? `${us} µs` : `${Math.floor(us / 1000)} ms`;
   const recent = $derived((s?.finished ?? []).slice().reverse().slice(0, 12));
   // A share means something only with some history (019 FR-006).
   const lifetime = $derived(
@@ -104,6 +106,7 @@
     <div class="titles">
       <h1>{headline.title}</h1>
       {#if headline.sub}<p>{headline.sub}</p>{/if}
+      <button class="btn plain" onclick={() => onAction("agents")}>Check launch in Agents →</button>
     </div>
     <div class="actions">
       {#if srv === "stopped"}
@@ -196,6 +199,7 @@
 
     <section class="card">
       <h2 class="section-title">Recent requests</h2>
+      <CompareTurns />
       {#if recent.length}
         <ul class="recent">
           {#each recent as f (f.id)}
@@ -211,6 +215,35 @@
                 </span>
               </div>
               <ReuseRibbon cached={f.cached} total={f.prompt_tokens} miss={f} />
+              {#if f.timing}
+                <details name="turn-timing">
+                  <summary>Timing for #{f.id} · {elapsed(f.timing.total_us)} on server</summary>
+                  <dl class="timing num">
+                    <div><dt>Queue</dt><dd>{elapsed(f.timing.queue_us)}</dd></div>
+                    <div><dt>Prefill</dt><dd>{elapsed(f.timing.prefill_us)}</dd></div>
+                    <div><dt>Worker first token</dt><dd>{elapsed(f.timing.worker_ttft_us)}</dd></div>
+                    <div><dt>Useful client output</dt><dd>{elapsed(f.timing.client_useful_us)}</dd></div>
+                  </dl>
+                  {#if f.timing.committed_tokens != null}
+                    <p class="note num">Worker committed {f.timing.committed_tokens} tokens · first {elapsed(f.timing.first_commit_us)} · last {elapsed(f.timing.last_commit_us)}</p>
+                  {/if}
+                  <p class="note">Worker time starts after the queue and includes prefill. Only the client can measure when a reply becomes useful.</p>
+                  {#if f.verification}
+                    <div class="rounds">
+                      <table class="num">
+                        <caption>Draft verification · accepted tokens can still be stopped before delivery</caption>
+                        <thead><tr><th>Source</th><th>Proposed</th><th>Checked</th><th>Rows</th><th>Accepted</th><th>Rounds</th></tr></thead>
+                        <tbody>
+                          {#each f.verification.bins as bin}
+                            <tr><td>{bin.source === "model" ? "Model" : "Lookup"}</td><td>{bin.proposed}</td><td>{bin.checked}</td><td>{bin.rows ?? "Serial"}</td><td>{bin.accepted}</td><td>{bin.count}</td></tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    </div>
+                    {#if f.verification.dropped}<p class="note">{f.verification.dropped} {f.verification.dropped === 1 ? "round" : "rounds"} omitted</p>{/if}
+                  {/if}
+                </details>
+              {/if}
             </li>
           {/each}
         </ul>
@@ -231,6 +264,17 @@
 </div>
 
 <style>
+  .rounds { overflow-x: auto; margin-top: 12px; }
+  table { width: 100%; border-collapse: collapse; }
+  caption { color: var(--text-2); text-align: left; padding-bottom: 5px; }
+  th, td { padding: 5px; text-align: right; border-bottom: 1px solid var(--separator); }
+  th:first-child, td:first-child { text-align: left; padding-left: 0; }
+  details { margin-top: 6px; font-size: 12px; }
+  summary { color: var(--accent-ink); cursor: pointer; }
+  .timing { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 8px; }
+  dt, .note { color: var(--text-2); }
+  dd { margin: 3px 0 0; font-size: 14px; font-weight: 600; }
+  .note { margin-bottom: 0; }
   .now {
     display: grid;
     gap: var(--s4);
@@ -426,5 +470,10 @@
     text-align: center;
     color: var(--faint);
     font-size: 11px;
+  }
+  @media (max-width: 640px) {
+    .now { grid-template-columns: minmax(0, 1fr); }
+    .hero { flex-wrap: wrap; }
+    .titles { min-width: 160px; overflow-wrap: anywhere; }
   }
 </style>

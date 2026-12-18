@@ -45,6 +45,47 @@ impl Phase {
     }
 }
 
+/// Bounded, content-free histogram. No allocation until the first verification.
+#[derive(Default, Debug)]
+pub(crate) struct Rounds {
+    bins: BTreeMap<Round, u32>,
+    dropped: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Round {
+    pub model: bool,
+    pub proposed: u32,
+    pub checked: u32,
+    pub rows: Option<u32>,
+    pub accepted: u32,
+}
+
+impl Rounds {
+    pub fn add(&mut self, round: Round) {
+        if self.bins.len() >= 128 && !self.bins.contains_key(&round) {
+            self.dropped += 1;
+        } else {
+            *self.bins.entry(round).or_default() += 1;
+        }
+    }
+
+    fn json(&self) -> Value {
+        let bins: Vec<_> = self
+            .bins
+            .iter()
+            .map(|(r, n)| {
+                json!({
+                    "source": if r.model {"model"} else {"lookup"},
+                    "proposed":r.proposed,"checked":r.checked,"rows":r.rows,
+                    "accepted":r.accepted,"count":n
+                })
+            })
+            .collect();
+        json!({"bins":bins,"dropped":self.dropped})
+    }
+}
+
 /// The live record of one request (012 data model). No content: ids, counters and phases.
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -65,6 +106,11 @@ pub struct Entry {
     pub unreused: Option<u32>,
     pub generated: u32,
     pub first_token: Option<Instant>,
+    pub worker_ttft: Option<Duration>,
+    pub committed: Option<u32>,
+    pub first_commit: Option<Duration>,
+    pub last_commit: Option<Duration>,
+    pub prefill_elapsed: Option<Duration>,
     pub queued_at: Instant,
     /// Cancels the request (shutdown).
     pub ticket: Option<Ticket>,
@@ -88,6 +134,11 @@ impl Entry {
             unreused: None,
             generated: 0,
             first_token: None,
+            worker_ttft: None,
+            committed: None,
+            first_commit: None,
+            last_commit: None,
+            prefill_elapsed: None,
             queued_at: Instant::now(),
             ticket: None,
             member: None,
@@ -142,7 +193,7 @@ impl Entry {
 
 /// This Mac's pool for `/mrun/status`; a host's carries the queue by sender.
 fn pool_status(state: &ServerState) -> Value {
-    let mut pool = state.pool.status()["pool"].clone();
+    let mut pool = state.pool.summary();
     if pool["role"] == "host" {
         pool["queue"] = state.tracker.pool_queue();
     }
@@ -163,6 +214,7 @@ pub enum Stage {
 /// The server's live view: requests by id, metrics and the shutdown stage.
 #[derive(Debug)]
 pub struct Tracker {
+    next_id: std::sync::atomic::AtomicU64,
     requests: Mutex<BTreeMap<u64, Entry>>,
     /// The last [`FINISHED`] requests that left the queue, newest last (018 FR-005: Now's
     /// reuse ribbons). Counters only, no content.
@@ -171,6 +223,8 @@ pub struct Tracker {
     pub history: Mutex<History>,
     /// `ended_ms` counts from here.
     started: Instant,
+    pub(super) generation: u64,
+    pub(super) reviews: std::sync::Arc<tokio::sync::Semaphore>,
     pub metrics: Metrics,
     stage: watch::Sender<Stage>,
 }
@@ -178,10 +232,16 @@ pub struct Tracker {
 impl Default for Tracker {
     fn default() -> Self {
         Self {
+            next_id: std::sync::atomic::AtomicU64::new(1),
             requests: Mutex::default(),
             finished: Mutex::default(),
             history: Mutex::default(),
             started: Instant::now(),
+            reviews: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            generation: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64,
             metrics: Metrics::default(),
             stage: watch::Sender::new(Stage::Serving),
         }
@@ -189,6 +249,12 @@ impl Default for Tracker {
 }
 
 impl Tracker {
+    /// Capture checks continuity within one server generation, even in a shared process.
+    pub(super) fn next_id(&self) -> u64 {
+        self.next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn map(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Entry>> {
         self.requests.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -234,12 +300,13 @@ impl Tracker {
     /// reuse and miss report as `last` shows them, time to first token from arrival, decode
     /// speed and how it ended (`end`, `stopped`, `error`). Requests that never left the queue
     /// leave no record. With `replay`, session replay keeps it too, with its session and row.
-    pub fn finish(
+    pub(crate) fn finish(
         &self,
         id: u64,
         miss: Option<&MissReport>,
         stop: &'static str,
         replay: Option<Finished>,
+        rounds: Option<Rounds>,
     ) {
         let Some(entry) = self.map().remove(&id) else {
             return;
@@ -286,6 +353,24 @@ impl Tracker {
                 .into();
             kept["excerpt"] = replay.excerpt.is_some().into();
             history.push(id, session, kept, replay.excerpt);
+        }
+        // Keep timings only in the short local ring, outside session history.
+        // The server cannot observe when a client displays text or acts on a tool.
+        if let Some(rounds) = rounds {
+            let micros = |d: Duration| d.as_micros() as u64;
+            record["timing"] = json!({
+                "queue_us":entry.ticket.as_ref().and_then(Ticket::queue_time).map(micros),
+                "prefill_us":entry.prefill_elapsed.map(micros),
+                "worker_ttft_us":entry.worker_ttft.map(micros),
+                "committed_tokens":entry.committed,
+                "first_commit_us":entry.first_commit.map(micros),
+                "last_commit_us":entry.last_commit.map(micros),
+                "total_us":micros(now.duration_since(entry.queued_at)),
+                "client_useful_us":null,
+            });
+            if !rounds.bins.is_empty() {
+                record["verification"] = rounds.json();
+            }
         }
         let mut finished = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
         finished.push_back(record);
@@ -531,6 +616,27 @@ fn backend_json(numerics: &mrun_engine::engine::Numerics) -> Value {
     })
 }
 
+/// Small, local-only observation. Never forward a readiness check to a pool or pod.
+pub async fn launch(State(state): State<ServerState>) -> Response {
+    if state.tracker.stage() != Stage::Serving || !state.pool.summary().is_null() {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let readiness = state.readiness.borrow();
+    let (model, context) = match &*readiness {
+        Readiness::Ready(loaded) => (
+            Some(&loaded.model_id),
+            Some(loaded.handle.budget().kv_capacity_tokens),
+        ),
+        Readiness::Loading => (state.args.model.as_ref(), None),
+        Readiness::Failed(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    axum::Json(
+        json!({"pid": std::process::id(), "generation":state.tracker.generation,
+        "model":model, "context":context}),
+    )
+    .into_response()
+}
+
 /// `GET /mrun/status`: reads only the tracker, atomics and snapshots (012 FR-012).
 pub async fn status(State(state): State<ServerState>) -> Response {
     let mut body = json!({
@@ -545,6 +651,9 @@ pub async fn status(State(state): State<ServerState>) -> Response {
         "queued": 0,
         "cache": Value::Null,
         "recording": state.args.record.is_some(),
+        "turn_diagnostics": !state.args.no_turn_diagnostics,
+        "generation": state.tracker.generation.to_string(),
+        "prefix_cache": !state.args.no_cache,
         "power": power_json(&state),
         "last": Value::Null,
         "requests": [],
@@ -663,6 +772,39 @@ mod tests {
                 None => assert!(json["version"].is_null() && json["kernels"].is_null()),
             }
         }
+    }
+
+    #[test]
+    fn verify_width_is_independent_of_acceptance() {
+        let mut rounds = Rounds::default();
+        let full = Round {
+            model: true,
+            proposed: 3,
+            checked: 3,
+            rows: Some(4),
+            accepted: 2,
+        };
+        rounds.add(full);
+        let reused = Round {
+            rows: Some(3),
+            accepted: 0,
+            ..full
+        };
+        rounds.add(reused);
+        let value = rounds.json();
+        assert_eq!(value["bins"][0]["accepted"], 0);
+        assert_eq!(value["bins"][0]["rows"], 3);
+        assert_eq!(value["bins"][1]["rows"], 4);
+        assert_eq!(value["bins"][1]["accepted"], 2);
+        for proposed in 4..=131 {
+            rounds.add(Round { proposed, ..full });
+        }
+        rounds.add(reused);
+        let value = rounds.json();
+        assert_eq!(value["bins"].as_array().unwrap().len(), 128);
+        assert_eq!(value["bins"][0]["count"], 2);
+        assert_eq!(value["dropped"], 2);
+        assert!(value.to_string().len() < 65536);
     }
 
     #[test]

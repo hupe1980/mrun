@@ -1,3 +1,4 @@
+import turnCases from "./fixtures/turns.json";
 import { flushSync } from "svelte";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { live } from "../src/lib/live.svelte";
@@ -38,6 +39,31 @@ beforeEach(() => {
 });
 
 describe("Now (US1)", () => {
+  it.each(turnCases)("matches terminal timing for $case", async ({ timing, stop, display, total }) => {
+    live.status = { ...status, finished: [{ ...status.finished![0]!, timing, stop }] };
+    live.reachable = true;
+    const { target, destroy } = render(Now, { onAction: () => {} });
+    const details = target.querySelector("details")!;
+    expect(details.querySelector("summary")!.textContent).toContain(total + " on server");
+    expect([...details.querySelectorAll("dd")].map(d => d.textContent)).toEqual(display);
+    if (stop === "stopped") expect(target.textContent).not.toContain("stopped by you");
+    await destroy();
+  });
+  it("distinguishes measured zero from unobserved timing", async () => {
+    const timing = { queue_us: 0, prefill_us: 830, worker_ttft_us: 11699, committed_tokens: 2, first_commit_us: 11700, last_commit_us: 120000, total_us: 123000, client_useful_us: null };
+    const verification = { bins: [{ source: "model" as const, proposed: 3, checked: 3, rows: 4, accepted: 0, count: 2 }], dropped: 1 };
+    live.status = { ...status, finished: [{ ...status.finished![0]!, timing, verification }] };
+    live.reachable = true;
+    const { target } = render(Now, { onAction: () => {} });
+    const details = target.querySelector("details")!;
+    details.querySelector("summary")!.click();
+    expect(details.textContent).toContain("123 ms on server");
+    expect(details.textContent).toContain("Worker committed 2 tokens · first 11 ms · last 120 ms");
+    expect([...details.querySelectorAll("td")].map((c) => c.textContent)).toEqual(["Model", "3", "3", "4", "0", "2"]);
+    expect(details.textContent).toContain("1 round omitted");
+    expect([...details.querySelectorAll("dd")].map((d) => d.textContent)).toEqual(["0 ms", "830 µs", "11 ms", "Unavailable"]);
+    expect(await violations()).toEqual([]);
+  });
   it("shows the state, the budget, real progress and every request's reuse", async () => {
     live.app = { ui_version: "0.1.0", server: { port: 8484, running: true, started_by: "ui" }, prefs: { keep_chats: null, menu_bar: true, open_at_login: false, server_port: 8484 }, jobs: [] };
     live.status = status;
@@ -129,13 +155,13 @@ describe("Models (US3)", () => {
     live.app = { ui_version: "0.1.0", server: { port: 8484, running: true, started_by: "ui" }, prefs: { keep_chats: null, menu_bar: true, open_at_login: false, server_port: 8484 }, jobs: [] };
     live.models = [
       model({ recommended: true, pulled: true, serving: true }),
-      model({ name: "qwen3.5", alias: "qwen3.5", pulled: true, fit: "tight", verdict: "Fits with 40960 tokens, less than the 65536 coding agents need." }),
+      model({ name: "qwen3.5", alias: "qwen3.5", pulled: true, fit: "tight", verdict: "Fits with 40960 tokens. Enough context for Codex, below the minimum for Claude Code and OpenCode." }),
       model({ name: "big", alias: null, repo: "org/big", fit: "wont_fit", verdict: "Does not fit the budget of 36.0 GB." }),
     ];
     const { target } = render(Models, { onError: () => {} });
     const text = target.textContent ?? "";
     expect(text).toContain("Fits with 262144 tokens.");
-    expect(text).toContain("Fits with 40960 tokens, less than the 65536 coding agents need.");
+    expect(text).toContain("Fits with 40960 tokens. Enough context for Codex, below the minimum for Claude Code and OpenCode.");
     expect(text).toContain("Does not fit the budget of 36.0 GB.");
     expect(text).toContain("Best for this Mac");
     const rows = [...target.querySelectorAll("li")].filter((li) => li.textContent?.includes("Does not fit"));

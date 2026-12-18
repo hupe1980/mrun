@@ -179,9 +179,15 @@ impl Weights {
     pub fn load(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<Self, LoadError> {
         let mut files: Vec<_> = fs::read_dir(dir)
             .map_err(|e| invalid("weights", format!("cannot read {}: {e}", dir.display())))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
-            .collect();
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<std::io::Result<_>>()
+            .map_err(|e| {
+                invalid(
+                    "weights",
+                    format!("cannot enumerate {}: {e}", dir.display()),
+                )
+            })?;
+        files.retain(|p| p.extension().is_some_and(|e| e == "safetensors"));
         files.sort();
         if files.is_empty() {
             return Err(invalid("weights", "no *.safetensors files"));
@@ -190,7 +196,19 @@ impl Weights {
         for file in files {
             let loaded = tensor::load_safetensors_filtered(&file, &keep)
                 .map_err(|e| invalid("weights", format!("{}: {e}", file.display())))?;
-            tensors.extend(loaded);
+            for (name, array) in loaded {
+                match tensors.entry(name) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(array);
+                    }
+                    std::collections::hash_map::Entry::Occupied(slot) => {
+                        return Err(invalid(
+                            "weights",
+                            format!("duplicate tensor {} in {}", slot.key(), file.display()),
+                        ));
+                    }
+                }
+            }
         }
         Ok(Self { tensors })
     }
@@ -434,8 +452,11 @@ mod tests {
         }))
         .unwrap();
         // A 16 × 128 layer: 4-bit packs 16 words per row, 8-bit 32.
-        let packed = |words: i32| Array::from_u32(&vec![0; 16 * words as usize], &[16, words]);
-        let scales = |groups: i32| Array::from_f32(&vec![1.0; 16 * groups as usize], &[16, groups]);
+        let packed =
+            |words: i32| Array::try_from_u32(&vec![0; 16 * words as usize], &[16, words]).unwrap();
+        let scales = |groups: i32| {
+            Array::try_from_f32(&vec![1.0; 16 * groups as usize], &[16, groups]).unwrap()
+        };
         let named = q
             .resolve("model.layers.0.mlp.gate", &packed(32), &scales(4), 128)
             .unwrap();
@@ -457,14 +478,17 @@ mod tests {
     fn only_affine_4_and_8_bits_in_groups_of_32_to_128_load() {
         crate::tensor::use_device(crate::tensor::Device::Cpu);
         let q = Quantization::default();
-        let packed = |words: i32| Array::from_u32(&vec![0; 16 * words as usize], &[16, words]);
-        let scales = |groups: i32| Array::from_f32(&vec![1.0; 16 * groups as usize], &[16, groups]);
+        let packed =
+            |words: i32| Array::try_from_u32(&vec![0; 16 * words as usize], &[16, words]).unwrap();
+        let scales = |groups: i32| {
+            Array::try_from_f32(&vec![1.0; 16 * groups as usize], &[16, groups]).unwrap()
+        };
         // 3 bits, group 16 (8 groups), and a width the packing does not divide.
         assert!(q.resolve("a", &packed(12), &scales(2), 128).is_err());
         assert!(q.resolve("b", &packed(16), &scales(8), 128).is_err());
         assert!(q.resolve("c", &packed(15), &scales(2), 100).is_err());
         // Microscaling: uint8 scales.
-        let e8 = Array::from_u8(&[0; 16 * 4], &[16, 4]);
+        let e8 = Array::try_from_u8(&[0; 16 * 4], &[16, 4]).unwrap();
         assert!(q.resolve("d", &packed(16), &e8, 128).is_err());
         // Named modes and settings are refused from the config alone.
         for config in [
@@ -504,7 +528,7 @@ mod tests {
     #[test]
     fn the_weights_estimate_counts_what_the_load_keeps() {
         let dir = tempfile::tempdir().unwrap();
-        let w = Array::from_f32(&[1.0; 1024], &[1024]);
+        let w = Array::try_from_f32(&[1.0; 1024], &[1024]).unwrap();
         tensor::save_safetensors(&dir.path().join("a.safetensors"), &[("model.w", &w)]).unwrap();
         misaligned(
             &dir.path().join("b.safetensors"),

@@ -112,7 +112,7 @@ pub fn sample(
                 mask.vocab()
             ))
         })?;
-        let allowed = Array::from_bool(&flags, &[1, width]);
+        let allowed = Array::try_from_bool(&flags, &[1, width])?;
         lp = tensor::where_(&allowed, &lp, &scalar(f32::NEG_INFINITY, &lp)?)?;
     }
     if sampling.is_greedy() {
@@ -159,7 +159,7 @@ mod tests {
     use crate::tensor::{Device, use_device};
 
     fn logits(values: &[f32]) -> Array {
-        Array::from_f32(values, &[1, values.len() as i32])
+        Array::try_from_f32(values, &[1, values.len() as i32]).unwrap()
     }
 
     fn token(values: &[f32], sampling: Sampling, mask: Option<&TokenMask>, seed: u64) -> u32 {
@@ -260,7 +260,7 @@ mod tests {
     }
 
     fn penalized(values: &[f32], sampling: Sampling, recent: &[u32], seed: u64) -> Array {
-        let ids = Array::from_u32(recent, &[1, recent.len() as i32]);
+        let ids = Array::try_from_u32(recent, &[1, recent.len() as i32]).unwrap();
         sample(&logits(values), &sampling, None, Some(&ids), || {
             tensor::random_key(seed)
         })
@@ -295,7 +295,7 @@ mod tests {
         }
         // The penalty rule itself at 1 leaves the logits bit-identical.
         let l = logits(&values);
-        let ids = Array::from_u32(&recent, &[1, recent.len() as i32]);
+        let ids = Array::try_from_u32(&recent, &[1, recent.len() as i32]).unwrap();
         let same = repetition_penalty(&l, &ids, 1.0).unwrap();
         let bits = |a: &Array| -> Vec<u32> {
             a.to_vec_f32()
@@ -324,7 +324,7 @@ mod tests {
         // A repeated id is penalized once; the penalty also lowers a negative logit (× penalty).
         assert_eq!(greedy(1.5, &[1, 1, 1]), 3);
         let l = logits(&values);
-        let ids = Array::from_u32(&[1, 4, 1], &[1, 3]);
+        let ids = Array::try_from_u32(&[1, 4, 1], &[1, 3]).unwrap();
         let out = repetition_penalty(&l, &ids, 2.0)
             .unwrap()
             .to_vec_f32()

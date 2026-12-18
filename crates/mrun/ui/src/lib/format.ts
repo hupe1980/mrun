@@ -157,7 +157,7 @@ export function stopWord(stop: string): string {
     case "max_tokens":
       return "reached the length limit";
     case "stopped":
-      return "stopped by you";
+      return "stopped";
     case "tools":
     case "tool_use":
       return "used tools";

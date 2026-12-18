@@ -261,8 +261,8 @@ impl VisionTower {
         stages.push(x.clone());
         let (cos, sin) = self.rotary(gh, gw);
         let hd = c.head_dim();
-        let cos = Array::from_f32(&cos, &[n, 1, hd]);
-        let sin = Array::from_f32(&sin, &[n, 1, hd]);
+        let cos = Array::try_from_f32(&cos, &[n, 1, hd])?;
+        let sin = Array::try_from_f32(&sin, &[n, 1, hd])?;
         for block in &self.blocks {
             let h = block.norm1.forward(&x)?;
             let qkv = tensor::reshape(&block.qkv.forward(&h)?, &[n, 3, c.heads, hd])?;
@@ -352,8 +352,8 @@ impl VisionTower {
         let n = gh * gw;
         let mut sum: Option<Array> = None;
         for k in 0..4 {
-            let rows = tensor::take(&self.pos_embed, &Array::from_u32(&idx[k], &[n]), 0)?;
-            let wt = tensor::astype(&Array::from_f32(&wts[k], &[n, 1]), self.dtype)?;
+            let rows = tensor::take(&self.pos_embed, &Array::try_from_u32(&idx[k], &[n])?, 0)?;
+            let wt = tensor::astype(&Array::try_from_f32(&wts[k], &[n, 1])?, self.dtype)?;
             let term = tensor::multiply(&rows, &wt)?;
             sum = Some(match sum {
                 None => term,

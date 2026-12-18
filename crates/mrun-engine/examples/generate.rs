@@ -52,7 +52,11 @@ fn run() -> Result<(), String> {
         &PathBuf::from(dir),
         LoadOptions {
             identity: "generate".into(),
-            cpu,
+            backend: if cpu {
+                mrun_engine::tensor::Backend::Cpu
+            } else {
+                mrun_engine::tensor::Backend::Auto
+            },
             ..LoadOptions::default()
         },
     )

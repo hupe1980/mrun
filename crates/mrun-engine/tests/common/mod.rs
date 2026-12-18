@@ -52,7 +52,11 @@ pub fn load(name: &str, device: Device) -> NuvecEngine {
         &fixture(name),
         LoadOptions {
             identity: name.into(),
-            cpu: device == Device::Cpu,
+            backend: if device == Device::Cpu {
+                mrun_engine::tensor::Backend::Cpu
+            } else {
+                mrun_engine::tensor::Backend::Metal
+            },
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,

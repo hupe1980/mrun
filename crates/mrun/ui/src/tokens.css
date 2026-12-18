@@ -18,7 +18,7 @@
   --separator: rgba(60, 60, 67, 0.13);
   --text: #1d1d1f;
   --text-2: rgba(60, 60, 67, 0.82);
-  --muted: rgba(60, 60, 67, 0.6);
+  --muted: rgba(60, 60, 67, 0.77);
   --faint: rgba(60, 60, 67, 0.3);
 
   --accent: #007aff;
@@ -27,7 +27,7 @@
   --focus: rgba(0, 122, 255, 0.45);
 
   /* States: fill (system colour) and ink (its increased-contrast variant, for text). */
-  --ready: #248a3d;      --ready-fill: #34c759;
+  --ready: #197335;      --ready-fill: #34c759;
   --reading: #0040dd;    --reading-fill: #007aff;
   --generating: #0071a4; --generating-fill: #32ade6;
   --stopped: #6c6c70;    --stopped-fill: #8e8e93;
@@ -82,7 +82,7 @@
     --muted: rgba(235, 235, 245, 0.6);
     --faint: rgba(235, 235, 245, 0.3);
     --accent: #0a84ff;
-    --accent-ink: #409cff;
+    --accent-ink: #73baff;
     --accent-soft: rgba(10, 132, 255, 0.2);
     --ready: #30d158;      --ready-fill: #30d158;
     --reading: #409cff;    --reading-fill: #0a84ff;
@@ -204,7 +204,8 @@ button {
   opacity: 0.45;
 }
 .btn.primary {
-  background: var(--accent);
+  /* White text must stay legible in both themes and on hover. */
+  background: #0063ce;
   border-color: transparent;
   color: #fff;
 }

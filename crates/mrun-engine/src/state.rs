@@ -22,7 +22,44 @@ pub struct LayerKv {
     buffers: Option<(Array, Array)>,
 }
 
+fn check_layout(heads: i32, width: i32, capacity: u32, dtype: Dtype) -> tensor::Result<()> {
+    if !matches!(dtype, Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16) {
+        return Err(tensor::Error(format!(
+            "unsupported cache dtype {dtype:?}, use float16, bfloat16 or float32"
+        )));
+    }
+    if heads <= 0
+        || width <= 0
+        || capacity > i32::MAX as u32
+        || [heads as u64, width as u64, capacity as u64]
+            .into_iter()
+            .try_fold(2 * dtype.size(), |bytes, d| bytes.checked_mul(d))
+            .is_none()
+    {
+        return Err(tensor::Error("invalid key/value cache layout".into()));
+    }
+    Ok(())
+}
+
 impl LayerKv {
+    /// Reserve logical room for the original and replacement K/V pairs before
+    /// constructing the cache. Callers budget inputs and attention scratch separately.
+    pub fn bounded_f32(heads: u32, width: u32, capacity: u32, limit: u64) -> tensor::Result<Self> {
+        let elements = [heads, width, capacity]
+            .into_iter()
+            .try_fold(1u64, |n, d| n.checked_mul(u64::from(d)));
+        let Some(n @ 1..=2_147_483_647) = elements else {
+            return Err(tensor::Error("invalid float32 cache dimensions".into()));
+        };
+        let bytes = n * 4 * Dtype::Float32.size();
+        if bytes > limit {
+            return Err(tensor::Error(format!(
+                "cache requires {bytes} bytes, limit is {limit}"
+            )));
+        }
+        Self::zeroed(heads, width, capacity, Dtype::Float32)
+    }
+
     /// A layer allocated for `capacity` positions of zeros (timing at depth, calibration).
     pub fn zeroed(
         kv_heads: u32,
@@ -30,6 +67,10 @@ impl LayerKv {
         capacity: u32,
         dtype: Dtype,
     ) -> tensor::Result<Self> {
+        if capacity == 0 {
+            return Err(tensor::Error("empty key/value cache".into()));
+        }
+        check_layout(kv_heads as i32, head_dim as i32, capacity, dtype)?;
         let shape = [1, kv_heads as i32, capacity as i32, head_dim as i32];
         let keys = tensor::zeros(&shape, dtype)?;
         let values = tensor::zeros(&shape, dtype)?;
@@ -44,14 +85,23 @@ impl LayerKv {
     pub fn update(&mut self, k: &Array, v: &Array, offset: i32) -> tensor::Result<(Array, Array)> {
         let (keys, values) = self
             .buffers
-            .take()
+            .as_ref()
             .ok_or_else(|| tensor::Error("attention state written before allocation".into()))?;
         let shape = k.shape();
-        let (heads, len, dim) = (shape[1], shape[2], shape[3]);
-        let end = offset + len;
+        let &[1, heads, len, dim] = shape.as_slice() else {
+            return Err(tensor::Error("expected [1, heads, tokens, width]".into()));
+        };
+        let cache = keys.shape();
+        if v.shape() != shape || cache[1] != heads || cache[3] != dim {
+            return Err(tensor::Error("incompatible key/value cache shapes".into()));
+        }
+        let end = offset
+            .checked_add(len)
+            .filter(|&end| len > 0 && offset >= 0 && end <= cache[2])
+            .ok_or_else(|| tensor::Error("write outside key/value cache capacity".into()))?;
         let (start, stop) = ([0, 0, offset, 0], [1, heads, end, dim]);
-        let keys = tensor::slice_update(&keys, k, &start, &stop)?;
-        let values = tensor::slice_update(&values, v, &start, &stop)?;
+        let keys = tensor::slice_update(keys, k, &start, &stop)?;
+        let values = tensor::slice_update(values, v, &start, &stop)?;
         let view = |a: &Array| tensor::slice(a, &[0, 0, 0, 0], &[1, heads, end, dim]);
         let out = (view(&keys)?, view(&values)?);
         self.buffers = Some((keys, values));
@@ -120,6 +170,7 @@ impl LayerState {
 /// an empty range).
 #[derive(Debug)]
 pub struct KvTail {
+    on_gpu: bool,
     layers: Vec<Option<(Array, Array)>>,
 }
 
@@ -130,6 +181,7 @@ pub struct SeqState {
     /// The images of the sequence (009), set by the runtime per request.
     pub media: Media,
     capacity: u32,
+    on_gpu: bool,
     kv_heads: i32,
     head_dim: i32,
     dtype: Dtype,
@@ -151,6 +203,7 @@ impl SeqState {
                 .collect(),
             media: Media::default(),
             capacity: 0,
+            on_gpu: tensor::on_gpu(),
             kv_heads: kv_heads as i32,
             head_dim: head_dim as i32,
             dtype,
@@ -174,6 +227,7 @@ impl SeqState {
                 .collect(),
             media: Media::default(),
             capacity: 0,
+            on_gpu: self.on_gpu,
             kv_heads: self.kv_heads,
             head_dim: self.head_dim,
             dtype: self.dtype,
@@ -253,6 +307,34 @@ impl SeqState {
             .collect()
     }
 
+    fn check_move(&self, keep: u32, capacity: u32) -> tensor::Result<()> {
+        if tensor::on_gpu() != self.on_gpu {
+            return Err(tensor::Error(
+                "key/value cache belongs to another backend".into(),
+            ));
+        }
+        if keep > capacity || keep > self.capacity {
+            return Err(tensor::Error(
+                "prefix outside key/value cache capacity".into(),
+            ));
+        }
+        if self
+            .layers
+            .iter()
+            .any(|layer| matches!(layer, LayerState::Kv(_)))
+        {
+            check_layout(self.kv_heads, self.head_dim, capacity, self.dtype)?;
+        }
+        Ok(())
+    }
+
+    fn buffers(&self, i: usize) -> Option<&(Array, Array)> {
+        match &self.layers[i] {
+            LayerState::Kv(kv) => kv.buffers.as_ref(),
+            LayerState::Recurrent(_) => None,
+        }
+    }
+
     fn take_buffers(&mut self, i: usize) -> Option<(Array, Array)> {
         match &mut self.layers[i] {
             LayerState::Kv(kv) => kv.buffers.take(),
@@ -269,18 +351,17 @@ impl SeqState {
     /// Resizes every attention layer to `capacity` positions (0 releases them), keeping
     /// `[0, keep)`, one layer at a time.
     pub fn resize(&mut self, keep: u32, capacity: u32) -> tensor::Result<()> {
-        debug_assert!(keep <= capacity);
+        self.check_move(keep, capacity)?;
         for i in self.kv_indices() {
-            let old = self.take_buffers(i);
+            let old = self.buffers(i);
             if capacity == 0 {
-                drop(old);
+                self.put_buffers(i, None);
                 tensor::memory::clear_cache();
                 continue;
             }
-            let keys = self.rebuilt(old.as_ref().map(|b| &b.0), keep, capacity, None)?;
-            let values = self.rebuilt(old.as_ref().map(|b| &b.1), keep, capacity, None)?;
+            let keys = self.rebuilt(old.map(|b| &b.0), keep, capacity, None)?;
+            let values = self.rebuilt(old.map(|b| &b.1), keep, capacity, None)?;
             tensor::eval(&[&keys, &values])?;
-            drop(old);
             self.put_buffers(i, Some((keys, values)));
             tensor::memory::clear_cache();
         }
@@ -304,10 +385,14 @@ impl SeqState {
     /// the layer to `capacity` (0 releases it; the same capacity keeps the buffer), release the
     /// old buffer, next layer.
     pub fn detach(&mut self, at: u32, len: u32, capacity: u32) -> tensor::Result<KvTail> {
+        self.check_move(at, capacity)?;
+        if len < at || len > self.capacity {
+            return Err(tensor::Error("invalid detached range".into()));
+        }
         let mut layers = Vec::new();
         for i in self.kv_indices() {
-            let old = self.take_buffers(i);
-            let tail = match &old {
+            let old = self.buffers(i);
+            let tail = match old {
                 Some((keys, values)) if at < len => {
                     let (a, b) = self.range(at, len);
                     Some((
@@ -325,31 +410,58 @@ impl SeqState {
                 None
             } else if capacity == self.capacity {
                 // The capacity stays: positions past `at` are garbage until written again.
-                old.clone()
+                old.cloned()
             } else {
-                let k = self.rebuilt(old.as_ref().map(|b| &b.0), at, capacity, None)?;
-                let v = self.rebuilt(old.as_ref().map(|b| &b.1), at, capacity, None)?;
+                let k = self.rebuilt(old.map(|b| &b.0), at, capacity, None)?;
+                let v = self.rebuilt(old.map(|b| &b.1), at, capacity, None)?;
                 Some((k, v))
             };
             let outputs: Vec<&Array> = tail.iter().chain(&kept).flat_map(|(k, v)| [k, v]).collect();
             tensor::eval(&outputs)?;
-            if let (Some((tail_k, _)), Some((keys, _))) = (&tail, &old) {
+            if let (Some((tail_k, _)), Some((keys, _))) = (&tail, old) {
                 debug_assert_ne!(tail_k.buffer_id()?, keys.buffer_id()?);
             }
-            drop(old);
             self.put_buffers(i, kept);
             layers.push(tail);
             tensor::memory::clear_cache();
         }
         self.capacity = capacity;
-        Ok(KvTail { layers })
+        Ok(KvTail {
+            layers,
+            on_gpu: self.on_gpu,
+        })
     }
 
     /// Moves `tail` back in at `at`, layer by layer, growing the layer to `capacity` when needed
     /// and freeing each tail layer as soon as it is copied.
     pub fn attach(&mut self, at: u32, tail: KvTail, capacity: u32) -> tensor::Result<()> {
-        debug_assert!(capacity >= self.capacity);
-        for (i, part) in self.kv_indices().into_iter().zip(tail.layers) {
+        self.check_move(at, capacity)?;
+        let indices = self.kv_indices();
+        if self.on_gpu != tail.on_gpu {
+            return Err(tensor::Error(
+                "key/value tail belongs to another backend".into(),
+            ));
+        }
+        if capacity < self.capacity || indices.len() != tail.layers.len() {
+            return Err(tensor::Error(
+                "incompatible key/value tail capacity or layer count".into(),
+            ));
+        }
+        // Validate every layer before moving the first buffer into slice_update.
+        for (k, v) in tail.layers.iter().flatten() {
+            let shape = k.shape();
+            let len = shape[2];
+            if len <= 0
+                || len as u32 > capacity - at
+                || shape != [1, self.kv_heads, len, self.head_dim]
+                || shape != v.shape()
+                || k.dtype() != self.dtype
+                || v.dtype() != self.dtype
+            {
+                return Err(tensor::Error("incompatible key/value tail".into()));
+            }
+        }
+        for (i, part) in indices.into_iter().zip(tail.layers) {
             if capacity == 0 {
                 // Nothing allocated and nothing to attach.
                 continue;

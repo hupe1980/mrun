@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "policy_version": 1,
+  "purpose": "nuvec-021-token-agreement",
+  "date": "2026-12-18",
+  "target_scope": "physical",
+  "change_axes": [
+    "candidate_sha256",
+    "nuvec",
+    "patch_sha256"
+  ],
+  "cells": [
+    {
+      "id": "qwen36-agreement",
+      "kind": "agreement",
+      "scope": "physical",
+      "required": true,
+      "trials": 1,
+      "tasks": [
+        "01-fix-median",
+        "02-implement-mode",
+        "03-rename-across-files",
+        "04-find-bug-in-package",
+        "05-write-cli",
+        "06-edit-json-config",
+        "07-write-a-test",
+        "08-follow-readme",
+        "09-fix-regex",
+        "10-long-file",
+        "11-long-session"
+      ],
+      "identity": {
+        "candidate_sha256": "f9a25f38d388b59915d00aee8fc63d96361e01c7756af4b7fb5e6bb6ecb9454e",
+        "kernel_mode": "precompiled",
+        "model_sha256": "78b73dc247d5d40af493c2e25952fe2bdcf666b78253578470ea0780186feb7c",
+        "numerics": "applegpu_g16s/nuvec",
+        "nuvec": "0.21.0",
+        "suite_sha256": "f0a7e87eeb4e81d4fd7631cf7e3cbea86a7f20378e8fefb75eaff79a9f440013",
+        "budget_bytes": "25769803776",
+        "baseline_sha256": "9e0500eaa291a800f86a15c01d61f41ba7505a16ecb0cdcf8c2f3e7e80d7b44a",
+        "baseline_nuvec": "0.16.0",
+        "baseline_numerics": "applegpu_g16s/nuvec",
+        "baseline_kernel_mode": "precompiled"
+      },
+      "environment": {
+        "hardware": "Apple-M4-Pro",
+        "macos": "27.2.1",
+        "memory_bytes": "51539607552",
+        "toolchain": "1.99.0",
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "model_revision": "38740b847e4cb78f352aba30aa41c76e08e6eb46",
+        "quantization": "affine-4bit-g64",
+        "kv": "bf16",
+        "lanes": "1",
+        "mrun": "0.9.0",
+        "revision": "c45cfb34b6becb131bc5f3eafc87cf3035055ef0",
+        "patch_sha256": "a3acb163fc0496fd8f8c68e122971590e10d791d12027c8ed7d86086ef37c575",
+        "baseline_revision": "c45cfb34b6becb131bc5f3eafc87cf3035055ef0",
+        "baseline_mrun": "0.9.0",
+        "context": "prompt-plus-256",
+        "sampling": "greedy",
+        "chunk_schedule": "fixed-2048",
+        "speculation": "off"
+      }
+    },
+    {
+      "id": "qwen35-agreement",
+      "kind": "agreement",
+      "scope": "preview",
+      "required": false,
+      "trials": 1,
+      "tasks": [
+        "01-fix-median",
+        "02-implement-mode",
+        "03-rename-across-files",
+        "04-find-bug-in-package",
+        "05-write-cli",
+        "06-edit-json-config",
+        "07-write-a-test",
+        "08-follow-readme",
+        "09-fix-regex",
+        "10-long-file",
+        "11-long-session"
+      ],
+      "identity": {
+        "candidate_sha256": "f9a25f38d388b59915d00aee8fc63d96361e01c7756af4b7fb5e6bb6ecb9454e",
+        "kernel_mode": "precompiled",
+        "model_sha256": "77bc4999c7ac5995ebb65b5d4571494e46e17a8fbb133d8998cfa0432d6d553f",
+        "numerics": "applegpu_g16s/nuvec",
+        "nuvec": "0.21.0",
+        "suite_sha256": "f0a7e87eeb4e81d4fd7631cf7e3cbea86a7f20378e8fefb75eaff79a9f440013",
+        "budget_bytes": "25769803776",
+        "baseline_sha256": "9e0500eaa291a800f86a15c01d61f41ba7505a16ecb0cdcf8c2f3e7e80d7b44a",
+        "baseline_nuvec": "0.16.0",
+        "baseline_numerics": "applegpu_g16s/nuvec",
+        "baseline_kernel_mode": "precompiled"
+      },
+      "environment": {
+        "hardware": "Apple-M4-Pro",
+        "macos": "27.2.1",
+        "memory_bytes": "51539607552",
+        "toolchain": "1.99.0",
+        "model": "mlx-community/Qwen3.5-9B-4bit",
+        "model_revision": "8b2b98c00a6b4d291155e4890773ca8f769aee53",
+        "quantization": "affine-4bit-g64",
+        "kv": "bf16",
+        "lanes": "1",
+        "mrun": "0.9.0",
+        "revision": "c45cfb34b6becb131bc5f3eafc87cf3035055ef0",
+        "patch_sha256": "a3acb163fc0496fd8f8c68e122971590e10d791d12027c8ed7d86086ef37c575",
+        "baseline_revision": "c45cfb34b6becb131bc5f3eafc87cf3035055ef0",
+        "baseline_mrun": "0.9.0",
+        "context": "prompt-plus-256",
+        "sampling": "greedy",
+        "chunk_schedule": "fixed-2048",
+        "speculation": "off"
+      }
+    }
+  ]
+}

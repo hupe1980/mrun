@@ -317,6 +317,49 @@ def provenance_gaps(cell, axes):
     return problems
 
 
+def plan_issues(cell, target_scope, axes, *, check_context=True):
+    issues = provenance_gaps(cell, axes) if check_context else set()
+    if cell["required"] and cell["scope"] != target_scope:
+        issues.add("scope-mismatch")
+    if cell["kind"] == "client" and (len(cell["tasks"]) < 10 or cell["trials"] != 3):
+        issues.add("insufficient-trial-design")
+    return issues
+
+
+def preflight(manifest):
+    cells = validate_manifest(manifest)
+    scope = manifest.get("target_scope", "physical")
+    axes = set(manifest.get("change_axes", []))
+    rows = [{"id": key, "required": cell["required"],
+             "expected": len(cell["tasks"]) * cell["trials"],
+             "reasons": sorted(plan_issues(cell, scope, axes))}
+            for key, cell in sorted(cells.items())]
+    return {"schema_version": 1, "manifest_id": digest(manifest), "cells": rows,
+            "ready": not any(row["required"] and row["reasons"] for row in rows)}
+
+
+def correction(reason):
+    if reason.startswith("missing-"):
+        return "freeze " + reason.removeprefix("missing-")
+    if reason.startswith("undeclared-"):
+        return "verify and declare the change to " + reason.removeprefix("undeclared-")
+    return {"scope-mismatch": "match the required cell to the target scope",
+            "insufficient-trial-design": "select at least 10 tasks and exactly 3 trials each",
+            "unverified-client-route": "capture the client identity using mrun launch"}[reason]
+
+
+def describe_plan(plan):
+    lines = ["Manifest " + plan["manifest_id"]]
+    for row in plan["cells"]:
+        role = "required" if row["required"] else "optional"
+        status = "review" if row["reasons"] else "ready"
+        lines.append(f"{row['id']}  {role}  {row['expected']} planned  {status}")
+        lines.extend(f"  {reason} — {correction(reason)}" for reason in row["reasons"])
+    lines.append("Required cells ready for collection. Results unmeasured." if plan["ready"]
+                 else "Fix required cells before collection.")
+    return "\n".join(lines)
+
+
 def cell_result(cell, slots, invalid, evidence_hashes, target_scope, axes):
     kind = cell["kind"]
     reasons = set(invalid)
@@ -349,11 +392,7 @@ def cell_result(cell, slots, invalid, evidence_hashes, target_scope, axes):
             source_digests.add(values["evidence_sha256"])
         evidence_failed |= outcome == "fail" or values.get("differences", 0) > 0
 
-    provenance = provenance_gaps(cell, axes) if completed else set()
-    if cell["required"] and cell["scope"] != target_scope:
-        provenance.add("scope-mismatch")
-    if kind == "client" and (len(cell["tasks"]) < 10 or cell["trials"] != 3):
-        invalid.add("insufficient-trial-design")
+    provenance = plan_issues(cell, target_scope, axes, check_context=bool(completed))
 
     expected = len(cell["tasks"]) * cell["trials"]
     n = len(completed)
@@ -480,6 +519,9 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     identify = sub.add_parser("manifest-id", help="validate a manifest and print its SHA-256")
     identify.add_argument("--manifest", type=Path, required=True)
+    check = sub.add_parser("preflight", help="check the planned comparison before collecting evidence")
+    check.add_argument("--manifest", type=Path, required=True)
+    check.add_argument("--json", action="store_true", help="print machine-readable readiness")
     render = sub.add_parser("report", help="render a valid report regardless of its verdict")
     render.add_argument("--manifest", type=Path, required=True)
     render.add_argument("--observations", type=Path, required=True)
@@ -487,6 +529,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         manifest = parse(read_file(args.manifest))
+        if args.command == "preflight":
+            plan = preflight(manifest)
+            print(canonical(plan).decode() if args.json else describe_plan(plan))
+            return 0 if plan["ready"] else 1
         if args.command == "manifest-id":
             validate_manifest(manifest)
             print(digest(manifest))

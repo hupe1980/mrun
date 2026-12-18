@@ -76,7 +76,46 @@ export async function countTokens(body: Record<string, unknown>): Promise<number
   return r.input_tokens;
 }
 
+export interface LaunchCheck {
+  schema_version: 1;
+  client: string;
+  port: number;
+  destination: "local" | "unverified";
+  state: "ready" | "blocked" | "action_required" | "unknown";
+  model: string;
+  reason: string;
+  action: string;
+  required_tokens: number;
+  context_tokens: number | null;
+  provenance: "observed" | "estimated" | "missing";
+}
+
+export interface Review {
+  schema_version: 1;
+  client: string;
+  port: number;
+  review: string;
+  observed_alias: string;
+  observed_tokens: number;
+  required_tokens: number;
+  deficit_tokens: number;
+  options: {
+    alias: "qwen3.5" | "qwen3.6";
+    installation: "installed" | "download" | "unusable";
+    preview: boolean;
+    max_tokens: number | null;
+    usable_tokens: number | null;
+    cap_tokens: number | null;
+    decision: "unknown" | "memory" | "model_limit" | "invalid_cap" | "eligible" | "capped";
+  }[];
+}
 export const host = {
+  options: (client: string, signal: AbortSignal) =>
+    call<Review>(`/app/launch-options/${encodeURIComponent(client)}`, { signal, cache: "no-store" }),
+  recheck: (client: string, alias: string, review: string, signal: AbortSignal) =>
+    call<LaunchCheck>(`/app/launch-options/${encodeURIComponent(client)}?${new URLSearchParams({alias,review})}`, { signal, cache: "no-store" }),
+  checkLaunch: (client: string, signal: AbortSignal) =>
+    call<LaunchCheck>(`/app/launch-check/${encodeURIComponent(client)}`, { signal, cache: "no-store" }),
   status: () => call<Status>("/mrun/status"),
   /** Session replay (025): every kept session, and the records after `since`. */
   sessions: (since?: number) => call<Sessions>(since === undefined ? "/mrun/sessions" : `/mrun/sessions?since=${since}`),
@@ -133,7 +172,7 @@ export type StreamEvent =
   | { type: "output"; tokens: number }
   | { type: "stop"; reason: string }
   | { type: "speculation"; speculation: Speculation }
-  | { type: "error"; message: string }
+  | { type: "error"; message: string; refused?: boolean }
   | { type: "tool_start"; index: number; id: string; name: string }
   | { type: "tool_args"; index: number; json: string };
 
@@ -159,7 +198,7 @@ export async function* streamMessages(
     } catch {
       /* not JSON */
     }
-    yield { type: "error", message };
+    yield { type: "error", message, refused: [400, 413, 422, 429].includes(response.status) };
     return;
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -246,4 +285,27 @@ export function* parseFrame(frame: string): Generator<StreamEvent> {
       yield { type: "error", message: event.error?.message ?? "The server reported an error." };
       break;
   }
+}
+
+export interface Fit {
+  prompt: number;
+  capacity: number;
+  requested: number;
+  available: number;
+  effective: number;
+  remove: number;
+}
+
+export async function promptFit(body: Record<string, unknown>, generation: string, signal: AbortSignal): Promise<Fit> {
+  const r = await call<Fit>("/mrun/prompt-fit", {
+    method: "POST", redirect: "error", signal,
+    headers: { "Content-Type": "application/json", "X-Mrun-Generation": generation },
+    body: JSON.stringify({ ...body, stream: true }),
+  });
+  const { prompt, capacity, requested, available, effective, remove } = r;
+  if (![prompt, capacity, requested, available, effective, remove].every(v => Number.isSafeInteger(v) && v >= 0 && v <= 2 ** 32)
+      || !capacity || !requested || requested !== body.max_tokens || available !== Math.max(0, capacity - prompt)
+      || effective !== Math.min(available, requested) || remove !== Math.max(0, prompt + 1 - capacity))
+    throw new Error("Invalid prompt budget");
+  return r;
 }

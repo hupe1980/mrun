@@ -64,7 +64,7 @@ fn write_tiny_qwen3(dir: &Path) {
     let mut tensors: Vec<(String, Array)> = Vec::new();
     let mut matrix = |name: String, shape: [i32; 2]| {
         let data = noise(&mut seed, (shape[0] * shape[1]) as usize, 0.3);
-        tensors.push((name, Array::from_f32(&data, &shape)));
+        tensors.push((name, Array::try_from_f32(&data, &shape).unwrap()));
     };
     matrix("model.embed_tokens.weight".into(), [VOCAB, HIDDEN]);
     matrix("lm_head.weight".into(), [VOCAB, HIDDEN]);
@@ -95,7 +95,7 @@ fn write_tiny_qwen3(dir: &Path) {
             .iter()
             .map(|x| 1.0 + x)
             .collect();
-        tensors.push((name, Array::from_f32(&data, &[n])));
+        tensors.push((name, Array::try_from_f32(&data, &[n]).unwrap()));
     };
     for i in 0..2 {
         let p = format!("model.layers.{i}");
@@ -114,7 +114,11 @@ fn load_dir(dir: &Path, device: Device) -> NuvecEngine {
         dir,
         LoadOptions {
             identity: "tiny_qwen3".into(),
-            cpu: device == Device::Cpu,
+            backend: if device == Device::Cpu {
+                mrun_engine::tensor::Backend::Cpu
+            } else {
+                mrun_engine::tensor::Backend::Metal
+            },
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
@@ -143,8 +147,8 @@ fn decode(out: &mut Outputs, key: &str, mut engine: NuvecEngine, prompt: &[u32],
 fn products(out: &mut Outputs, key: &str) {
     let mut seed = 11u64;
     // Dense: 2×4 output tiles over K = 4096 (batch 1, K ≥ max(M, N)).
-    let x = Array::from_f32(&noise(&mut seed, 32 * 4096, 1.0), &[32, 4096]);
-    let w = Array::from_f32(&noise(&mut seed, 4096 * 64, 0.05), &[4096, 64]);
+    let x = Array::try_from_f32(&noise(&mut seed, 32 * 4096, 1.0), &[32, 4096]).unwrap();
+    let w = Array::try_from_f32(&noise(&mut seed, 4096 * 64, 0.05), &[4096, 64]).unwrap();
     for dtype in [Dtype::Float32, Dtype::Bfloat16] {
         let (xd, wd) = (
             tensor::astype(&x, dtype).unwrap(),
@@ -162,11 +166,11 @@ fn products(out: &mut Outputs, key: &str) {
     let packed: Vec<u32> = (0..(n * k / 8) as u32)
         .map(|i| i.wrapping_mul(2_654_435_761).rotate_left(i % 32))
         .collect();
-    let wq = Array::from_u32(&packed, &[n, k / 8]);
+    let wq = Array::try_from_u32(&packed, &[n, k / 8]).unwrap();
     let groups = (n * k / 64) as usize;
-    let scales = Array::from_f32(&noise(&mut seed, groups, 0.02), &[n, k / 64]);
-    let biases = Array::from_f32(&noise(&mut seed, groups, 0.1), &[n, k / 64]);
-    let xq = Array::from_f32(&noise(&mut seed, 40 * k as usize, 1.0), &[40, k]);
+    let scales = Array::try_from_f32(&noise(&mut seed, groups, 0.02), &[n, k / 64]).unwrap();
+    let biases = Array::try_from_f32(&noise(&mut seed, groups, 0.1), &[n, k / 64]).unwrap();
+    let xq = Array::try_from_f32(&noise(&mut seed, 40 * k as usize, 1.0), &[40, k]).unwrap();
     let (scales, biases, xq) = (
         tensor::astype(&scales, Dtype::Bfloat16).unwrap(),
         tensor::astype(&biases, Dtype::Bfloat16).unwrap(),

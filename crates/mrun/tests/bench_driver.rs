@@ -1140,3 +1140,30 @@ fn inspect_reports_only_aggregate_replayable_coverage() {
         assert!(!diagnostic.contains("sensitive-value"));
     }
 }
+
+#[test]
+fn pair_refuses_oversize_and_private_fields_before_scoring() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capture");
+    let reject = |reason: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_mrun"))
+            .current_dir(dir.path())
+            .args([
+                "bench", "pair", "capture", "capture", "--expect", "unused", "--json",
+            ])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(err.contains(reason) && !err.contains("SENTINEL"), "{err}");
+    };
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len((64 << 20) + 1)
+        .unwrap();
+    reject("64 MiB");
+    std::fs::write(&path, format!("{}\n", "x".repeat(64 << 10))).unwrap();
+    reject("64 KiB");
+    std::fs::write(&path, "{\"SENTINEL\":true}\n{}\n").unwrap();
+    reject("invalid or incomplete");
+}

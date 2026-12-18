@@ -93,8 +93,8 @@ fn load(name: &str) -> Loaded {
         _ => mrun::cli::serve::Speculation::Auto,
     };
     let budget = qualification::budget_limit().unwrap();
-    let drafter = mrun::cli::model::drafter(&model, choice, false, budget.map(|n| n >> 30), None)
-        .unwrap_or_else(|e| {
+    let drafter =
+        mrun::cli::model::drafter(&model, choice, false, budget, None).unwrap_or_else(|e| {
             unavailable(false);
             panic!("{name}: {e}");
         });

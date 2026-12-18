@@ -58,8 +58,8 @@ pub struct LoadOptions {
     pub overrides: Overrides,
     /// Memory to plan with when the device reports none (CPU).
     pub fallback_device: Option<DeviceMemory>,
-    /// Run on the CPU even when a Metal device is present.
-    pub cpu: bool,
+    /// Backend for this worker. Explicit choices never fall back.
+    pub backend: tensor::Backend,
     /// Where the `chunk_len` calibration is persisted ([`calibration::default_path`] in mrun);
     /// `None` calibrates without storing. CPU engines are not calibrated.
     pub calibration: Option<PathBuf>,
@@ -280,9 +280,11 @@ impl NuvecEngine {
     /// Loads the model in `dir`: family and layout from `config.json`, the weights (read and
     /// measured by a one-token warm-up), then the memory budget.
     pub fn load(dir: &Path, options: LoadOptions) -> Result<Self, NuvecLoadError> {
-        if options.cpu {
-            tensor::use_device(tensor::Device::Cpu);
-        }
+        let backend = options.backend;
+        backend.load_worker(|| Self::load_selected(dir, options))
+    }
+
+    fn load_selected(dir: &Path, options: LoadOptions) -> Result<Self, NuvecLoadError> {
         let config_path = dir.join("config.json");
         let config: serde_json::Value = std::fs::read_to_string(&config_path)
             .map_err(|e| e.to_string())
@@ -301,14 +303,16 @@ impl NuvecEngine {
         let eos = identity::eos_union(dir, &[])?;
         let mut info = family.model_info(options.identity.clone(), eos);
 
-        let device = match tensor::device_memory() {
-            Some((physical, working)) if !options.cpu => DeviceMemory {
+        let device = if tensor::on_gpu() {
+            let (physical, working) = tensor::device_memory().ok_or(NuvecLoadError::NoDevice)?;
+            DeviceMemory {
                 physical,
                 recommended_working_set: working,
                 available: crate::sysmem::available(),
                 estimated: false,
-            },
-            _ => options.fallback_device.ok_or(NuvecLoadError::NoDevice)?,
+            }
+        } else {
+            options.fallback_device.ok_or(NuvecLoadError::NoDevice)?
         };
         let layers = info.layer_kinds.len();
         let part = options.part.unwrap_or(Part::whole(layers));
@@ -332,11 +336,13 @@ impl NuvecEngine {
             (vision_on && models::vision::is_vision_tensor(name))
                 || (!load::unused_tensor(name) && part.keeps(name))
         };
-        let weights_bytes = load::weights_bytes_of(dir, keep);
         let plan = budget::plan(device, options.overrides)?;
+        let weights_bytes = load::weights_bytes_of(dir, keep);
         // Refuse early, before reading gigabytes, when the files alone cannot fit.
         budget::check_fits(&plan, weights_bytes, 0, &info)?;
-        tensor::memory::set_cache_limit(CACHE_LIMIT);
+        if tensor::on_gpu() {
+            tensor::memory::set_cache_limit(CACHE_LIMIT);
+        }
 
         let text_config = config
             .get("text_config")
@@ -439,7 +445,7 @@ impl NuvecEngine {
             drafter,
             tapped,
         };
-        let (weights, peak) = engine.warm_up()?;
+        let (weights, peak) = engine.warm_up(weights_bytes)?;
         let scratch = |depth: u32| {
             let analytic = analytic_scratch(
                 engine.model.as_ref(),
@@ -501,27 +507,22 @@ impl NuvecEngine {
         };
         engine.ledger.budget = budget;
         engine.set_lanes(lanes);
-        tensor::memory::set_memory_limit(budget.budget);
-        // D062: wire the weights only when they fit what was available before the load;
-        // wiring into a system already short of memory starves everything else.
-        if budget::may_wire(device, weights) {
-            tensor::memory::set_wired_limit(weights.min(device.recommended_working_set));
-        } else {
-            eprintln!(
-                "note: weights not wired: {} of weights exceed the {} available (after a {} margin for other apps); macOS may page them out under pressure",
-                budget::gib(weights),
-                budget::gib(device.available_room().unwrap_or(0)),
-                budget::gib(budget::margin(device.physical))
-            );
-        }
-        engine.info.numerics = if options.cpu {
-            crate::engine::Numerics {
-                nax: false,
-                gpu_arch: "cpu".into(),
+        if tensor::on_gpu() {
+            tensor::memory::set_memory_limit(budget.budget);
+            // D062: wire the weights only when they fit what was available before the load;
+            // wiring into a system already short of memory starves everything else.
+            if budget::may_wire(device, weights) {
+                tensor::memory::set_wired_limit(weights.min(device.recommended_working_set));
+            } else {
+                eprintln!(
+                    "note: weights not wired: {} of weights exceed the {} available (after a {} margin for other apps); macOS may page them out under pressure",
+                    budget::gib(weights),
+                    budget::gib(device.available_room().unwrap_or(0)),
+                    budget::gib(budget::margin(device.physical))
+                );
             }
-        } else {
-            tensor::numerics()
-        };
+        }
+        engine.info.numerics = tensor::numerics();
         if tensor::on_gpu() {
             let key = calibration::Key {
                 device: format!(
@@ -723,7 +724,7 @@ impl NuvecEngine {
     /// Milliseconds layer `i` takes for a `len`-token chunk at `depth`: the fastest of three
     /// timed runs after an untimed one that compiles the kernels (D059), on zeroed state.
     fn time_layer(&self, i: usize, len: u32, depth: u32) -> tensor::Result<f64> {
-        let ids = Array::from_u32(&vec![0; len as usize], &[1, len as i32]);
+        let ids = Array::try_from_u32(&vec![0; len as usize], &[1, len as i32])?;
         let x = if self.part.head {
             self.model.embed(&ids)?
         } else {
@@ -759,7 +760,7 @@ impl NuvecEngine {
     /// A chunk and one decode step through every layer: reads all weights and compiles the
     /// kernels. Returns the bytes the allocator holds afterwards without sequence state (the
     /// weights), and the peak above them and the warm-up's own state during the warm-up.
-    fn warm_up(&mut self) -> Result<(u64, u64), NuvecLoadError> {
+    fn warm_up(&mut self, weights_bytes: u64) -> Result<(u64, u64), NuvecLoadError> {
         // A multi-token chunk and one decode step: both paths compile their kernels and
         // compiled ops here instead of on the first request (≈ 1 s on Qwen3.6).
         let backend = |e: EngineError| tensor::Error(e.to_string());
@@ -768,7 +769,9 @@ impl NuvecEngine {
         self.ledger.budget.kv_capacity_tokens = 256;
         self.ledger.budget.state_capacity_bytes = u64::MAX;
         self.ledger.set_limit(256).map_err(backend)?;
-        tensor::memory::reset_peak();
+        if tensor::on_gpu() {
+            tensor::memory::reset_peak();
+        }
         self.prefill_chunk(&[0; 16], &CancelToken::new())
             .map_err(backend)?;
         let step = self.forward(0).map_err(backend)?;
@@ -784,6 +787,16 @@ impl NuvecEngine {
         self.ledger.set_limit(0).map_err(backend)?;
         self.ledger.budget = planned;
         tensor::memory::clear_cache();
+        // Nuvec reports process-wide Metal allocations even on a CPU stream.
+        // On CPU use filtered checkpoint bytes and the analytic scratch estimate.
+        if !tensor::on_gpu() {
+            let (draft, context) = self
+                .info
+                .drafter
+                .as_ref()
+                .map_or((0, 0), |d| (d.bytes, d.context_bytes));
+            return Ok((weights_bytes.saturating_add(draft), context));
+        }
         let weights = tensor::memory::active();
         let peak = tensor::memory::peak().saturating_sub(weights + state);
         Ok((weights, peak))
@@ -955,13 +968,16 @@ impl NuvecEngine {
 
     /// The last [`sample::REPETITION_CONTEXT`] token ids of the live sequence as a `[1, n]`
     /// array, when `sampling` has a repetition penalty (`None` otherwise: nothing is built).
-    fn recent_ids(&self, sampling: &Sampling) -> Option<Array> {
+    fn recent_ids(&self, sampling: &Sampling) -> Result<Option<Array>, EngineError> {
         if sampling.repetition_penalty == 1.0 {
-            return None;
+            return Ok(None);
         }
         let live = &self.ids[..(self.ledger.len() as usize).min(self.ids.len())];
         let recent = &live[live.len().saturating_sub(sample::REPETITION_CONTEXT)..];
-        (!recent.is_empty()).then(|| Array::from_u32(recent, &[1, recent.len() as i32]))
+        (!recent.is_empty())
+            .then(|| Array::try_from_u32(recent, &[1, recent.len() as i32]))
+            .transpose()
+            .map_err(backend)
     }
 
     /// Rolls back a pending step and grows to `capacity` (planned by `plan_append`). Returns the
@@ -1058,7 +1074,7 @@ impl NuvecEngine {
         let len = tokens.len() as i32;
         let rows = self.seq.media.rows(at, tokens.len() as u32);
         if rows.is_empty() {
-            return self.input(&Array::from_u32(tokens, &[1, len]));
+            return self.input(&Array::try_from_u32(tokens, &[1, len]).map_err(backend)?);
         }
         if !self.part.head {
             return Err(EngineError::Backend(
@@ -1070,7 +1086,7 @@ impl NuvecEngine {
             .iter()
             .map(|&t| if t >= vocab { 0 } else { t })
             .collect();
-        let x = self.input(&Array::from_u32(&text, &[1, len]))?;
+        let x = self.input(&Array::try_from_u32(&text, &[1, len]).map_err(backend)?)?;
         let hidden = self.model.hidden();
         let mut pieces = Vec::new();
         let mut row = 0i32;
@@ -1157,13 +1173,16 @@ impl NuvecEngine {
 
     /// The token ids of positions before `end` that a repetition penalty sees (as
     /// [`Self::recent_ids`] at that length).
-    fn recent_before(&self, sampling: &Sampling, end: usize) -> Option<Array> {
+    fn recent_before(&self, sampling: &Sampling, end: usize) -> Result<Option<Array>, EngineError> {
         if sampling.repetition_penalty == 1.0 {
-            return None;
+            return Ok(None);
         }
         let live = &self.ids[..end.min(self.ids.len())];
         let recent = &live[live.len().saturating_sub(sample::REPETITION_CONTEXT)..];
-        (!recent.is_empty()).then(|| Array::from_u32(recent, &[1, recent.len() as i32]))
+        (!recent.is_empty())
+            .then(|| Array::try_from_u32(recent, &[1, recent.len() as i32]))
+            .transpose()
+            .map_err(backend)
     }
 
     /// The verify pass (006): `tokens` through every layer at `len()` as decode steps would run
@@ -1171,7 +1190,7 @@ impl NuvecEngine {
     /// position but the last (the last is live).
     fn run_verify(&mut self, tokens: &[u32]) -> Result<Verified, EngineError> {
         let pos = self.text_pos();
-        let ids = Array::from_u32(tokens, &[1, tokens.len() as i32]);
+        let ids = Array::try_from_u32(tokens, &[1, tokens.len() as i32]).map_err(backend)?;
         tensor::with_row_exact(|| {
             let mut x = self.model.embed(&ids).map_err(backend)?;
             let mut states = vec![Vec::new(); tokens.len() - 1];
@@ -1383,7 +1402,7 @@ impl Engine for NuvecEngine {
         if tokens as u32 > MAX_IMAGE_TOKENS {
             return Err(EngineError::Backend("image above the token cap".into()));
         }
-        let patches = Array::from_f32(&pixels.data, &[gh * gw, width]);
+        let patches = Array::try_from_f32(&pixels.data, &[gh * gw, width]).map_err(backend)?;
         let Some(features) = tower.encode(&patches, gh, gw, cancel).map_err(backend)? else {
             return Ok(false);
         };
@@ -1423,8 +1442,9 @@ impl Engine for NuvecEngine {
         // With a ring attached the step finishes here: what is sent next on the ring must not
         // overtake the step's own transfers.
         let ring = self.pipe.is_some();
-        let fed = self
-            .feed(&Array::from_u32(&[last], &[1, 1]))
+        let fed = Array::try_from_u32(&[last], &[1, 1])
+            .map_err(backend)
+            .and_then(|ids| self.feed(&ids))
             .and_then(|logits| {
                 if ring {
                     logits.eval().map_err(backend)
@@ -1475,7 +1495,7 @@ impl Engine for NuvecEngine {
         } else {
             Some(self.key(sampling.seed).map_err(backend)?)
         };
-        let recent = self.recent_ids(sampling);
+        let recent = self.recent_ids(sampling)?;
         let token = sample::sample(&logits, sampling, mask, recent.as_ref(), || {
             key.take().ok_or_else(|| tensor::Error("no key".into()))
         })
@@ -1527,8 +1547,7 @@ impl Engine for NuvecEngine {
     }
 
     fn max_draft(&self) -> u32 {
-        // Products and attention of up to `ROW_INDEPENDENT_ROWS` rows are row-exact on the GPU and
-        // the CPU (nuvec 0.9.0); pools verify nothing.
+        // Verification needs the complete model on one worker.
         if self.pipe.is_some() || self.part != Part::whole(self.model.layers()) {
             return 0;
         }
@@ -1549,7 +1568,7 @@ impl Engine for NuvecEngine {
         last: u32,
         draft: &[u32],
         sampling: &Sampling,
-    ) -> Result<Vec<u32>, EngineError> {
+    ) -> Result<crate::Verification, EngineError> {
         self.ledger.usable()?;
         let max = self.max_draft();
         if max > 0 && draft.len() > max as usize {
@@ -1631,7 +1650,7 @@ impl Engine for NuvecEngine {
         self.record(start, &[&[last][..], draft].concat());
         let mut samples = Vec::with_capacity(logits.len());
         for (r, row) in logits.iter().enumerate() {
-            let recent = self.recent_before(sampling, start as usize + r + 1);
+            let recent = self.recent_before(sampling, start as usize + r + 1)?;
             let draw = self.draws + r as u64 + 1;
             let token = sample::sample(row, sampling, None, recent.as_ref(), || {
                 key_at(sampling.seed, draw)
@@ -1687,8 +1706,9 @@ impl Engine for NuvecEngine {
         // per round, and the drafter drafts from the positions before it.
         if self.ledger.has_room() && self.pipe.is_none() && self.drafter.is_none() {
             let before = hybrid.then(|| self.seq.recurrent());
-            let fed = self
-                .feed(&Array::from_u32(&[next], &[1, 1]))
+            let fed = Array::try_from_u32(&[next], &[1, 1])
+                .map_err(backend)
+                .and_then(|ids| self.feed(&ids))
                 .and_then(|logits| {
                     tensor::async_eval(&[&logits])
                         .map_err(backend)
@@ -1717,7 +1737,11 @@ impl Engine for NuvecEngine {
         self.after_decode_step();
         let mut committed = draft[..kept].to_vec();
         committed.push(next);
-        Ok(committed)
+        Ok(crate::Verification {
+            tokens: committed,
+            checked: draft.len() as u32,
+            rows: Some(fed.len() as u32),
+        })
     }
 
     fn draft(&mut self, last: u32, max: u32) -> Result<Vec<u32>, EngineError> {
@@ -2140,12 +2164,15 @@ impl Engine for NuvecEngine {
             let lanes: Vec<usize> = fresh.iter().map(|f| f.lane).collect();
             let tokens: Vec<u32> = fresh.iter().map(|f| f.last).collect();
             let offsets: Vec<i32> = fresh.iter().map(|f| f.offset).collect();
-            let ids = Array::from_u32(&tokens, &[1, tokens.len() as i32]);
-            let fed = self.feed_lanes(&lanes, &ids, &offsets).and_then(|logits| {
-                tensor::async_eval(&[&logits])
-                    .map_err(backend)
-                    .map(|()| logits)
-            });
+            let ids = Array::try_from_u32(&tokens, &[1, tokens.len() as i32]);
+            let fed = ids
+                .map_err(backend)
+                .and_then(|ids| self.feed_lanes(&lanes, &ids, &offsets))
+                .and_then(|logits| {
+                    tensor::async_eval(&[&logits])
+                        .map_err(backend)
+                        .map(|()| logits)
+                });
             let logits = match fed {
                 Ok(logits) => logits,
                 Err(e) => {
@@ -2205,7 +2232,7 @@ impl Engine for NuvecEngine {
                 } else {
                     Some(self.key(p.sampling.seed).map_err(backend)?)
                 };
-                let recent = self.recent_ids(p.sampling);
+                let recent = self.recent_ids(p.sampling)?;
                 sample::sample(&logits, p.sampling, p.mask, recent.as_ref(), || {
                     key.take().ok_or_else(|| tensor::Error("no key".into()))
                 })
@@ -2343,10 +2370,15 @@ mod tests {
         // Only the last REPETITION_CONTEXT ids are passed.
         let many: Vec<u32> = (0..30).collect();
         assert!(engine.prefill_chunk(&many, &CancelToken::new()).unwrap());
-        let recent = engine.recent_ids(&penalty).unwrap().to_vec_u32().unwrap();
+        let recent = engine
+            .recent_ids(&penalty)
+            .unwrap()
+            .unwrap()
+            .to_vec_u32()
+            .unwrap();
         assert_eq!(recent, &many[10..]);
-        assert!(engine.recent_ids(&Sampling::GREEDY).is_none());
+        assert!(engine.recent_ids(&Sampling::GREEDY).unwrap().is_none());
         engine.reset();
-        assert!(engine.ids.is_empty() && engine.recent_ids(&penalty).is_none());
+        assert!(engine.ids.is_empty() && engine.recent_ids(&penalty).unwrap().is_none());
     }
 }

@@ -194,10 +194,21 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn from_env() -> Self {
+        let mut ctx = Self::local();
+        ctx.hub = Hub::from_vars(&|key| std::env::var(key).ok(), &ctx.paths);
+        ctx.hub.announce_endpoint();
+        ctx
+    }
+
+    /// Fit checks need no Hub credentials or endpoint.
+    pub(crate) fn local() -> Self {
         let var = |key: &str| std::env::var(key).ok();
         let paths = Paths::from_vars(&var);
-        let hub = Hub::from_vars(&var, &paths);
-        hub.announce_endpoint();
+        let hub = Hub {
+            endpoint: Hub::DEFAULT_ENDPOINT.into(),
+            token: None,
+            offline: true,
+        };
         let budget =
             var("MRUN_BUDGET_GIB").and_then(|text| crate::cli::model::parse_budget_gib(&text).ok());
         Self {

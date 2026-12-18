@@ -15,7 +15,11 @@ fn load(path: &std::path::Path, cpu: bool) -> NuvecEngine {
         &common::fixture("tiny_qwen3_5"),
         LoadOptions {
             identity: "tiny_qwen3_5".into(),
-            cpu,
+            backend: if cpu {
+                mrun_engine::tensor::Backend::Cpu
+            } else {
+                mrun_engine::tensor::Backend::Auto
+            },
             calibration: Some(path.to_path_buf()),
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
@@ -78,6 +82,7 @@ fn the_cpu_is_not_calibrated() {
         assert!(engine.info().time_len.is_unbounded());
         assert_eq!(engine.info().numerics.gpu_arch, "cpu");
         assert!(!engine.info().numerics.nax);
+        assert!(engine.budget().weights > 0);
         assert!(!path.exists());
     })
     .join()

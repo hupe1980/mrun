@@ -268,7 +268,10 @@ impl Attention {
             }
         }
         let shape = [1, 1, n, half as i32];
-        let (cos, sin) = (Array::from_f32(&cos, &shape), Array::from_f32(&sin, &shape));
+        let (cos, sin) = (
+            Array::try_from_f32(&cos, &shape)?,
+            Array::try_from_f32(&sin, &shape)?,
+        );
         let dtype = y.dtype();
         let d = y.dim(3);
         let h = y.dim(1);

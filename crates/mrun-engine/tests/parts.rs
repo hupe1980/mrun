@@ -53,7 +53,7 @@ fn run(model: &dyn Model, x: Array, range: std::ops::Range<usize>, dir: &Path) -
 
 fn check(dir: &Path) {
     let (n, _, _) = layers(dir);
-    let ids = Array::from_u32(&[1, 5, 9, 2, 7, 3], &[1, 6]);
+    let ids = Array::try_from_u32(&[1, 5, 9, 2, 7, 3], &[1, 6]).unwrap();
     let whole = load(dir, Part::whole(n));
     let expected = whole
         .logits(&run(whole.as_ref(), whole.embed(&ids).unwrap(), 0..n, dir))
@@ -135,7 +135,7 @@ fn a_part_outside_the_layers_is_refused() {
     testing::write_tiny_qwen3(dir.path(), 64).unwrap();
     let mut options = mrun_engine::LoadOptions {
         identity: "tiny".into(),
-        cpu: true,
+        backend: mrun_engine::tensor::Backend::Cpu,
         fallback_device: Some(mrun_engine::budget::DeviceMemory {
             physical: 16 * mrun_engine::budget::GIB,
             recommended_working_set: 16 * mrun_engine::budget::GIB,

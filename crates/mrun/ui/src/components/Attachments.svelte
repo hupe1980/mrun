@@ -6,11 +6,13 @@
   import Symbol from "./Symbol.svelte";
 
   let {
+    disabled = false,
     items,
     refused,
     onremove,
     ondismiss,
   }: {
+    disabled?: boolean;
     items: Attachment[];
     refused: { name: string; reason: string }[];
     onremove: (index: number) => void;
@@ -19,7 +21,7 @@
 </script>
 
 {#if items.length || refused.length}
-  <div class="attachments" aria-label="Attached files">
+  <div role="group" class="attachments" aria-label="Attached files">
     {#each items as a, i (a.name + i)}
       <span class="chip" class:picture={a.image} title="{a.name} · {a.bytes.toLocaleString('en-US')} bytes">
         {#if a.image}
@@ -28,8 +30,8 @@
           <Symbol name="doc" size={13} />
         {/if}
         <span class="name">{a.name}</span>
-        <span class="count num">{a.estimated ? "about " : ""}{tokens(a.tokens)} tokens</span>
-        <button class="x" onclick={() => onremove(i)} aria-label="Remove {a.name}"><Symbol name="xmark" size={10} weight={2} /></button>
+        <span class="count num">{a.estimated ? "about " : ""}{tokens(a.tokens)} {a.tokens === 1 ? "token" : "tokens"}</span>
+        <button {disabled} type="button" class="x" onclick={() => onremove(i)} aria-label="Remove {a.name}"><Symbol name="xmark" size={10} weight={2} /></button>
       </span>
     {/each}
     {#each refused as r, i (r.name + i)}
@@ -40,7 +42,7 @@
       </span>
     {/each}
     {#if refused.length}
-      <button class="btn plain small" onclick={ondismiss}>Dismiss</button>
+      <button {disabled} type="button" class="btn plain small" onclick={ondismiss}>Dismiss</button>
     {/if}
   </div>
 {/if}
@@ -93,8 +95,9 @@
   .x {
     display: grid;
     place-items: center;
-    width: 18px;
-    height: 18px;
+    width: 24px;
+    height: 24px;
+    flex: none;
     border: none;
     border-radius: 50%;
     background: var(--fill);

@@ -18,6 +18,7 @@ definitions; this page lists what mrun serves and where it differs.
 | `GET /v1/models` | The served model with this machine's `context_window` and default `max_output_tokens` |
 | `GET /v1/models/{id}` | The same for one id, plus the model's sampling `defaults` and whether it thinks (`thinking`) |
 | `GET /health` | `{"status":"ok","model":…,"loaded":true}`; 503 with `"status":"loading"` or `"status":"error"` while loading or after a failed load |
+| `GET /mrun/launch` | Internal local readiness snapshot for `launch --check`. Use the versioned [CLI result](@/docs/cli.md#mrun-launch) in scripts. |
 | `GET /mrun/status` | Everything `mrun ps` shows, as JSON ([below](#mrun-status)) |
 | `GET /mrun/sessions` | Session replay: sessions, rows and the last 2,000 requests, counters only ([below](#sessions)) |
 | `GET /mrun/requests/{id}/excerpt` | The text around where a request's prompt changed ([below](#sessions)) |
@@ -130,6 +131,36 @@ Request header `x-mrun-ignore-eos: on` makes the model write until the output li
 the loop guard off, for benchmarks.
 
 ## mrun status
+
+Local status includes `generation` as a decimal string. Keep it as text to preserve
+precision. Discard frozen comparisons on restart or destination change. The identifier
+carries no authorization. `turn_diagnostics` indicates whether timing collection is enabled.
+The [comparison command](@/docs/cli.md#compare-two-recent-turns) uses the bounded
+`finished` array without reading session history.
+
+Use `mrun serve --no-turn-diagnostics` to skip per-turn timing and verification bins while retaining ordinary request counts. Capture requires diagnostics. Status reports `prefix_cache` and `turn_diagnostics` as booleans. With diagnostics enabled, the last 20 local requests that started processing carry a `timing` object in `finished`.
+Durations use integer microseconds. Missing observations are null. No text or token
+IDs are collected. Reading status does not enable recording.
+
+| Field | Meaning |
+| --- | --- |
+| `queue_us` | Submission to worker dequeue |
+| `prefill_us` | Prompt processing through the start of decode, including media and scheduling delays |
+| `worker_ttft_us` | Worker start to the first token, including prefill |
+| `committed_tokens` | Tokens whose complete text the worker sent to the server relay. Excludes withheld stop text and unsent drafts. |
+| `first_commit_us`, `last_commit_us` | Worker start to the first and last such emission. Null without committed output. |
+| `total_us` | Submission through the API relay's terminal event |
+| `client_useful_us` | Unavailable on the server. A client must observe the first useful output itself. |
+
+For a turn with speculative decoding, `verification.bins` groups rounds by draft
+`source` (lookup or model), `proposed`, `checked`, `rows` and `accepted`. Each bin has a
+`count`. A reservation can shorten a draft. Reusing an existing first step reduces the
+physical target rows by one. Serial verification reports null rows. Zero accepted drafts
+still count as a round. A stop or disconnect can prevent accepted output reaching the
+client. Compare `generated` with `timing.committed_tokens` to see how much generated output cleared stop matching. Neither count confirms client receipt. The histogram holds up to 128
+distinct bins per request and counts omitted rounds in `verification.dropped`.
+
+These durations overlap. A request refused before processing has no finished row.
 
 `GET /mrun/status` returns the model, the memory budget (`budget`, `weights`, `scratch`,
 `kv_capacity_tokens`, `kv_bytes_per_token`, `binding`: what sets it, `working set`, `physical`,

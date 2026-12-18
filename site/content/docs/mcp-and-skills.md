@@ -4,9 +4,8 @@ description = "MCP servers, deferred tool loading and skills in your agents, and
 weight = 25
 +++
 
-MCP servers and skills run inside your agent, not in mrun's server. The agent turns them into
-tool definitions and messages, and mrun serves those like any others. What you configure in
-Claude Code, Codex or OpenCode keeps working. mrun's own chats can use tools too; see
+Claude Code, Codex and OpenCode manage their own MCP servers and skills. They send tool definitions
+and messages to mrun. Chat can also import a skill and use its own tools. See
 [Tools in mrun's chats](#tools-in-mrun-s-chats).
 
 ## MCP tools
@@ -39,6 +38,34 @@ environment to change that.
 Skills are text the agent manages: a short catalog in the prompt and the full `SKILL.md` when one
 is used. Nothing needs configuring on the server. A client that rewrites the system prompt when
 its skill catalog changes causes one miss; changes appended to the conversation keep the cache.
+
+### Add a skill in Chat
+
+Choose **Add skill**, open a local `SKILL.md` and choose **Review instructions**. Scroll with the arrow keys or jump to the end with **End**. **Done** or **Escape** returns to the draft. **Remove skill** drops the instructions and returns focus to the message. Ask your question and attach any inputs the skill needs. Use **Check fit** on a direct local model or remove the skill before sending.
+
+<figure class="screenshot"><a href="../../screenshots/chat-skill.png" title="Open full size"><img src="../../screenshots/chat-skill.png" alt="A review-change instruction dialog showing the text to send, with Remove skill and Done buttons" width="1100" height="800" loading="lazy" decoding="async"></a><figcaption>Review the instructions while they are still part of the draft.</figcaption></figure>
+
+Try this file in a folder named `review-change` with a small diff attached.
+
+```markdown
+---
+name: review-change
+description: Review a proposed change for correctness and missing tests.
+---
+
+Read the supplied diff and explain the intended behavior in one sentence.
+
+1. Look for an input that would produce a wrong result or lose data.
+2. Cite the affected file and the smallest example that shows the problem.
+3. Suggest a regression test with an expected outcome.
+
+If the diff is incomplete, say which part you need. Distinguish observed failures
+from possible risks. Never claim to have run a test you have only read.
+```
+
+Chat supports the single-file instructions in the [Agent Skills format](https://agentskills.io/specification). Use UTF-8, up to 64 KiB with up to 8 KiB of YAML metadata. Provide a lowercase name using letters, digits and single internal hyphens (up to 64 characters), a description up to 1,024 characters and a nonempty body. YAML aliases are unsupported.
+
+Chat reads only the file you choose. It sends the name and instructions as user content. The accepted message can appear in history, exports and subsequent turns. Open a new conversation for a clean context. Chat skips adjacent scripts, references and assets and ignores permission metadata such as `allowed-tools`. Instructions can influence the model's use of tools you already enabled. Review the text and existing tool permissions before sending, especially with a remote destination.
 
 ## Tools in mrun's chats
 

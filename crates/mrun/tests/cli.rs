@@ -58,8 +58,8 @@ async fn loading_server(capacity: u32) -> (std::sync::mpsc::Sender<()>, RunningS
     (open, serve::start(args(), factory).await.unwrap())
 }
 
-/// Runs the binary off the async runtime with an isolated `HOME` and `MRUN_HOME`, and no client
-/// binaries on `PATH`.
+/// Runs the binary off the async runtime with an isolated `HOME` and `MRUN_HOME`, and only explicit fixtures
+/// on `PATH`.
 async fn mrun(home: &std::path::Path, args: &[String]) -> Output {
     let home = home.to_path_buf();
     let args = args.to_vec();
@@ -68,7 +68,7 @@ async fn mrun(home: &std::path::Path, args: &[String]) -> Output {
             .args(&args)
             .env("HOME", &home)
             .env("MRUN_HOME", &home)
-            .env("PATH", "/nonexistent")
+            .env("PATH", &home)
             .env_remove("MRUN_PORT")
             .env_remove("HF_HOME")
             .env_remove("HF_HUB_CACHE")
@@ -486,8 +486,9 @@ async fn launch_waits_for_a_loading_server_and_asks_before_a_restart() {
             .contains("serves 'mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit', not 'org/other'"),
         "{stderr}"
     );
-    assert!(stderr.contains("'mrun stop'"), "{stderr}");
+    assert!(stderr.contains("drop --model"), "{stderr}");
 
+    install_stub(home.path(), "codex");
     // Without a terminal and without --yes the restart needs confirmation (E002); the server
     // keeps running.
     let out = mrun(
@@ -498,6 +499,21 @@ async fn launch_waits_for_a_loading_server_and_asks_before_a_restart() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("error[E002]"), "{stderr}");
+    let rejected = mrun(
+        home.path(),
+        &strings(&[
+            "launch",
+            "codex",
+            "--yes",
+            "--model",
+            "org/other",
+            "--port",
+            &port,
+        ]),
+    )
+    .await;
+    assert!(!rejected.status.success());
+    assert!(!home.path().join("executed").exists());
     let ps = mrun(home.path(), &strings(&["ps", "--json", "--port", &port])).await;
     assert!(ps.status.success());
     server.shutdown().await.unwrap();
@@ -508,6 +524,7 @@ async fn launch_waits_for_a_loading_server_and_asks_before_a_restart() {
 #[tokio::test]
 async fn launch_asks_before_starting_a_server() {
     let home = tempfile::tempdir().unwrap();
+    install_stub(home.path(), "codex");
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -763,4 +780,348 @@ async fn a_part_is_not_a_model_to_run() {
         "{}",
         String::from_utf8_lossy(&listed.stdout)
     );
+}
+
+fn install_stub(home: &std::path::Path, binary: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = home.join(binary);
+    std::fs::write(&path, "#!/bin/sh\necho invoked > \"$HOME/executed\"\n").unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn checked(
+    home: &std::path::Path,
+    client: &str,
+    port: u16,
+    state: &str,
+) -> serde_json::Value {
+    let out = mrun(
+        home,
+        &strings(&[
+            "launch",
+            client,
+            "--port",
+            &port.to_string(),
+            "--check",
+            "--json",
+        ]),
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(state != "ready")),
+        "{out:?}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["client"], client);
+    assert_eq!(v["state"], state, "{v}");
+    assert!(v.get("generation").is_none());
+    assert!(!home.join("executed").exists());
+    v
+}
+
+#[tokio::test]
+async fn launch_check_matrix() {
+    let (release, loading) = loading_server(65536).await;
+    for client in mrun::cli::clients::Client::ALL {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let min = client.min_context();
+        let name = client.name();
+        let down = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert_eq!(
+            checked(home, name, down, "blocked").await["reason"],
+            "client_missing"
+        );
+        let out = mrun(
+            home,
+            &strings(&["launch", name, "-y", "--port", &down.to_string()]),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&out.stderr).contains("E020"));
+        assert_eq!(home.read_dir().unwrap().count(), 0);
+        install_stub(home, client.binary());
+        let absent = mrun(
+            home,
+            &strings(&[
+                "launch",
+                name,
+                "--check",
+                "--json",
+                "--port",
+                &down.to_string(),
+                "--model",
+                "/private/SENTINEL;$(id)",
+            ]),
+        )
+        .await;
+        assert_eq!(absent.status.code(), Some(1));
+        assert!(!stdout(&absent).contains("SENTINEL"));
+        let v: serde_json::Value = serde_json::from_slice(&absent.stdout).unwrap();
+        assert_eq!(v["model"], "custom");
+        assert_eq!(v["reason"], "metadata_missing");
+        assert_eq!(
+            checked(home, name, loading.addr.port(), "action_required").await["reason"],
+            "loading"
+        );
+        for (capacity, state) in [(min, "ready"), (min - 1, "blocked")] {
+            let running = server(capacity).await;
+            let v = checked(home, name, running.addr.port(), state).await;
+            assert_eq!(v["context_tokens"], capacity);
+            assert_eq!(v["required_tokens"], min);
+            assert_eq!(v["provenance"], "observed");
+            running.shutdown().await.unwrap();
+        }
+        let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = foreign.local_addr().unwrap().port();
+        let redirect = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = redirect.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut socket, _) = foreign.accept().unwrap();
+            let _ = socket.read(&mut [0; 1024]);
+            write!(
+                socket,
+                "HTTP/1.1 302 Found\r\nLocation: http://{target}/\r\nContent-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            checked(home, name, port, "unknown").await["reason"],
+            "destination_unverified"
+        );
+        redirect.set_nonblocking(true).unwrap();
+        assert_eq!(
+            redirect.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(home.read_dir().unwrap().count(), 1);
+    }
+    release.send(()).unwrap();
+    loading.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn launch_check_deadline_and_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    install_stub(home, "codex");
+    for json in [true, false] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mrun"))
+            .args(["launch", "codex", "--check", "--port", "1"])
+            .args(json.then_some("--json"))
+            .env("HOME", home)
+            .env("MRUN_HOME", home)
+            .env("PATH", home)
+            .env("MRUN_MODEL", "/private/SENTINEL")
+            .env("HF_ENDPOINT", "https://SENTINEL.invalid")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(!stdout(&out).contains("SENTINEL"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("SENTINEL"));
+    }
+    for flags in [&["--dry-run"][..], &["--yes"], &["--", "arg"]] {
+        let out = mrun(
+            home,
+            &strings(&[&["launch", "codex", "--check"][..], flags].concat()),
+        )
+        .await;
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read_to_end(&mut Vec::new());
+    });
+    let start = std::time::Instant::now();
+    checked(home, "codex", port, "unknown").await;
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn options_matrix_and_no_mutation() {
+    let dir = tempfile::Builder::new()
+        .prefix("SENTINEL")
+        .tempdir()
+        .unwrap();
+    let home = dir.path();
+    let run = |port: u16| async move {
+        mrun(
+            home,
+            &strings(&[
+                "launch",
+                "codex",
+                "--check",
+                "--options",
+                "--json",
+                "--port",
+                &port.to_string(),
+            ]),
+        )
+        .await
+    };
+    let short = server(32767).await;
+    assert_eq!(run(short.addr.port()).await.status.code(), Some(1));
+    install_stub(home, "codex");
+    let before = std::fs::read_dir(home).unwrap().count();
+    let out = run(short.addr.port()).await;
+    assert!(out.status.success(), "{out:?}");
+    let review: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(review["deficit_tokens"], 1);
+    let options = review["options"].as_array().unwrap();
+    assert_eq!(options.len(), 2);
+    assert!(options.iter().all(|o| o["installation"] == "download"));
+    assert_eq!(std::fs::read_dir(home).unwrap().count(), before);
+    std::fs::create_dir(home.join("manifests")).unwrap();
+    let path = home.join("manifests/qwen3.5.toml");
+    std::fs::write(&path, "SENTINEL").unwrap();
+    let out = run(short.addr.port()).await;
+    assert!(!stdout(&out).contains("SENTINEL"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("SENTINEL"));
+    let review: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = review["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["alias"] == "qwen3.5")
+        .unwrap();
+    assert_eq!(row["installation"], "unusable");
+    assert_eq!(row["decision"], "unknown");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "SENTINEL");
+    short.shutdown().await.unwrap();
+    for capacity in [32768, 32769] {
+        let running = server(capacity).await;
+        assert_eq!(run(running.addr.port()).await.status.code(), Some(1));
+        running.shutdown().await.unwrap();
+    }
+    for args in [
+        &["launch", "codex", "--options"][..],
+        &[
+            "launch",
+            "codex",
+            "--check",
+            "--options",
+            "--model",
+            "qwen3.5",
+        ],
+        &["ps", "--compare", "1,1"],
+        &["ps", "--compare", "1,2", "--sessions"],
+        &["ps", "--compare", "1,2", "--watch"],
+    ] {
+        assert_eq!(
+            mrun(home, &strings(args)).await.status.code(),
+            Some(2),
+            "{args:?}"
+        );
+    }
+}
+
+fn read_review_request(socket: &mut std::net::TcpStream) -> String {
+    use std::io::BufRead;
+    let mut lines = std::io::BufReader::new(socket).lines();
+    let first = lines.next().unwrap().unwrap();
+    while !lines.next().unwrap().unwrap().is_empty() {}
+    first
+}
+
+#[tokio::test]
+async fn local_reviews_refuse_redirects_and_stalls() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    install_stub(dir.path(), "codex");
+    for flags in [
+        &["launch", "codex", "--check", "--options"][..],
+        &["ps", "--compare", "41,42"],
+    ] {
+        for stall in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = trap.local_addr().unwrap();
+            let listener_task = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let start = std::time::Instant::now();
+                read_review_request(&mut socket);
+                if stall {
+                    let _ = socket.read(&mut [0; 1]);
+                } else {
+                    write!(socket,"HTTP/1.1 302 Found\r\nLocation: http://{target}/\r\nContent-Length: 0\r\n\r\n").unwrap();
+                }
+                start.elapsed()
+            });
+            let out = mrun(
+                dir.path(),
+                &strings(&[flags, &["--json", "--port", &port.to_string()]].concat()),
+            )
+            .await;
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(
+                listener_task.join().unwrap()
+                    < std::time::Duration::from_secs(if flags[0] == "launch" { 2 } else { 3 })
+            );
+            trap.set_nonblocking(true).unwrap();
+            assert_eq!(
+                trap.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn compare_single_read_and_bound() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    for large in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(
+                read_review_request(&mut stream),
+                "GET /mrun/status HTTP/1.1"
+            );
+            let row = |id, q| {
+                serde_json::json!({"api":"chat","id":id,"stop":"end","generated":1,"prompt_tokens":12,"cached":5,"processed":7,
+                "timing":{"total_us":5000,"queue_us":q,"extra":"PRIVATE_SENTINEL"}})
+            };
+            let body=serde_json::json!({"schema_version":1,"recording":false,"turn_diagnostics":true,"model":{"id":"fixture"},"generation":"100","finished":[row(41,0),row(42,1)],"padding":"x".repeat(if large {2*1024*1024}else{0})}).to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let out = mrun(
+            dir.path(),
+            &strings(&[
+                "ps",
+                "--compare",
+                "41,42",
+                "--json",
+                "--port",
+                &port.to_string(),
+            ]),
+        )
+        .await;
+        thread.join().unwrap();
+        assert_eq!(out.status.success(), !large, "{out:?}");
+        if !large {
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["delta"]["queue_us"], 1);
+            assert!(!stdout(&out).contains("PRIVATE_SENTINEL"));
+        }
+    }
 }

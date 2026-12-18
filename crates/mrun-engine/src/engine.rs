@@ -587,6 +587,17 @@ pub enum EngineError {
     Poisoned(String),
 }
 
+/// One completed verification. A serial fallback runs no batched kernel.
+#[derive(Debug)]
+pub struct Verification {
+    /// Accepted prefix and final sample, before runtime stopping or cancellation.
+    pub tokens: Vec<u32>,
+    /// Draft positions actually checked after any reservation cut.
+    pub checked: u32,
+    /// Rows physically submitted to the batched target, excluding a reused pending row.
+    pub rows: Option<u32>,
+}
+
 /// [`Engine::verify`] by serial decoding: `forward` and `sample` per position, stopping at the
 /// first sample that differs from the draft.
 pub fn verify_serially<E: Engine + ?Sized>(
@@ -594,7 +605,7 @@ pub fn verify_serially<E: Engine + ?Sized>(
     last: u32,
     draft: &[u32],
     sampling: &Sampling,
-) -> Result<Vec<u32>, EngineError> {
+) -> Result<Verification, EngineError> {
     let mut committed = Vec::with_capacity(draft.len() + 1);
     let mut token = last;
     for expected in draft.iter().map(Some).chain([None]) {
@@ -605,7 +616,11 @@ pub fn verify_serially<E: Engine + ?Sized>(
             break;
         }
     }
-    Ok(committed)
+    Ok(Verification {
+        checked: committed.len().min(draft.len()) as u32,
+        tokens: committed,
+        rows: None,
+    })
 }
 
 /// Most lanes an engine runs (011).
@@ -720,7 +735,7 @@ pub trait Engine {
         last: u32,
         draft: &[u32],
         sampling: &Sampling,
-    ) -> Result<Vec<u32>, EngineError> {
+    ) -> Result<crate::Verification, EngineError> {
         let max = self.max_draft();
         if max > 0 && draft.len() > max as usize {
             return Err(EngineError::DraftTooLong {

@@ -204,7 +204,7 @@ fn a_lane_count_that_does_not_fit_is_refused_with_its_numbers() {
             &common::fixture("tiny_qwen3_5_moe"),
             LoadOptions {
                 identity: "tiny".into(),
-                cpu: true,
+                backend: mrun_engine::tensor::Backend::Cpu,
                 fallback_device: Some(DeviceMemory {
                     physical: 16 * GIB,
                     recommended_working_set: 16 * GIB,

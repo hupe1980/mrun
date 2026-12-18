@@ -54,7 +54,7 @@ fn write_model(dir: &Path) {
     let mut tensors: Vec<(String, Array)> = Vec::new();
     let mut dense = |name: String, rows: i32, cols: i32, seed: &mut u64| {
         let data = noise(seed, (rows * cols) as usize, 0.3);
-        tensors.push((name, Array::from_f32(&data, &[rows, cols])));
+        tensors.push((name, Array::try_from_f32(&data, &[rows, cols]).unwrap()));
     };
     dense("model.embed_tokens.weight".into(), VOCAB, HIDDEN, &mut seed);
     dense("lm_head.weight".into(), VOCAB, HIDDEN, &mut seed);
@@ -93,7 +93,7 @@ fn write_model(dir: &Path) {
             .iter()
             .map(|x| 1.0 + x)
             .collect();
-        tensors.push((name, Array::from_f32(&data, &[n])));
+        tensors.push((name, Array::try_from_f32(&data, &[n]).unwrap()));
     };
     for i in 0..LAYERS {
         let p = format!("model.layers.{i}");
@@ -118,7 +118,7 @@ fn engine() -> (tempfile::TempDir, NuvecEngine) {
         dir.path(),
         LoadOptions {
             identity: "tiny".into(),
-            cpu: true,
+            backend: mrun_engine::tensor::Backend::Cpu,
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,

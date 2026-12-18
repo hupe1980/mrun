@@ -113,10 +113,12 @@
     z-index: 40;
   }
   .pop {
-    position: absolute;
+    position: fixed;
     z-index: 41;
-    bottom: calc(100% + 8px);
-    right: 0;
+    bottom: 72px;
+    right: 16px;
+    max-height: calc(100vh - 110px);
+    overflow-y: auto;
     width: min(400px, calc(100vw - 32px));
     border-radius: var(--r-lg);
     border: 0.5px solid var(--glass-edge);

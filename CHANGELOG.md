@@ -6,6 +6,29 @@ All notable changes to mrun are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-18
+
+### Added
+
+- Check a client launch from Agents or with `mrun launch CLIENT --check`. Use `--options` to compare local models and available context.
+- Chat keeps drafts and files with each conversation. Attach and review a local `SKILL.md` and check how much room remains for the reply before sending.
+- Inspect queue, prompt and generation timings in Now. Compare two recent requests with `mrun ps --compare A,B`.
+- Inspect public traces, freeze replay settings and compare plain and drafted sessions with `mrun bench inspect`, `capture` and `pair`.
+- Check a qualification plan offline and resume client trials from individual JSON records or consolidated JSONL.
+
+### Changed
+
+- Updated Nuvec from 0.16.0 to 0.21.0. CPU and Metal agree on subnormal bfloat16 casts. Local model execution supports CPU and Metal.
+- **Rust API** — Replace `LoadOptions.cpu` with `backend`. Handle fallible array uploads via `try_from_*`. `Engine::verify` returns a `Verification` with tokens, checks and batch width.
+- Launch checks the client executable before starting a server and rechecks the server before switching models.
+
+### Fixed
+
+- Preserve cached state after invalid writes and moves. Reject duplicate checkpoint tensors and enforce byte budgets for vision and draft models.
+- Scope request IDs to the serving instance. Ignore empty text and incomplete tool calls when timing first useful output.
+- Keep launch actions accessible on narrow screens and escape quoted model names in copied curl commands.
+- Poll server status without opening the pool credential store.
+
 ## [0.9.0] - 2026-11-28
 
 ### Added
@@ -247,7 +270,8 @@ The first release.
 - One release archive for macOS 15 and later, a Homebrew formula, and three crates on
   crates.io.
 
-[Unreleased]: https://github.com/hupe1980/mrun/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/hupe1980/mrun/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/hupe1980/mrun/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/hupe1980/mrun/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hupe1980/mrun/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hupe1980/mrun/compare/v0.6.0...v0.7.0

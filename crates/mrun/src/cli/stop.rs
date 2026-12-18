@@ -86,8 +86,8 @@ pub fn stop(port: u16) -> Result<Option<u32>, CliError> {
 
 /// Sends SIGTERM (the server finishes open requests and exits) and waits for the process to go;
 /// removes the pid file. `false` when the process exited before the signal.
-fn terminate(pid: u32, file: &std::path::Path) -> Result<bool, CliError> {
-    let sent = Command::new("kill")
+pub(super) fn terminate(pid: u32, file: &std::path::Path) -> Result<bool, CliError> {
+    let sent = Command::new("/bin/kill")
         .args(["-TERM", &pid.to_string()])
         .status()
         .is_ok_and(|status| status.success());
@@ -141,14 +141,14 @@ fn is_mrun_executable(name: &str) -> bool {
 /// reports none) the process is an mrun executable.
 fn is_our_server(pid: u32, port: u16) -> bool {
     match reported_pid(port) {
-        Some(reported) => reported == pid,
+        Some(reported) => reported == pid && is_mrun_process(pid),
         None => is_mrun_process(pid),
     }
 }
 
 /// `ps -p <pid> -o comm=`: the executable of a running process.
 fn process_name(pid: u32) -> Option<String> {
-    let output = Command::new("ps")
+    let output = Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "comm="])
         .output()
         .ok()?;

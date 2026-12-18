@@ -32,6 +32,9 @@ variables.
 | `mrun show <MODEL>` | Show a pulled model: family, architecture, quantization, license, identity, fit and its drafter |
 | `mrun rm <MODEL>` | Remove a pulled model from mrun's store |
 | `mrun verify <MODEL>` | Re-hash every file of a pulled model against its manifest |
+| `mrun serve --no-turn-diagnostics` | Skip per-request timing and verification bins. |
+| `mrun bench capture` | Freeze a session digest with `--public-trace FILE` and optional `--session N`, then add `--out FILE --expect DIGEST` to replay on a fresh local server. |
+| `mrun bench pair` | Compare `PLAIN DRAFTED --expect DIGEST` offline. Add `--json` to retain every turn and loss. [Instructions](@/docs/benchmarks.md#compare-a-session-with-and-without-drafting) |
 | `mrun bench` | Measure mrun and, with `--compare`, other local servers; see [Benchmarks](@/docs/benchmarks.md) |
 | `mrun cloud up\|down\|status\|logs\|gpus\|models\|login\|logout` | Opt-in: serve a model from a rented RunPod GPU behind the same local APIs; see [Remote GPU](@/docs/cloud.md) |
 | `mrun ui` | Open mrun's window and menu bar item; see [The mrun window](@/docs/ui.md) |
@@ -76,7 +79,7 @@ and `/exit` (or `/quit`, `/bye`) quits. Turns reuse the prefix cache.
 | `--queue <N>` | `MRUN_QUEUE` | 16 | Requests that may wait while every lane is busy. At least 1 |
 | `--queue-wait-s <S>` | `MRUN_QUEUE_WAIT_S` | 240 | Seconds a non-streaming request may wait; one whose estimated wait is longer is refused at once. Streaming requests never time out in the queue. At least 1 |
 | `--budget-gib <GIB>` | `MRUN_BUDGET_GIB` | Metal's recommended working set | A lower memory budget; a value above the automatic one is refused (see [Memory](@/docs/memory.md#tuning)) |
-| `--context <TOKENS>` | `MRUN_CONTEXT` | The most that fits | The budget this many tokens of context need, `64K` or `65536`; refused with E042 when it does not fit; not with `--budget-gib` ([Memory](@/docs/memory.md#context)) |
+| `--context <TOKENS>` | `MRUN_CONTEXT` | The most that fits | The budget this many tokens of context need, `64K` or `65536`; E041 if available memory is below the startup floor, E042 for a range or capacity violation. Cannot be combined with `--budget-gib` ([Memory](@/docs/memory.md#context)) |
 | `--lanes <N>` | `MRUN_LANES` | 2 when the context holds 32K tokens per lane, else 1 | Requests decoded at once, 1–4; refused with E042 when they do not fit. Always 1 in a pool |
 | `--pool-port <PORT>` | `MRUN_POOL_PORT` | 8486 | Port the other Macs of a pool reach this one at; listens only while a pool runs |
 | `--no-cache` | `MRUN_NO_CACHE` | off | Disable prefix reuse across requests |
@@ -101,22 +104,53 @@ mrun launch [OPTIONS] [CLIENT] [-- <CLIENT_ARGS>...]
 | --- | --- | --- |
 | `CLIENT` | The only one installed | `claude-code`, `codex` or `opencode` |
 | `--model <MODEL>` | The running server's, else this machine's default | Model to serve |
+| `--check` | off | Check a named client locally. Cannot be combined with `--dry-run`, `--yes` or client arguments. |
+| `--options` | off | With `--check`, estimate alternatives when the running local model has too little context. Omit `--model` and unset `MRUN_MODEL`. |
+| `--json` | off | With `--check`, print one versioned result to stdout. |
 | `--dry-run` | off | Print the environment and command instead of starting anything |
 | `-y, --yes` | off | Answer yes to confirmations (pulling the model, starting or restarting the server) |
 | `--port <PORT>` | 8484 (`MRUN_PORT`) | Port of the server |
 | `-- <ARGS>` | — | Arguments passed to the client |
 
+`mrun launch codex --check --json` exits 0 for `ready`, 1 for `blocked`, `action_required` or
+`unknown`, and 2 for incorrect usage. Schema 1 includes `client`, `model`, `destination`, `port`,
+`state`, `reason`, `action`, `required_tokens`, `context_tokens` and `provenance`. A missing
+token count is null. Use the state in scripts and display the action as text.
+
+For a verified shortfall, run `mrun launch opencode --check --options --json`.
+A review exits 0 when completed, 1 when unavailable and 2 for usage errors. The result
+includes `observed_tokens`, `required_tokens`, `deficit_tokens` and `options`. Each built-in
+alias has an installation state, preview flag, estimated maximum, optional configured cap,
+usable tokens and decision. Unknown values stay null. Forced DFlash requires a checkpoint
+check and returns unknown. A changed or incomplete installation needs verification.
+
+For an eligible installed alternative, repeat the ordinary check with the same client and
+port, for example `mrun launch opencode --check --model qwen3.5 --port 8484`. Even a fit
+may require replacing the current server. Both commands leave the server and settings alone.
+
 Without a server, `launch` asks once whether to pull the model (if needed) and start it. A
 loading server is waited for; a server with a different model than `--model` is offered a
-restart. A model whose context is below the client's minimum (65,536 tokens for Claude Code) is
-refused with E040 before anything is pulled or started. See [Clients](@/docs/clients.md).
+restart. A model whose context is below the client's minimum (65,536 tokens for Claude Code and OpenCode, 32,768 for Codex) is
+refused with E040. See [Clients](@/docs/clients.md).
+
+## Compare two recent turns
+
+Run `mrun ps` to find recent IDs. For example, `mrun ps --compare 41,42 --json` returns the
+two rows in that order. The `delta` fields are the second value minus the first, in integer
+microseconds or tokens. A missing measurement stays null. An incomplete pair has
+`complete: false` and `delta: null`. A stopped stream does not tell you who stopped it.
+
+Each invocation reads one local status snapshot. Request numbers can repeat after restart.
+Use two distinct positive IDs from the latest 20 finished requests, with timing enabled.
+A valid pair exits 0. Unavailable data exits 1. Invalid arguments, including `--watch`
+or `--sessions` with `--compare`, exit 2. Compare equal workloads before drawing conclusions.
 
 ## Other commands
 
 | Command | Flags |
 | --- | --- |
 | `mrun connect <CLIENT>` | `--write` writes the configuration (diff, confirmation, backup in `~/.mrun/backups/<client>/`, server check; not for `crush` and `zed`); `--restore` puts the newest backup back; `-y, --yes`; `--port <PORT>` (8484, `MRUN_PORT`). `--json` prints the client's state, the files changed (or that `--write` would change) and `blocks` (`path`, `note`, `text`) |
-| `mrun ps` | `--json` prints the status JSON; `--port`. `--sessions` prints the sessions of coding agents and chats with their rows and reuse (`--json`: `/mrun/sessions`). `-w, --watch` keeps polling: it redraws twice a second on a terminal and prints one JSON line per poll otherwise (or with `--json`); Ctrl-C ends it with exit 0 |
+| `mrun ps` | Shows the latest local turn, including queue, prefill, worker time to first token, first and last worker commits and server total. `--json` prints the status JSON; `--port`. `--sessions` prints the sessions of coding agents and chats with their rows and reuse (`--json`: `/mrun/sessions`). `-w, --watch` keeps polling: it redraws twice a second on a terminal and prints one JSON line per poll otherwise (or with `--json`); Ctrl-C ends it with exit 0 |
 | `mrun doctor` | `--port`; `--report` prints the findings with chip, memory, macOS and models as Markdown for an issue |
 | `mrun stop` | `--port`. Stops a generating server too: new requests are refused, running ones get 5 seconds, then are cancelled. Nothing running is a note, exit 0 |
 | `mrun logs` | `-f, --follow` keeps printing new lines; `-n, --lines <N>` lines from the end (50) |
@@ -183,7 +217,7 @@ error[E031]: model 'qwen3.7' not found
 | E034 | 3 | The architecture or quantization mode is not supported, or the chat template does not render the family's tool-call syntax |
 | E040 | 4 | The model does not fit this Mac's memory budget, no alias fits, or its context is below the client's minimum (names the budget needed) |
 | E041 | 4 | Other apps or VMs hold the memory the model needs right now; names the largest and a smaller model that fits ([Memory](@/docs/memory.md#other-apps-and-vms)) |
-| E042 | 4 | The requested `--context` does not fit the budget or the model; names the memory it needs and the largest context that fits |
+| E042 | 4 | The requested context falls outside the model range or capacity. If even the minimum cannot fit, choose a smaller model |
 | E043 | 3 | `--speculation dflash` without a pulled drafter that fits the model; `mrun pull <alias>` fetches it |
 | E050 | 6 | Network or download failure |
 | E051 | 6 | A gated model needs a Hugging Face token |

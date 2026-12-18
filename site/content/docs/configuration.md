@@ -62,7 +62,7 @@ reps = 5
 - **`serve --detach`** passes the values it resolved to the background server, which does not read
   the file again.
 
-Not settable: confirmations and one-shot actions (`yes`, `dry-run`, `write`, `restore`,
+Not settable: confirmations and one-shot actions (`yes`, `check`, `dry-run`, `write`, `restore`,
 `record`, `trace`, `out`, `follow`, `info`), output formats (`json`, `quiet`, `verbose`), remote mode
 (`serve --relay`: only `mrun cloud up` starts it), secrets (the RunPod key comes from
 `RUNPOD_API_KEY`, `.env` or the Keychain) and addresses (mrun binds to 127.0.0.1 only). Such keys get a warning

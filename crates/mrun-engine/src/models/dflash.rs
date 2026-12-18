@@ -250,6 +250,12 @@ impl DFlash {
         // Some exports keep the transformers prefix.
         weights.rename(|name| Some(name.strip_prefix("model.").unwrap_or(name).to_owned()));
         let mut bytes = 0u64;
+        let mut account = |size| {
+            bytes = bytes
+                .checked_add(size)
+                .ok_or_else(|| invalid("weights", "drafter byte count overflow"))?;
+            Ok::<_, LoadError>(())
+        };
         let mut linear = |weights: &mut Weights, name: &str, in_dims: i32| {
             let quantized = weights.contains(&format!("{name}.scales"));
             let layer = if quantized {
@@ -265,7 +271,9 @@ impl DFlash {
                 drop(weight);
                 Linear::Quantized { w, bias }
             };
-            bytes += linear_bytes(&layer);
+            let size =
+                linear_bytes(&layer).map_err(|e| invalid("weights", format!("{name}: {e}")))?;
+            account(size)?;
             Ok::<_, LoadError>(layer)
         };
         let taps = (c.target_layer_ids.len() as i32) * c.hidden;
@@ -307,7 +315,8 @@ impl DFlash {
         weights.retain(|name| !name.starts_with("embed_tokens.") && !name.starts_with("lm_head."));
         super::common::ensure_consumed(&weights)?;
         let norm_bytes = |n: &RmsNorm| n.weight.size() as u64 * n.weight.dtype().size();
-        bytes += norm_bytes(&hidden_norm) + norm_bytes(&norm);
+        account(norm_bytes(&hidden_norm))?;
+        account(norm_bytes(&norm))?;
         for l in &layers {
             for n in [
                 &l.q_norm,
@@ -315,7 +324,7 @@ impl DFlash {
                 &l.input_layernorm,
                 &l.post_attention_layernorm,
             ] {
-                bytes += norm_bytes(n);
+                account(norm_bytes(n))?;
             }
         }
         Ok(Self {
@@ -422,7 +431,7 @@ impl DFlash {
         let b = n as i32 + 1;
         let mut ids = vec![c.mask_token; n + 1];
         ids[0] = anchor;
-        let mut x = model.embed(&Array::from_u32(&ids, &[1, b]))?;
+        let mut x = model.embed(&Array::try_from_u32(&ids, &[1, b])?)?;
         let scale = (c.head_dim as f32).powf(-0.5);
         for (l, layer) in self.layers.iter().enumerate() {
             let h = layer.input_layernorm.forward(&x)?;
@@ -438,7 +447,7 @@ impl DFlash {
             let keys = tensor::concatenate(&[&ck, &k], 2)?;
             let values = tensor::concatenate(&[&cv, &v], 2)?;
             let q = tensor::astype(&q, Dtype::Bfloat16)?;
-            let o = match block_mask(c.windows[l], c.causal[l], first, context, at, b as u32) {
+            let o = match block_mask(c.windows[l], c.causal[l], first, context, at, b as u32)? {
                 Some(mask) => {
                     fast::scaled_dot_product_attention_masked(&q, &keys, &values, scale, &mask)?
                 }
@@ -469,12 +478,15 @@ impl DFlash {
     }
 }
 
-fn linear_bytes(layer: &Linear) -> u64 {
+fn linear_bytes(layer: &Linear) -> tensor::Result<u64> {
     let size = |a: &Array| a.size() as u64 * a.dtype().size();
-    match layer {
-        Linear::Dense { weight, bias } => size(weight) + bias.as_ref().map_or(0, size),
-        Linear::Quantized { w, bias } => w.bytes() + bias.as_ref().map_or(0, size),
-    }
+    let (weight, bias) = match layer {
+        Linear::Dense { weight, bias } => (size(weight), bias),
+        Linear::Quantized { w, bias } => (w.bytes()?, bias),
+    };
+    weight
+        .checked_add(bias.as_ref().map_or(0, size))
+        .ok_or_else(|| tensor::Error("linear byte count overflow".into()))
 }
 
 /// The mask of a block of `b` rows at `at` over `context` context positions from `first`, then
@@ -487,11 +499,11 @@ fn block_mask(
     context: u32,
     at: u32,
     b: u32,
-) -> Option<Array> {
+) -> tensor::Result<Option<Array>> {
     let in_window = |row: u32, pos: u32| window.is_none_or(|w| at + row - pos < w);
     let all = !causal && (0..b).all(|row| in_window(row, first));
     if all {
-        return None;
+        return Ok(None);
     }
     let keys = context + b;
     let mut mask = Vec::with_capacity((b * keys) as usize);
@@ -504,7 +516,7 @@ fn block_mask(
             });
         }
     }
-    Some(Array::from_bool(&mask, &[b as i32, keys as i32]))
+    Array::try_from_bool(&mask, &[b as i32, keys as i32]).map(Some)
 }
 
 /// One lane's (or segment's) drafter context: per layer the K/V `[1, kv_heads, cap, head_dim]` of
@@ -753,7 +765,7 @@ mod tests {
                     .flat_map(|_| (at..at + n).flat_map(|p| std::iter::repeat_n(p as f32, 4)))
                     .collect();
                 // f32: bf16 cannot hold every position (257 rounds to 256).
-                let a = Array::from_f32(&data, &[1, 2, n as i32, 4]);
+                let a = Array::try_from_f32(&data, &[1, 2, n as i32, 4]).unwrap();
                 (a.clone(), a)
             })
             .collect()
@@ -820,9 +832,9 @@ mod tests {
     fn masks_follow_the_window_and_the_block() {
         tensor::use_device(tensor::Device::Cpu);
         // Full attention, not causal: no mask.
-        assert!(block_mask(None, false, 0, 5, 5, 3).is_none());
+        assert!(block_mask(None, false, 0, 5, 5, 3).unwrap().is_none());
         // Sliding window 4 over context positions 0..5, block at 5..8, causal.
-        let mask = block_mask(Some(4), true, 0, 5, 5, 3).unwrap();
+        let mask = block_mask(Some(4), true, 0, 5, 5, 3).unwrap().unwrap();
         let m: Vec<f32> = tensor::astype(&mask, Dtype::Float32)
             .unwrap()
             .to_vec_f32()

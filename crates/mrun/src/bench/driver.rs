@@ -376,8 +376,18 @@ impl Reader {
         }
     }
 
+    fn actionable(call: &(String, String)) -> bool {
+        !call.0.trim().is_empty()
+            && serde_json::from_str::<Value>(&call.1).is_ok_and(|v| v.is_object())
+    }
+
     fn close_chat_call(&mut self, at: f64) {
-        if self.open_call.take().is_some() {
+        if self
+            .open_call
+            .take()
+            .and_then(|i| self.calls.get(&i))
+            .is_some_and(Self::actionable)
+        {
             self.useful(at);
         }
     }
@@ -454,7 +464,9 @@ impl Reader {
                 self.content(at);
                 let delta = &v["delta"];
                 match delta["type"].as_str() {
-                    Some("text_delta") => self.useful(at),
+                    Some("text_delta") if delta["text"].as_str().is_some_and(|s| !s.is_empty()) => {
+                        self.useful(at)
+                    }
                     Some("input_json_delta") => {
                         if let Some((_, args)) = &mut self.block_call {
                             args.push_str(delta["partial_json"].as_str().unwrap_or_default());
@@ -465,8 +477,10 @@ impl Reader {
             }
             "content_block_stop" => {
                 if let Some(call) = self.block_call.take() {
+                    if Self::actionable(&call) {
+                        self.useful(at);
+                    }
                     self.out.tool_calls.push(call);
-                    self.useful(at);
                 }
             }
             "message_delta" => {
@@ -486,7 +500,7 @@ impl Reader {
 
     fn responses(&mut self, name: &str, v: &Value, at: f64) -> Result<(), String> {
         match name {
-            "response.output_text.delta" => {
+            "response.output_text.delta" if v["delta"].as_str().is_some_and(|s| !s.is_empty()) => {
                 self.content(at);
                 self.useful(at);
             }
@@ -497,7 +511,9 @@ impl Reader {
                     item["name"].as_str().unwrap_or_default().into(),
                     item["arguments"].as_str().unwrap_or_default().into(),
                 ));
-                self.useful(at);
+                if self.out.tool_calls.last().is_some_and(Self::actionable) {
+                    self.useful(at);
+                }
             }
             "response.completed" | "response.incomplete" => {
                 let r = &v["response"];
@@ -523,8 +539,7 @@ impl Reader {
         Ok(())
     }
 
-    fn finish(mut self, at: f64) -> Outcome {
-        self.close_chat_call(at);
+    fn finish(mut self, _at: f64) -> Outcome {
         let calls = std::mem::take(&mut self.calls);
         self.out.tool_calls.extend(calls.into_values());
         self.out
@@ -705,6 +720,26 @@ mod tests {
     }
 
     #[test]
+    fn empty_deltas_and_incomplete_calls_are_not_useful() {
+        for (api, frame) in [
+            (
+                ApiKind::Messages,
+                "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}\n\n",
+            ),
+            (
+                ApiKind::Responses,
+                "event: response.output_text.delta\ndata: {\"delta\":\"\"}\n\n",
+            ),
+            (
+                ApiKind::Chat,
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            ),
+        ] {
+            assert_eq!(read(api, &[frame]).tfut_ms, None);
+        }
+    }
+
+    #[test]
     fn messages_and_responses_tool_calls() {
         let out = read(
             ApiKind::Messages,
@@ -733,7 +768,7 @@ mod tests {
                 "event: response.incomplete\ndata: {\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":1},\"output_tokens\":4}}}\n\n",
             ],
         );
-        assert_eq!((out.ttft_ms, out.tfut_ms), (Some(20.0), Some(30.0)));
+        assert_eq!((out.ttft_ms, out.tfut_ms), (Some(20.0), None));
         assert_eq!(out.finish, Finish::Length);
         assert_eq!(out.prompt_tokens, Some(9));
     }

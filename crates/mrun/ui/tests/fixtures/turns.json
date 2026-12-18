@@ -1,0 +1,7 @@
+[
+  {"case":"text","stop":"end","timing":{"queue_us":21,"prefill_us":1200,"worker_ttft_us":3550,"first_commit_us":3650,"last_commit_us":5200,"committed_tokens":3,"total_us":6300,"client_useful_us":null},"display":["21 µs","1 ms","3 ms","Unavailable"],"total":"6 ms"},
+  {"case":"tool only","stop":"end","timing":{"queue_us":0,"prefill_us":8100,"worker_ttft_us":11400,"first_commit_us":12000,"last_commit_us":28700,"committed_tokens":16,"total_us":30000,"client_useful_us":null},"display":["0 ms","8 ms","11 ms","Unavailable"],"total":"30 ms"},
+  {"case":"reasoning only","stop":"end","timing":{"queue_us":900,"prefill_us":1103,"worker_ttft_us":12345,"first_commit_us":13000,"last_commit_us":16400,"committed_tokens":7,"total_us":18200,"client_useful_us":null},"display":["900 µs","1 ms","12 ms","Unavailable"],"total":"18 ms"},
+  {"case":"cancelled","stop":"stopped","timing":{"queue_us":2,"prefill_us":null,"worker_ttft_us":null,"first_commit_us":null,"last_commit_us":null,"committed_tokens":0,"total_us":584,"client_useful_us":null},"display":["2 µs","Unavailable","Unavailable","Unavailable"],"total":"584 µs"},
+  {"case":"disconnected","stop":"stopped","timing":{"queue_us":5678,"prefill_us":null,"worker_ttft_us":null,"first_commit_us":null,"last_commit_us":null,"committed_tokens":null,"total_us":9301,"client_useful_us":null},"display":["5 ms","Unavailable","Unavailable","Unavailable"],"total":"9 ms"}
+]

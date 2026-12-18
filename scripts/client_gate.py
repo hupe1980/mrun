@@ -4,6 +4,7 @@
 Exploratory runs launch a real client in a temporary copy of each public fixture, grade its
 terminal result and edit, and write a private journal. Use --identity before freezing a
 manifest. Use --manifest, --cell and --observations to collect and resume typed local trials.
+Add --status to check frozen progress offline before starting a server.
 
 A frozen trial requires a dedicated local server at the selected port. It verifies model,
 binary and fixture identity and checks per-API request outcomes. On macOS a preflight refuses
@@ -261,65 +262,96 @@ def collect(args):
     cell = cells.get(args.cell)
     if not cell or cell["kind"] != "client" or cell["scope"] not in ("preview", "physical"):
         raise ValueError("select a physical or preview client cell")
+    issues = qualify.plan_issues(cell, manifest.get("target_scope", "physical"),
+                                set(manifest.get("change_axes", [])))
+    if issues:
+        raise ValueError("review the selected cell with qualify.py preflight (" +
+                         ", ".join(sorted(issues)) + ")")
     client = cell["identity"]["client"]
     tasks = cell["tasks"]
+    expected = cell["identity"]
+    directory = args.observations
+    evidence = qualify.observations(directory) if os.path.lexists(directory) else ()
+    report = qualify.classify(manifest, evidence)
+    row = next(r for r in report["cells"] if r["id"] == cell["id"])
+    if row["status"] == "incomparable":
+        raise ValueError("incomparable evidence (" + ", ".join(row["reasons"]) + ")")
+
+    missing = {(item["trial"], item["task"]) for item in row["missing"]}
+    queue = [(trial, index, task) for trial in range(1, cell["trials"] + 1)
+             for index, task in enumerate(tasks, 1) if (trial, task) in missing]
+    failed = row["completed"] - row["metrics"]["successes"]
+    upcoming = dict(trial=queue[0][0], task_index=queue[0][1]) if queue else None
+    offline = getattr(args, "status", False)
+    if offline and args.json:
+        print(json.dumps(dict(schema_version=1, cell=cell["id"], expected=row["expected"],
+                              completed=row["completed"], failed=failed, remaining=len(queue),
+                              next=upcoming), sort_keys=True))
+        return 0
+    hint = f"next round {queue[0][0]}, task {queue[0][1]}" if queue else "complete"
+    summary = (f"{cell['id']}  {row['completed']}/{row['expected']} completed, "
+               f"{failed} failed, {len(queue)} remaining, {hint}")
+    if offline:
+        print(summary)
+        return 0
+    model = (cell.get("environment", {}) | expected).get("model")
+    if model and args.model and args.model != model:
+        raise ValueError("--model differs from the frozen model ID")
+    if not queue:
+        print(summary)
+        return int(bool(failed))
+
     available = {p.name for p in TASKS.iterdir() if p.is_dir()}
     if any(t not in available for t in tasks):
         raise ValueError("manifest tasks must use exact fixture directory names")
-    expected = cell["identity"]
+    mid = report["manifest_id"]
+    pending = [(trial, task, directory / (qualify.digest([mid, cell["id"], task, trial]) + ".json"))
+               for trial, _, task in queue]
+    if any(os.path.lexists(path) for _, _, path in pending):
+        raise ValueError("pending output already occupied, preserve imported evidence as JSONL")
 
-    def verify():
+    def verify(model):
         seen = observed_identity(args.port, client, tasks, args.timeout)
-        if any(seen.get(k) != v for k, v in expected.items()):
-            raise ValueError("live identity differs from the frozen cell; use --identity to inspect")
-        if args.model and args.model != seen["model"]:
-            raise ValueError("--model differs from the dedicated server's model ID; omit it to use the frozen cell")
-        return seen
+        model = model or seen["model"]
+        if args.model and args.model != model:
+            raise ValueError("--model differs from the dedicated server model ID")
+        if seen.get("model") != model or any(seen.get(k) != v for k, v in expected.items()):
+            raise ValueError("live identity differs from the frozen cell, use --identity to inspect")
+        return model
 
-    observed = verify()
-    model = observed["model"]
-    seen = {k: observed[k] for k in expected}
-    args.observations.mkdir(parents=True, exist_ok=True)
-    mid = qualify.digest(manifest)
-    logdir = pathlib.Path(tempfile.mkdtemp(prefix="gate-logs-"))
-    print(f"Private client logs: {logdir}", flush=True)
-    failed = False
-    collected = 0
-    for trial in range(1, cell["trials"] + 1):
-        for task in tasks:
-            record = dict(schema_version=1, manifest_id=mid, cell_id=cell["id"], task=task,
-                          trial=trial, identity=seen, metrics={})
-            path = args.observations / (qualify.digest([mid, cell["id"], task, trial]) + ".json")
-            if path.exists():
-                existing = qualify.parse(qualify.read_file(path))
-                outcome = existing.pop("outcome", None)
-                if existing != record or outcome not in qualify.CLIENT_OUTCOMES:
-                    raise ValueError("existing observation conflicts with this trial")
-            else:
-                if args.limit is not None and collected >= args.limit:
-                    print("Trial limit reached. Reuse this manifest to resume.", flush=True)
-                    return int(failed)
-                preflight(model, args.port)
-                verify()
-                pid = server_status(args.port).get("pid")
-                row = run_one(client, task, model, args.port, args.timeout, logdir, frozen=True)
-                verify()
-                if not pid or server_status(args.port).get("pid") != pid:
-                    raise ValueError("server restarted during the trial")
-                outcome = row["outcome"]
-                # A same-filesystem hard link publishes a completed file without replacing a peer's result.
-                with tempfile.NamedTemporaryFile(dir=args.observations.parent, delete=False) as temp:
-                    temp_path = pathlib.Path(temp.name)
-                    try:
-                        temp.write(qualify.canonical(dict(record, outcome=outcome)))
-                        temp.flush()
-                        os.link(temp_path, path)
-                        collected += 1
-                    finally:
-                        temp_path.unlink(missing_ok=True)
-            print(f"{client}  {task}  {trial}/{cell['trials']}  {outcome}", flush=True)
-            failed |= outcome != "pass"
-    return int(failed)
+    keep_awake()
+    print(summary, flush=True)
+    logdir = None
+    for trial, task, path in pending[:args.limit]:
+        model = verify(model)
+        preflight(model, args.port)
+        if logdir is None:
+            directory.mkdir(parents=True, exist_ok=True)
+            logdir = pathlib.Path(tempfile.mkdtemp(prefix="gate-logs-"))
+            print(f"Private client logs: {logdir}", flush=True)
+        pid = server_status(args.port).get("pid")
+        if type(pid) is not int or pid < 1:
+            raise ValueError("dedicated server unavailable before trial")
+        outcome = run_one(client, task, model, args.port, args.timeout, logdir, frozen=True)["outcome"]
+        verify(model)
+        if server_status(args.port).get("pid") != pid:
+            raise ValueError("server restarted during the trial")
+        record = dict(schema_version=1, manifest_id=mid, cell_id=cell["id"], task=task,
+                      trial=trial, identity=expected, metrics={}, outcome=outcome)
+        # Publish only complete records and never replace a peer's result.
+        with tempfile.NamedTemporaryFile(dir=directory.parent, delete=False) as temp:
+            temp_path = pathlib.Path(temp.name)
+            try:
+                temp.write(qualify.canonical(record))
+                temp.flush()
+                os.link(temp_path, path)
+            finally:
+                temp_path.unlink(missing_ok=True)
+        print(f"{client}  {task}  {trial}/{cell['trials']}  {outcome}", flush=True)
+        failed += outcome != "pass"
+    if args.limit and args.limit < len(queue):
+        print("Trial limit reached. Reuse this manifest to resume.", flush=True)
+    return int(bool(failed))
 
 
 def end_group(process):
@@ -417,14 +449,27 @@ def run_copy(client, task, model, port, timeout, logdir, frozen, fixture, pristi
             "log": str(log), "stalled_requests": stalled}
 
 
+def keep_awake():
+    # Keep the Mac awake for the whole gate (an overnight sleep broke a 90-run gate).
+    if sys.platform == "darwin" and not os.environ.get("CLIENT_GATE_AWAKE"):
+        os.environ["CLIENT_GATE_AWAKE"] = "1"
+        os.execvp("caffeinate", ["caffeinate", "-dimsu", sys.executable, *sys.argv])
+
+
 def main():
-    ap = argparse.ArgumentParser()
+    class GateParser(argparse.ArgumentParser):
+        def error(self, message):
+            if "--status" in sys.argv and not message.startswith(("--status ", "cannot review ")):
+                message = "invalid status arguments, see --help"
+            super().error(message)
+
+    ap = GateParser(allow_abbrev=False)
     ap.add_argument("--model", help="exploratory default: qwen3.6; frozen cells use the loaded model ID")
     ap.add_argument("--clients", default="claude-code,codex,opencode")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--tasks", default="")
     ap.add_argument("--timeout", type=int, default=600)
-    ap.add_argument("--port", type=int, default=int(os.environ.get("MRUN_PORT", 8484)))
+    ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("benchmark-results/client-gate.jsonl"),
                     help="private exploratory trial journal (default: benchmark-results/client-gate.jsonl)")
     ap.add_argument("--manifest", type=pathlib.Path, help="frozen qualification manifest")
@@ -433,7 +478,22 @@ def main():
     ap.add_argument("--limit", type=int, help="maximum new trials to collect from this cell on this invocation")
     ap.add_argument("--identity", action="store_true", help="inspect a running local server and one client before freezing a manifest")
     ap.add_argument("--self-test", action="store_true", help="check the Wilson bound and exit")
+    ap.add_argument("--status", action="store_true", help="inspect frozen trial progress offline")
+    ap.add_argument("--json", action="store_true", help="emit --status as versioned JSON")
     a = ap.parse_args()
+    if a.json and not a.status:
+        ap.error("--json requires --status")
+    if a.status:
+        if not all((a.manifest, a.cell, a.observations)):
+            ap.error("--status requires --manifest, --cell and --observations")
+        if (a.identity or a.self_test or a.limit is not None or a.tasks or a.model
+                or a.port is not None or a.out != ap.get_default("out") or a.timeout != ap.get_default("timeout")
+                or a.clients != ap.get_default("clients") or a.runs != ap.get_default("runs")):
+            ap.error("--status takes only frozen inputs and optional --json")
+        try:
+            return collect(a)
+        except (OSError, ValueError, RecursionError):
+            ap.error("cannot review frozen inputs, check the manifest, cell and observations")
     if a.self_test:
         # 002 SC-001: 30/30 → 0.886, 29/30 → 0.833 meet the 0.8 bound; 28/30 → 0.787 does not.
         for k, want, meets in ((30, 0.886, True), (29, 0.833, True), (28, 0.787, False)):
@@ -449,10 +509,21 @@ def main():
         assert top_users(rss, 2) == "com.apple.Virtualization.VirtualMachine 32.3 GiB, rust-analyzer 4.3 GiB"
         print("preflight ok")
         return 0
+    if a.port is None:
+        try:
+            a.port = int(os.environ.get("MRUN_PORT", 8484))
+        except ValueError:
+            ap.error("MRUN_PORT must be an integer")
     if a.runs <= 0 or a.timeout <= 0 or not 0 < a.port <= 65535:
         ap.error("runs and timeout must be positive, port must be between 1 and 65535")
     if a.limit is not None and (a.limit < 1 or not a.manifest):
         ap.error("--limit requires a manifest and a positive trial count")
+    if any((a.manifest, a.cell, a.observations)):
+        if not all((a.manifest, a.cell, a.observations)):
+            ap.error("provide --manifest, --cell and --observations together")
+        if a.identity or a.tasks or a.clients != ap.get_default("clients") or a.runs != ap.get_default("runs"):
+            ap.error("the manifest supplies clients, tasks and trials")
+        return collect(a)
     clients = a.clients.split(",")
     if set(clients) - set(APIS) or len(set(clients)) != len(clients):
         ap.error("select unique clients from " + ", ".join(APIS))
@@ -470,16 +541,7 @@ def main():
             ap.error("--identity takes one --clients value and no collection options")
         print(json.dumps(observed_identity(a.port, clients[0], tasks, a.timeout), indent=2, sort_keys=True))
         return 0
-    # Keep the Mac awake for the whole gate (an overnight sleep broke a 90-run gate).
-    if sys.platform == "darwin" and not os.environ.get("CLIENT_GATE_AWAKE"):
-        os.environ["CLIENT_GATE_AWAKE"] = "1"
-        os.execvp("caffeinate", ["caffeinate", "-dimsu", sys.executable, *sys.argv])
-    if any((a.manifest, a.cell, a.observations)):
-        if not all((a.manifest, a.cell, a.observations)):
-            ap.error("provide --manifest, --cell and --observations together")
-        if a.tasks or a.clients != ap.get_default("clients") or a.runs != ap.get_default("runs"):
-            ap.error("the manifest supplies clients, tasks and trials")
-        return collect(a)
+    keep_awake()
     a.model = a.model or "qwen3.6"
 
     logdir = pathlib.Path(tempfile.mkdtemp(prefix="gate-logs-"))

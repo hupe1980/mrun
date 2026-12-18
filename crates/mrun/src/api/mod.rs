@@ -43,6 +43,8 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/models/{id}", get(status::model))
         .route("/metrics", get(metrics::metrics))
         .route("/mrun/status", get(status::status))
+        .route("/mrun/prompt-fit", post(messages::prompt_fit))
+        .route("/mrun/launch", get(status::launch))
         .route("/mrun/cache/clear", post(status::clear_cache))
         .route("/mrun/sessions", get(sessions::sessions))
         .route("/mrun/pool", get(crate::pool::routes::status))
