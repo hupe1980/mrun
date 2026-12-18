@@ -59,17 +59,23 @@ After `mrun cloud up`, `launch` and `connect` use the remote model's id and cont
 
 ## Client gate
 
-**mrun 0.9.0 on Qwen3.6-35B-A3B 4-bit.** On 28 November 2026, each client ran ten coding tasks three times on a 48 GB M4 Pro. The server used one lane, a 29 GiB budget and speculation off. Passing a trial requires a correct edit, a successful client exit and a completed request on the expected API.
+**Qwen3.6-35B-A3B 4-bit passed all three client gates.** Each client ran ten coding
+tasks three times using `mrun launch` on a 48 GB M4 Pro with one lane, a 29 GiB
+budget and speculation off. The [0.10.0 candidate](https://github.com/hupe1980/mrun/commit/fe204bfe14dab2c0f72c2a7ad426354f0cfd05c3)
+was tested on 18 December 2026.
 
 | Client | Passed | Wilson 95% interval |
 | --- | ---: | ---: |
-| Claude Code 2.1.311 | 30/30 | 0.886–1.000 |
+| Claude Code 2.1.332 | 29/30 | 0.833–0.994 |
 | Codex 0.163.0 | 30/30 | 0.886–1.000 |
-| OpenCode 2.3.0 | 30/30 | 0.886–1.000 |
+| OpenCode 2.5.1 | 30/30 | 0.886–1.000 |
 
-A lower bound of 0.8 qualifies a client. [Manifest](../../qualification/2026-11-28/clients/manifest.json) · [Trial records](../../qualification/2026-11-28/clients/observations/trials.jsonl) · [Reproduction instructions](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#client-gate)
+A pass requires a correct edit, a clean client exit and a completed request on the
+expected API. The independent grader rejected one Claude Code test-writing attempt.
+Each client needs a lower bound of at least 0.8. These results cover the default
+model only. **qwen3.5 remains a preview.**
 
-**qwen3.5 preview.** With nuvec 0.16.0, each client passed one median-fix trial on the smaller model (1/30 per client). [Preview manifest](../../qualification/2026-11-27/clients/manifest.json) · [Preview trials](../../qualification/2026-11-27/clients/observations/trials.jsonl)
+[Manifest](../../qualification/2026-12-18/clients/manifest.json) · [Trial records](../../qualification/2026-12-18/clients/observations/trials.jsonl) · [Reproduction instructions](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#client-gate)
 
 ## Claude Code
 

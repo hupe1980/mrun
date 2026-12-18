@@ -16,6 +16,10 @@ All notable changes to mrun are documented here. The format follows
 - Inspect public traces, freeze replay settings and compare plain and drafted sessions with `mrun bench inspect`, `capture` and `pair`.
 - Check a qualification plan offline and resume client trials from individual JSON records or consolidated JSONL.
 
+### Verified
+
+- On Qwen3.6-35B-A3B 4-bit, Claude Code passed 29/30 local editing trials, Codex 30/30 and OpenCode 30/30. One Claude Code test-writing attempt failed the independent grader.
+
 ### Changed
 
 - Updated Nuvec from 0.16.0 to 0.21.0. CPU and Metal agree on subnormal bfloat16 casts. Local model execution supports CPU and Metal.
