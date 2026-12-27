@@ -105,11 +105,20 @@ jobs:
         run: cargo package --locked --workspace --no-default-features
 
   macos:
-    name: macOS (clippy, build)
+    name: macOS (${{ matrix.check }})
     # The engine on nuvec. Hosted runners have no reliable Metal GPU: build and lint only;
-    # the GPU suites run on Apple hardware (CONTRIBUTING.md).
+    # the GPU suites run on Apple hardware (CONTRIBUTING.md). The two share little build
+    # output, so each has its own runner and time limit.
     runs-on: macos-15
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: clippy
+            command: cargo clippy --locked --workspace --all-targets -- -D warnings
+          - check: build
+            command: cargo build --locked --workspace --all-targets
     env:
       # A build without the Metal toolchain would compile the kernels at start instead.
       NUVEC_REQUIRE_METALLIB: "1"
@@ -117,10 +126,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Build
-        run: cargo build --locked --workspace --all-targets
+      - name: Run ${{ matrix.check }}
+        run: ${{ matrix.command }}
 
   macos-release:
     name: macOS (release build)
