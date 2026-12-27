@@ -1,4 +1,4 @@
-// `npm run shots` (019 FR-018): every place, light and dark, against fixed stub data, written to
+// `npm run shots`: every place, light and dark, against fixed stub data, written to
 // shots/. No model, no server, no network beyond loopback: the built page is served with stub
 // host routes, and a locally installed Chrome renders it (puppeteer-core never downloads one).
 
@@ -41,11 +41,13 @@ function json(res, body) {
   res.end(JSON.stringify(body));
 }
 
-// The second half of the run shows a rented GPU serving (024).
+// The second half of the run shows a rented GPU serving.
 let remote = false;
-// Session replay (025): the 140-request session, none, or 2,000 requests (SC-002 timing).
+// Session replay: the 140-request session, none, or 2,000 requests (timing).
 let replay = "session";
-// Mac pool (026): which pool state the stub serves.
+// Whether the served model reads images.
+let sees = true;
+// Mac pool: which pool state the stub serves.
 let poolMode = "empty";
 
 const server = createServer(async (req, res) => {
@@ -54,8 +56,8 @@ const server = createServer(async (req, res) => {
   if (path === "/app/state") return json(res, data.appState);
   if (path === "/mrun/status") {
     if (remote) return json(res, data.podStatus);
-    // The pool serving (026): Now shows it compactly.
-    if (poolMode === "serving") return json(res, { ...data.status, pool: { ...data.poolView("serving").pool, queue: { running: null, waiting: [{ member: "anna000000000000", waiting: 1 }] } } });
+    // The pool serving: Now shows it compactly.
+    if (poolMode === "serving") return json(res, { ...data.status, pool: { ...data.poolView("serving").pool, queue: { running: null, waiting: [{ member: "5e90d3b7a1c2486f", waiting: 1 }] } } });
     return json(res, data.status);
   }
   if (path === "/mrun/sessions") {
@@ -80,11 +82,15 @@ const server = createServer(async (req, res) => {
   if (path === "/app/agents") return json(res, data.agents);
   if (path === "/app/chats") return json(res, []);
   if (path === "/app/config") return json(res, data.configView);
-  if (path.startsWith("/v1/models/")) return json(res, data.modelInfo);
+  if (path.startsWith("/v1/models/")) return json(res, sees ? data.modelInfo : { ...data.modelInfo, input_modalities: ["text"] });
   if (path === "/app/plan") return json(res, data.plan);
   if (path === "/app/apps") return json(res, data.apps);
   if (path === "/app/mcp") return json(res, data.mcpList);
-  if (path === "/app/mcp/call") return json(res, data.testRun);
+  if (path === "/app/mcp/call") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    return json(res, JSON.parse(body).server === "browser" ? data.screenshot : data.testRun);
+  }
   if (path === "/v1/messages/count_tokens") {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -96,7 +102,7 @@ const server = createServer(async (req, res) => {
     for await (const chunk of req) body += chunk;
     const last = JSON.parse(body).messages.at(-1)?.content ?? "";
     res.writeHead(200, { "content-type": "text/event-stream" });
-    const frames = typeof last === "string" && last.includes("tests") ? data.toolUse() : last.includes("think") ? data.thinking() : data.reply();
+    const frames = typeof last === "string" && last.includes("tests") ? data.toolUse() : typeof last === "string" && last.includes("page look") ? data.screenshotUse() : last.includes("think") ? data.thinking() : data.reply();
     // Paced like a real stream, so times and rates read as they would.
     for (const f of frames) {
       res.write(f);
@@ -140,6 +146,8 @@ try {
     await simulate(browser, base, token, root);
   } else for (const scheme of ["light", "dark"]) {
     const page = await browser.newPage();
+    // The pictures show a Mac, whatever machine takes them.
+    await page.evaluateOnNewDocument(() => Object.defineProperty(navigator, "platform", { value: "MacIntel" }));
     await page.setViewport({ width: 1100, height: 720, deviceScaleFactor: 2 });
     await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: scheme }]);
     const errors = [];
@@ -185,7 +193,7 @@ try {
     await pause(1500);
     await shot("3-chat-thinking");
     await page.click("button[aria-label='Stop (Esc)']");
-    // Tools (028): the picker, then a call waiting for Allow.
+    // Tools: the picker, then a call waiting for Allow.
     await page.keyboard.down("Meta");
     await page.keyboard.press("n");
     await page.keyboard.up("Meta");
@@ -199,6 +207,40 @@ try {
     await shot("4c-chat-tool-call");
     await page.keyboard.press("Enter");
     await page.waitForSelector(".card.failed", { timeout: 10000 });
+    const replied = () => page.waitForFunction(() => document.querySelectorAll(".assistant .stats").length === 2, { timeout: 15000 });
+    const fresh = async () => {
+      await page.keyboard.down("Meta");
+      await page.keyboard.press("n");
+      await page.keyboard.up("Meta");
+    };
+    // A screenshot a tool returns: on its card, then large with the result's text, then for a
+    // model that reads no images.
+    const screenshot = async (name) => {
+      await fresh();
+      await page.click("button[aria-label^=Tools]");
+      await page.waitForSelector("[aria-label='Tools for this chat'] input[role=switch]", { timeout: 5000 });
+      await page.evaluate(() => document.querySelectorAll("[aria-label='Tools for this chat'] input[role=switch]")[2].click());
+      await page.keyboard.press("Escape");
+      await ask("How does the page look?");
+      await page.waitForSelector(".card.asking", { timeout: 10000 });
+      await page.keyboard.press("Enter");
+      await page.waitForSelector(".card.done .images img", { timeout: 10000 });
+      await replied();
+      await page.evaluate(() => document.querySelector(".card")?.scrollIntoView({ block: "start" }));
+      await audit(".card");
+      await shot(name);
+    };
+    await replied();
+    await screenshot("4d-chat-tool-image");
+    await page.click(".card .line");
+    await page.evaluate(() => document.querySelector(".card")?.scrollIntoView({ block: "start" }));
+    await shot("4e-chat-tool-image-open");
+    for (sees of [false, true]) {
+      await page.reload({ waitUntil: "networkidle0" });
+      await page.addScriptTag({ path: join(root, "node_modules/axe-core/axe.min.js") });
+      await go("Chat");
+      if (!sees) await screenshot("4f-chat-tool-image-unread");
+    }
     await (await page.$("input[type=file][multiple]")).uploadFile(attach);
     await page.waitForSelector(".attachments .chip", { timeout: 5000 });
     await page.type("textarea[aria-label=Message]", "Why does this panic on empty input?");
@@ -260,7 +302,7 @@ try {
     await pause(1200);
     await shot("15-sessions-empty");
     if (scheme === "light") {
-      // SC-002: 2,000 requests render and scroll without stutter.
+      // 2,000 requests render and scroll without stutter.
       replay = "big";
       await go("Now");
       const started = Date.now();
@@ -283,7 +325,7 @@ try {
       console.log(`2,000 requests: shown in ${shown} ms, 95th percentile frame while scrolling ${frames.toFixed(1)} ms`);
     }
     replay = "session";
-    // Mac pool (026).
+    // Mac pool.
     poolMode = "empty";
     await go("Pool");
     await pause(1200);

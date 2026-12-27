@@ -1,14 +1,17 @@
 //! `mrun connect <client>`: prints the persistent configuration for a client and where it goes,
 //! with the running server's values (without a server: this machine's defaults). With `--write`
-//! it applies it (D055): plan → diff → backup (`MRUN_HOME/backup/<client>/<stamp>/`) → atomic
-//! write → verify (`/health` and `/v1/models`); `--restore` puts the last backup back. `--json`
-//! prints the client's state (018 agent entry) with the files `--write` would change, or with
+//! it applies it: plan → diff → backup (`MRUN_HOME/backup/<client>/<stamp>/`) → atomic
+//! write → verify (`/health` and `/v1/models`); `--restore` undoes the last write and keeps what
+//! the user changed since. `--json`
+//! prints the client's state (agent entry) with the files `--write` would change, or with
 //! `--write`/`--restore` the files it changed.
 
 use crate::cli::clients::{self, Apply, Block, Client, Homes, Target};
 use crate::cli::server::{self, Health, ServerInfo};
 use crate::errors::{CliError, Code};
+use crate::hub::verify::sha256_bytes;
 use crate::hub::{self, Ctx, aliases};
+use crate::util::write_private;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -24,7 +27,7 @@ pub struct ConnectArgs {
     /// printing it.
     #[arg(long, conflicts_with = "restore")]
     pub write: bool,
-    /// Put back the files the last 'connect --write' changed for this client.
+    /// Undo the last 'connect --write' for this client; your own later changes stay.
     #[arg(long)]
     pub restore: bool,
     /// Answer yes to the confirmation of --write and --restore.
@@ -54,9 +57,14 @@ pub fn run(args: ConnectArgs) -> u8 {
         }
         return 0;
     }
-    super::exit(write(&homes.mrun, args.client, &blocks, args.yes).map(|_| {
-        verify(args.port);
-    }))
+    super::exit(
+        write(&homes.mrun, args.client, &blocks, args.yes).map(|written| {
+            // Nothing written (already configured, or answered No): nothing to verify.
+            if !written.is_empty() {
+                verify(args.port);
+            }
+        }),
+    )
 }
 
 /// `connect --json`: the state, after `--write` or `--restore` when asked.
@@ -77,7 +85,9 @@ fn run_json(args: &ConnectArgs) -> Result<(), CliError> {
         )
     } else if args.write {
         let written = write(&homes.mrun, args.client, &blocks, args.yes)?;
-        verify(args.port);
+        if !written.is_empty() {
+            verify(args.port);
+        }
         Some(written)
     } else {
         None
@@ -95,7 +105,7 @@ fn run_json(args: &ConnectArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// One client's state for `connect --json` (018 agent entry).
+/// One client's state for `connect --json` (agent entry).
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct AgentState {
     pub client: &'static str,
@@ -106,9 +116,9 @@ pub struct AgentState {
     /// What `--write` would change, or what `--write`/`--restore` changed.
     pub files: Vec<FileChange>,
     /// Why the client cannot use this server or `--write` cannot apply (print only, a file
-    /// mrun does not rewrite, a model with less context than the client's minimum, D055).
+    /// mrun does not rewrite, a model with less context than the client's minimum).
     pub refusal: Option<String>,
-    /// The blocks `mrun connect <client>` prints, print-only clients included (020 FR-008).
+    /// The blocks `mrun connect <client>` prints, print-only clients included.
     pub blocks: Vec<BlockText>,
 }
 
@@ -239,7 +249,7 @@ fn server_or_defaults(port: u16) -> ServerInfo {
         Err(_) => {
             let defaults = defaults(port);
             eprintln!(
-                "note: no mrun server is running on port {}; showing the values for {} on this Mac ({} tokens of context). Start it with 'mrun serve --detach --model {}'.",
+                "note: no mrun server is running on port {}; showing the values for {} on this machine ({} tokens of context). Start it with 'mrun serve --detach --model {}'.",
                 port, defaults.model_id, defaults.context, defaults.model_id
             );
             defaults
@@ -255,7 +265,8 @@ fn defaults(port: u16) -> ServerInfo {
     let name = hub::default_model(&ctx).unwrap_or_else(|_| alias.name.to_string());
     let context = ctx
         .device
-        .map(|device| alias.fit(device).max_context)
+        // Not the memory free at this moment: the settings would change with every run.
+        .map(|device| alias.fit(device.ignoring_available()).max_context)
         .filter(|&context| context > 0)
         .unwrap_or(aliases::DEFAULT_MIN_CONTEXT);
     ServerInfo {
@@ -264,7 +275,7 @@ fn defaults(port: u16) -> ServerInfo {
         context,
         max_output: crate::api::run::DEFAULT_MAX_OUTPUT,
         recording: false,
-        // Every alias's model reads images (009); a `--vision off` server says so when running.
+        // Every alias's model reads images; a `--vision off` server says so when running.
         vision: true,
     }
 }
@@ -275,10 +286,13 @@ struct Change {
     path: PathBuf,
     old: Option<String>,
     new: String,
+    /// Where mrun's value sits in a JSON file shared with the user's own settings; empty: the
+    /// whole file is mrun's.
+    key: Vec<String>,
 }
 
 impl Change {
-    /// `create` or `modify` (018 agent entry).
+    /// `create` or `modify` (agent entry).
     fn label(&self) -> &'static str {
         if self.old.is_some() {
             "modify"
@@ -317,6 +331,10 @@ fn plan(blocks: &[Block]) -> Result<Vec<Change>, CliError> {
             path: block.path.clone(),
             old,
             new,
+            key: match &block.apply {
+                Apply::MergeJson(key) => key.iter().map(|part| part.to_string()).collect(),
+                _ => Vec::new(),
+            },
         });
     }
     Ok(changes)
@@ -406,6 +424,12 @@ struct Saved {
     /// File name of the saved copy inside the backup directory; `None` when the file did not
     /// exist (restore removes it).
     copy: Option<String>,
+    /// sha256 of what was written: a file with other content was changed by the user since.
+    #[serde(default)]
+    written: String,
+    /// [`Change::key`].
+    #[serde(default)]
+    key: Vec<String>,
 }
 
 fn backup_root(mrun_home: &Path, target: Target) -> PathBuf {
@@ -457,27 +481,27 @@ fn write(
         return Ok(Vec::new());
     }
     let dir = backup_root(mrun_home, target).join(stamp());
-    fs::create_dir_all(&dir).map_err(|e| io_error(&dir, &e))?;
+    let backup = |name: &str, text: &str| {
+        // Client files may hold API keys: the copies are the user's only.
+        write_private(&dir.join(name), text.as_bytes()).map_err(|e| io_error(&dir, &e))
+    };
     let mut record = Record::default();
     for (index, change) in changes.iter().enumerate() {
-        let copy = change.old.as_ref().map(|old| {
-            let name = format!("{index}.orig");
-            (name, old)
-        });
-        if let Some((name, old)) = &copy {
-            fs::write(dir.join(name), old).map_err(|e| io_error(&dir, &e))?;
+        let copy = change.old.as_ref().map(|_| format!("{index}.orig"));
+        if let (Some(name), Some(old)) = (&copy, &change.old) {
+            backup(name, old)?;
         }
         record.files.push(Saved {
             path: change.path.clone(),
-            copy: copy.map(|(name, _)| name),
+            copy,
+            written: sha256_bytes(change.new.as_bytes()),
+            key: change.key.clone(),
         });
     }
-    let index = dir.join("record.json");
-    fs::write(
-        &index,
-        serde_json::to_string_pretty(&record).expect("serializes"),
-    )
-    .map_err(|e| io_error(&index, &e))?;
+    backup(
+        "record.json",
+        &serde_json::to_string_pretty(&record).expect("serializes"),
+    )?;
     let mut written = Vec::new();
     for change in &changes {
         atomic_write(&change.path, &change.new)?;
@@ -495,8 +519,14 @@ fn write(
     Ok(written)
 }
 
-/// Writes through a temporary file in the same directory and a rename.
+/// Writes through a temporary file in the same directory and a rename. A symlink (dotfiles kept
+/// in a repository) stays one: its target is written.
 fn atomic_write(path: &Path, text: &str) -> Result<(), CliError> {
+    let target = fs::canonicalize(path).or_else(|_| {
+        // A link whose target does not exist yet.
+        fs::read_link(path).map(|to| path.parent().unwrap_or(Path::new(".")).join(to))
+    });
+    let path = target.as_deref().unwrap_or(path);
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir).map_err(|e| io_error(dir, &e))?;
     let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| io_error(dir, &e))?;
@@ -509,8 +539,63 @@ fn atomic_write(path: &Path, text: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The newest backup of `target` is put back (files that did not exist are removed) and then
-/// deleted. Returns the restored paths.
+/// How `--restore` undoes one written file.
+#[derive(Debug)]
+struct Undo {
+    path: PathBuf,
+    /// The content now, and the one to put there (`None`: remove the file).
+    now: String,
+    then: Option<String>,
+}
+
+/// What puts `saved` back; `None` when the user removed the file, or changed it where mrun's part
+/// cannot be told from theirs.
+fn undo(saved: &Saved, original: Option<String>) -> Result<Option<Undo>, CliError> {
+    let now = match fs::read_to_string(&saved.path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(&saved.path, &error)),
+    };
+    let then = if sha256_bytes(now.as_bytes()) == saved.written {
+        original
+    } else {
+        match without_mruns(&now, original.as_deref(), &saved.key) {
+            Some(text) => Some(text),
+            None => return Ok(None),
+        }
+    };
+    Ok(Some(Undo {
+        path: saved.path.clone(),
+        now,
+        then,
+    }))
+}
+
+/// `now` with the value at `key` as it is in `original` (removed when that has none); `None` when
+/// the whole file is mrun's, or not JSON any more.
+fn without_mruns(now: &str, original: Option<&str>, key: &[String]) -> Option<String> {
+    let (last, parents) = key.split_last()?;
+    let mut root: serde_json::Value = serde_json::from_str(now).ok()?;
+    let original: serde_json::Value = original
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default();
+    let pointer: String = key.iter().map(|part| format!("/{part}")).collect();
+    let mut slot = &mut root;
+    for part in parents {
+        slot = slot.get_mut(part)?;
+    }
+    let slot = slot.as_object_mut()?;
+    match original.pointer(&pointer) {
+        Some(value) => slot.insert(last.clone(), value.clone()),
+        None => slot.shift_remove(last),
+    };
+    let text = serde_json::to_string_pretty(&root).expect("serializes");
+    Some(format!("{text}\n"))
+}
+
+/// Undoes the last write: a file nobody changed since gets its old content (or is removed when
+/// there was none); in one the user changed, only mrun's entry is undone. Returns the restored
+/// paths; the backup goes unless something had to be left.
 fn restore(mrun_home: &Path, target: Target, yes: bool) -> Result<Vec<PathBuf>, CliError> {
     let root = backup_root(mrun_home, target);
     let latest = fs::read_dir(&root)
@@ -538,13 +623,45 @@ fn restore(mrun_home: &Path, target: Target, yes: bool) -> Result<Vec<PathBuf>, 
             serde_json::from_str(&text)
                 .map_err(|e| CliError::new(Code::Internal, format!("{}: {e}", index.display())))
         })?;
+    let mut undos = Vec::new();
     for saved in &record.files {
-        let action = if saved.copy.is_some() {
-            "restore"
-        } else {
-            "remove"
+        let original = match &saved.copy {
+            // Only names this module wrote are read back.
+            Some(copy) if copy.contains(['/', '\\']) || copy.starts_with('.') => {
+                return Err(CliError::new(
+                    Code::Internal,
+                    format!("{}: invalid copy name '{copy}'", index.display()),
+                ));
+            }
+            Some(copy) => {
+                let path = latest.join(copy);
+                Some(fs::read_to_string(&path).map_err(|e| io_error(&path, &e))?)
+            }
+            None => None,
         };
-        eprintln!("{action} {}", saved.path.display());
+        match undo(saved, original)? {
+            Some(undo) => {
+                let what = if undo.then.is_some() {
+                    "restore"
+                } else {
+                    "remove"
+                };
+                eprintln!("{what} {}:", undo.path.display());
+                eprint!("{}", diff(&undo.now, undo.then.as_deref().unwrap_or("")));
+                undos.push(undo);
+            }
+            None => eprintln!(
+                "keep {}: you changed or removed it since",
+                saved.path.display()
+            ),
+        }
+    }
+    if undos.is_empty() {
+        eprintln!(
+            "nothing to restore; the backup stays in {}",
+            latest.display()
+        );
+        return Ok(Vec::new());
     }
     if !super::confirm(
         &format!("undo the last 'connect {} --write'?", target.name()),
@@ -553,33 +670,19 @@ fn restore(mrun_home: &Path, target: Target, yes: bool) -> Result<Vec<PathBuf>, 
         eprintln!("nothing restored");
         return Ok(Vec::new());
     }
-    let mut restored = Vec::new();
-    for saved in &record.files {
-        match &saved.copy {
-            Some(copy) => {
-                // Only names this module wrote are read back.
-                if copy.contains(['/', '\\']) || copy.starts_with('.') {
-                    return Err(CliError::new(
-                        Code::Internal,
-                        format!("{}: invalid copy name '{copy}'", index.display()),
-                    ));
-                }
-                let text = fs::read_to_string(latest.join(copy))
-                    .map_err(|e| io_error(&latest.join(copy), &e))?;
-                atomic_write(&saved.path, &text)?;
-            }
-            None => match fs::remove_file(&saved.path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(io_error(&saved.path, &error));
-                }
-                _ => {}
-            },
+    for undo in &undos {
+        match &undo.then {
+            Some(text) => atomic_write(&undo.path, text)?,
+            None => fs::remove_file(&undo.path).map_err(|e| io_error(&undo.path, &e))?,
         }
-        restored.push(saved.path.clone());
     }
-    fs::remove_dir_all(&latest).map_err(|e| io_error(&latest, &e))?;
-    eprintln!("restored {} file(s) for {}", restored.len(), target.name());
-    Ok(restored)
+    if undos.len() == record.files.len() {
+        fs::remove_dir_all(&latest).map_err(|e| io_error(&latest, &e))?;
+    } else {
+        eprintln!("the backup stays in {}", latest.display());
+    }
+    eprintln!("restored {} file(s) for {}", undos.len(), target.name());
+    Ok(undos.into_iter().map(|undo| undo.path).collect())
 }
 
 /// After a write: the server the configuration points at answers `/health` and `/v1/models`.
@@ -675,6 +778,81 @@ mod tests {
         assert!(restore(&homes.mrun, Target::OpenCode, true).is_err());
     }
 
+    /// Writes OpenCode's configuration over `mine` and returns its path.
+    fn connected_opencode(homes: &Homes, mine: &str) -> PathBuf {
+        let path = homes.config.join("opencode/opencode.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, mine).unwrap();
+        let blocks = clients::persistent(Target::OpenCode, &server(), homes);
+        write(&homes.mrun, Target::OpenCode, &blocks, true).unwrap();
+        path
+    }
+
+    #[test]
+    fn restore_keeps_what_the_user_changed_since() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = homes(root.path());
+        let path = connected_opencode(&homes, r#"{"theme": "dark"}"#);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        json["theme"] = "light".into();
+        json["provider"]["mine"] = serde_json::json!({"name": "added later"});
+        fs::write(&path, json.to_string()).unwrap();
+        restore(&homes.mrun, Target::OpenCode, true).unwrap();
+        let left: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            left,
+            serde_json::json!({"theme": "light", "provider": {"mine": {"name": "added later"}}})
+        );
+
+        // A file that is all mrun's, edited since: left alone, and so is the backup.
+        let blocks = clients::persistent(Target::Codex, &server(), &homes);
+        write(&homes.mrun, Target::Codex, &blocks, true).unwrap();
+        let profile = homes.codex.join("mrun.config.toml");
+        fs::write(&profile, "# my profile now\n").unwrap();
+        assert!(
+            restore(&homes.mrun, Target::Codex, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(&profile).unwrap(), "# my profile now\n");
+        let backups = fs::read_dir(backup_root(&homes.mrun, Target::Codex)).unwrap();
+        assert_eq!(backups.count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_file_stays_a_link_and_the_backup_is_private() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let homes = homes(root.path());
+        let dotfiles = root.path().join("dotfiles.json");
+        fs::write(&dotfiles, r#"{"apiKey": "secret"}"#).unwrap();
+        let path = homes.config.join("opencode/opencode.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        symlink(&dotfiles, &path).unwrap();
+        connected_opencode(&homes, r#"{"apiKey": "secret"}"#);
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert!(fs::read_to_string(&dotfiles).unwrap().contains("mrun"));
+        let backup = fs::read_dir(backup_root(&homes.mrun, Target::OpenCode))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&backup), 0o700);
+        assert_eq!(mode(&backup.join("0.orig")), 0o600);
+        assert_eq!(mode(&backup.join("record.json")), 0o600);
+        restore(&homes.mrun, Target::OpenCode, true).unwrap();
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(
+            fs::read_to_string(&dotfiles).unwrap(),
+            r#"{"apiKey": "secret"}"#
+        );
+    }
+
     #[test]
     fn restore_removes_files_that_did_not_exist() {
         let root = tempfile::tempdir().unwrap();
@@ -710,7 +888,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&opencode).unwrap(), "{ // a comment\n}");
     }
 
-    /// T033: `connect --json`'s state in a temporary home: the planned files, connected after
+    /// `connect --json`'s state in a temporary home: the planned files, connected after
     /// `--write`, back to planned after `--restore`, and the refusals.
     #[test]
     fn json_state_shows_planned_written_and_restored_files() {

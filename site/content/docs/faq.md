@@ -1,12 +1,25 @@
 +++
 title = "FAQ"
-description = "Common questions about mrun: how it relates to other local servers, models, memory, platforms, privacy and quality."
+description = "Answers about mrun: running Claude Code with a local model, supported hardware and models, privacy and other local servers."
 weight = 120
 +++
 
+## What is mrun?
+
+mrun is a free, open-source program that runs AI models on your own computer, for chat and for coding
+agents such as Claude Code, Codex and OpenCode. It runs on Macs with Apple Silicon and on Linux with an
+NVIDIA GPU. It is one binary with a server, a terminal chat and a window.
+
 ## How do I install mrun?
 
-`brew install hupe1980/tap/mrun`, or `cargo install mrun` ([Getting started](@/docs/getting-started.md)).
+On a Mac, `brew install hupe1980/tap/mrun`. On Linux, `cargo install mrun`. See
+[Getting started](@/docs/getting-started.md).
+
+## Can I use Claude Code with a local model?
+
+Yes. `mrun launch claude-code` starts Claude Code with a model on your computer, for that session only.
+It downloads the model and starts the server if needed. `mrun launch codex` and `mrun launch opencode`
+do the same for Codex and OpenCode. See [Clients](@/docs/clients.md).
 
 ## Can I chat without a coding agent?
 
@@ -29,11 +42,11 @@ Disabling the cache can change the chunk schedule and floating-point rounding.
 ## Does speculative decoding change the output?
 
 The model verifies each proposal against ordinary decoding using the same random draws.
-Drafting can save time or add overhead. [Compare both modes](@/docs/benchmarks.md#measured-results).
+Drafting can save time or add overhead. [Compare both](@/docs/benchmarks.md#compare-two-settings).
 
 ## Which models are supported?
 
-`qwen3.5` (Qwen3.5-9B, a preview) and `qwen3.6` (Qwen3.6-35B-A3B); each Mac gets the largest one
+`qwen3.5` (Qwen3.5-9B, a preview) and `qwen3.6` (Qwen3.6-35B-A3B); each computer gets the largest one
 that leaves at least 64K tokens of context. Qwen3-8B and the Qwen3-Coder family load by repository
 id. See [Models](@/docs/models.md). Larger models run on a rented GPU with
 [`mrun cloud`](@/docs/cloud.md).
@@ -44,13 +57,12 @@ Apple Silicon (M1 or later), macOS 15 or newer and 16 GB or more. With 48 GB, Qw
 full 262K context; on a 16 GB Mac, Qwen3.5-9B ([Smaller Macs](@/docs/memory.md#smaller-macs)).
 `mrun ls` shows what each alias gets on your Mac.
 
-## Which Macs has mrun been tested on?
+## Which hardware has mrun been tested on?
 
-One M4 Pro with 48 GB. Smaller Macs are simulated by lowering the budget, which reproduces fit and
-admission but not a slower GPU, M5 Neural Accelerator speed or real memory pressure. A
-[hardware report](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#hardware-reports)
-(`mrun doctor --report`, optionally with `mrun bench` results) is listed with credit on the
-[benchmarks page](@/docs/benchmarks.md#contributed-results).
+A Mac with M4 Pro and 48 GB, and an NVIDIA L40S. Smaller Macs are simulated by lowering the memory
+budget. That shows what fits, but not the speed of another chip. A
+[hardware report](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#hardware-reports) from your
+computer helps.
 
 ## Can I use GGUF files?
 
@@ -64,8 +76,10 @@ Yes. Your coding agent manages its tools and skills. In mrun Chat, **Add skill**
 
 ## Does it run on Linux, Windows or NVIDIA GPUs?
 
-No. Linux builds compile and pass the engine-independent tests, but cannot run models. A model on
-an NVIDIA GPU can run remotely with [`mrun cloud`](@/docs/cloud.md).
+It runs on Linux with an NVIDIA GPU of the Ampere generation or newer, without the CUDA toolkit
+([NVIDIA GPUs](@/docs/nvidia.md)). Without a supported GPU, models run on the CPU, which is slow.
+Windows is not supported. To rent a GPU, use
+[`mrun cloud`](@/docs/cloud.md).
 
 ## Can several agents use it at once?
 
@@ -76,7 +90,7 @@ Each lane keeps its conversation, and the prefix cache keeps the others as branc
 
 ## Does mrun send any data anywhere?
 
-Local inference stays on your Mac and works offline once weights are available.
+Local inference stays on your computer and works offline once weights are available.
 Model downloads, connected agents and network tools can contact external services.
 A [Mac pool](@/docs/pool.md) sends prompts to the host. [Remote GPU](@/docs/cloud.md)
 sends them to RunPod. Both require opting in. Recording a trace saves prompts locally.

@@ -1,6 +1,6 @@
 //! A tiny random-weight `qwen3` checkpoint on the CPU: chunked prefill matches
-//! token-by-token stepping (001 T013), cancel keeps exactly the whole chunks (T019a), and moves
-//! and trims are exact (T033 attention part, SC-008).
+//! token-by-token stepping, cancel keeps exactly the whole chunks, and moves
+//! and trims are exact (attention part).
 
 #![cfg(feature = "engine")]
 
@@ -123,7 +123,7 @@ fn engine() -> (tempfile::TempDir, NuvecEngine) {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
                 available: None,
-                estimated: false,
+                source: mrun_engine::budget::MemorySource::Metal,
             }),
             ..LoadOptions::default()
         },

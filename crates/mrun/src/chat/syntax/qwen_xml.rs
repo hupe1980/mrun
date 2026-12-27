@@ -15,7 +15,7 @@
 
 use super::hermes::{CALL_CLOSE, CALL_OPEN, THINK_CLOSE, THINK_OPEN, take_reasoning, trim_lead};
 use super::holdback::{HoldBack, partial_suffix};
-use super::{CallSink, ParseEnd, ParseOut, ParserConfig, SyntaxParser};
+use super::{CallSink, ParseEnd, ParseOut, ParserConfig, SyntaxParser, schema};
 use crate::api::model::ToolDef;
 use serde_json::Value;
 
@@ -101,34 +101,15 @@ struct XmlCall {
     sink: CallSink,
 }
 
-/// JSON Schema types of a top-level parameter, lowercase; `type` arrays and `anyOf`/`oneOf`
-/// alternatives included.
+/// JSON Schema types of a top-level parameter, lowercase.
 fn param_types(tool: Option<&ToolDef>, key: &str) -> Vec<String> {
-    let Some(schema) = tool.and_then(|t| t.schema.get("properties")?.get(key)) else {
-        return Vec::new();
-    };
-    let mut types = Vec::new();
-    let mut add = |schema: &Value| match schema.get("type") {
-        Some(Value::String(t)) => types.push(t.to_ascii_lowercase()),
-        Some(Value::Array(list)) => types.extend(
-            list.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_ascii_lowercase),
-        ),
-        _ => {}
-    };
-    add(schema);
-    for key in ["anyOf", "oneOf"] {
-        for alternative in schema
-            .get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            add(alternative);
-        }
-    }
-    types
+    tool.and_then(|t| {
+        Some(schema::types(
+            &t.schema,
+            t.schema.get("properties")?.get(key)?,
+        ))
+    })
+    .unwrap_or_default()
 }
 
 /// How a value of these declared types is read: no type is `Undecided` (text unless it is a

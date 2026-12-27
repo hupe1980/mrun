@@ -1,22 +1,11 @@
-//! The run result (005 data model, `schema_version: 3`): what `mrun bench` writes as JSON and
+//! The run result (data model, `schema_version: 4`): what `mrun bench` writes as JSON and
 //! renders as markdown. `crates/mrun/bench/result.schema.json` is the hand-written contract;
 //! tests validate emitted results against it.
-//!
-//! Version 2 (D038): agent cells keep complete sessions only and list the excluded ones in
-//! `incomplete`; quality signals moved into `quality` (the natural-stop pass) and the timing
-//! pass counts `short_replies`; `comparisons` hold mrun's speed-up with bootstrap intervals;
-//! systems carry `release` and `verified`.
-//!
-//! Version 3 (D041, D044, D045, D053, FR-020–FR-022): per system `lossy_kv`, `speculation`,
-//! `lanes` and `numerics`; per turn `class`, `offset_ms`, `gap`, `unreused` and the message
-//! role; concurrent cells (`class`, `main_ttft`, `aux_ttft`); `splice_hit_rate` per client;
-//! session times and per-kind and session comparisons (`scope`); comparability
-//! `different-numerics`. Hard cut, unreleased.
 
 use crate::bench::stats::{self, Summary};
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunResult {
@@ -29,7 +18,7 @@ pub struct RunResult {
     pub resets: Vec<Reset>,
     pub cells: Vec<Cell>,
     pub comparability: Vec<Comparability>,
-    /// mrun against every other system, per cell (D038).
+    /// mrun against every other system, per cell.
     pub comparisons: Vec<Comparison>,
     pub method: Method,
     pub warnings: Vec<String>,
@@ -69,25 +58,25 @@ pub struct SystemUnderTest {
     pub context_length: u32,
     pub flags: Vec<String>,
     pub model: ModelUnderTest,
-    /// The KV format is not exact (FR-015): its cells are labeled, never dropped.
+    /// The KV format is not exact: its cells are labeled, never dropped.
     pub lossy_kv: bool,
-    /// `none`, `mtp`, `dflash`, `pld`, `suffix`, `draft`, or as reported (FR-011).
+    /// `none`, `mtp`, `dflash`, `pld`, `suffix`, `draft`, or as reported.
     pub speculation: String,
-    /// Parallel sequences configured; 0 = unknown (FR-011, FR-014).
+    /// Parallel sequences configured; 0 = unknown.
     pub lanes: u32,
     pub numerics: Numerics,
 }
 
-/// The numerics class (D044, FR-021): NAX kernels on or off and the GPU family.
+/// The numerics class: NAX kernels on or off and the GPU family.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Numerics {
     /// The tensor backend (`nuvec`; `mlx` in records from before 022), when the server reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    /// The backend's version (`0.32.4`, `0.4.1`; 016 FR-008), when the server reports it.
+    /// The backend's version (`0.32.4`, `0.4.1`), when the server reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_version: Option<String>,
-    /// How its GPU kernels are provided (`precompiled`, `runtime`; 016 FR-009).
+    /// How its GPU kernels are provided (`precompiled`, `runtime`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernels: Option<String>,
     /// `on`, `off` or `unknown`.
@@ -145,7 +134,7 @@ pub enum TurnKind {
     Branching,
 }
 
-/// `main` (the agent loop) or `auxiliary` (side requests: titles, summaries; FR-020).
+/// `main` (the agent loop) or `auxiliary` (side requests: titles, summaries).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TurnClass {
@@ -171,7 +160,7 @@ pub struct Turn {
     /// Role of the message the miss points at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_role: Option<String>,
-    /// 003 restore gap and unreused tokens (D053).
+    /// 003 restore gap and unreused tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,7 +182,7 @@ pub struct SessionTime {
     pub s: f64,
 }
 
-/// mrun's splice hit rate for one trace client (FR-022): natural-stop-pass requests whose
+/// mrun's splice hit rate for one trace client: natural-stop-pass requests whose
 /// current turn holds an earlier assistant reply, and those mrun spliced.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpliceRate {
@@ -235,7 +224,7 @@ pub struct Cell {
     /// Agent cells: the natural-stop pass.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<Quality>,
-    /// `canary`, or `unverified: <reason>` (D038).
+    /// `canary`, or `unverified: <reason>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncation_check: Option<String>,
     pub failures: Vec<Failure>,
@@ -248,13 +237,16 @@ pub struct Cell {
     /// Agent cells: the turns of complete sessions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turns: Option<Vec<Turn>>,
-    /// Agent cells: median session time over complete sessions.
+    /// Agent cells replayed with own replies; absent with recorded ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_replies: Option<OwnReplies>,
+    /// Agent cells with recorded replies: median session time over complete sessions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_s: Option<f64>,
     /// Agent cells: each complete session's time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_times: Vec<SessionTime>,
-    /// Agent cells: `sequential` or `concurrent` (FR-020).
+    /// Agent cells: `sequential` or `concurrent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<String>,
     /// Concurrent cells: median TTFT of main and of auxiliary turns.
@@ -262,15 +254,35 @@ pub struct Cell {
     pub main_ttft: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aux_ttft: Option<f64>,
-    /// The system's KV is lossy (FR-015); copied from the system.
+    /// The system's KV is lossy; copied from the system.
     #[serde(default)]
     pub lossy_kv: bool,
     /// The system's speculation method; copied from the system.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculation: Option<String>,
-    /// mrun agent cells: splice hit rate per trace client (FR-022).
+    /// mrun agent cells: splice hit rate per trace client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub splice_hit_rate: Option<Vec<SpliceRate>>,
+}
+
+/// Whose replies the replayed history holds.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Replies {
+    /// The recording's: identical prompts and a fixed length per turn.
+    #[default]
+    Recorded,
+    /// Each server's own: natural stop, time to first token only.
+    Own,
+}
+
+/// Earlier replies in the history of complete sessions, counted in the turn that first sends them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OwnReplies {
+    /// The server's own reply stands in the history.
+    pub carried: u32,
+    /// The recorded reply stands there, because the server called other tools than the recording.
+    pub forced: u32,
 }
 
 /// Quality signals of one natural-stop replay: the client's own output limit, no ignore-EOS.
@@ -304,10 +316,14 @@ pub struct Comparison {
     pub method: String,
     /// Turns paired, or the smaller sample count.
     pub n: u32,
+    /// Own replies: turns left out because the two prompts differ by more than 10 %.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drifted: Option<u32>,
     pub speedup: f64,
     pub ci_low: f64,
     pub ci_high: f64,
-    /// `mrun-faster`, `mrun-slower` (the interval excludes 1) or `within-noise`.
+    /// `mrun-faster`, `mrun-slower` (the interval excludes 1), `within-noise`, or `too-few`:
+    /// paired values from fewer than five conversations.
     pub verdict: String,
     /// False when the other system's profile is unverified.
     pub headline: bool,
@@ -339,6 +355,7 @@ pub struct Comparability {
 pub struct Method {
     /// Always `in-order`.
     pub replay: String,
+    pub replies: Replies,
     pub reps: Reps,
     /// Bootstrap resamples and seed of every interval.
     pub resamples: u32,
@@ -502,7 +519,7 @@ mod tests {
         });
         assert!(!result.comparisons.is_empty());
         let value = serde_json::to_value(&result).unwrap();
-        assert_eq!(value["schema_version"], 3);
+        assert_eq!(value["schema_version"], 4);
         assert_eq!(value["systems"][0]["lanes"], 0);
         assert_eq!(value["cells"][0]["turns"][0]["class"], "auxiliary");
         validate(&schema(), &value, "$").unwrap();

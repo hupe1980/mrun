@@ -1,4 +1,4 @@
-//! What each coding agent needs to use the local server (004 FR-005, FR-006, research R5, D037):
+//! What each coding agent needs to use the local server:
 //! the process-scoped setup `mrun launch` applies, and the persistent form `mrun connect` prints.
 //! Pure functions of the running server's values, so the output is snapshot-tested.
 
@@ -63,8 +63,7 @@ const API_TIMEOUT_MS: &str = "3000000";
 const TOKEN: &str = "mrun";
 
 impl Client {
-    /// The context below which `launch` refuses a model for this client (FR-027, D048, D055;
-    /// research R5 "Minimum context per client"). What each client spends before the first
+    /// The context below which `launch` refuses a model for this client. What each client spends before the first
     /// user turn, plus room to work before it compacts:
     /// - Claude Code: system prompt, tool schemas and compaction need 64K.
     /// - OpenCode: system prompt and tool descriptions (about 12K tokens) and it subtracts the
@@ -73,7 +72,7 @@ impl Client {
     /// - Codex: base instructions for an unknown model (about 5K tokens), tools (about 2K) and
     ///   `AGENTS.md` (at most 32 KiB, about 8K) take about 15K; 32K leaves half the window.
     ///
-    /// Engineering minimums until 002's client gate measures the real floor.
+    /// These are estimates, not measured floors.
     pub fn min_context(self) -> u32 {
         match self {
             Self::ClaudeCode | Self::OpenCode => 65_536,
@@ -89,7 +88,7 @@ impl Client {
 /// `anthropic`, so mrun's models would never appear), `CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL` (not
 /// documented; `CLAUDE_CODE_SUBAGENT_MODEL` covers workflow agents) and
 /// `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` (idle compaction is switched off with the
-/// `idleCompaction` setting instead, D047).
+/// `idleCompaction` setting instead).
 pub const CLAUDE_KEYS: [&str; 27] = [
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_AUTH_TOKEN",
@@ -131,8 +130,6 @@ fn claude_settings() -> serde_json::Value {
 pub struct Setup {
     pub env: Vec<(String, String)>,
     pub args: Vec<String>,
-    /// Files mrun writes under its own state directory (never the client's files).
-    pub files: Vec<(PathBuf, String)>,
 }
 
 fn claude_env(server: &ServerInfo) -> Vec<(String, String)> {
@@ -210,7 +207,7 @@ fn claude_settings_path(home: &Path) -> PathBuf {
 }
 
 /// OpenCode's provider for mrun: the served model, and the same model without thinking as
-/// `small_model` (023): OpenCode sends titles and other side tasks there, and a thinking model
+/// `small_model`: OpenCode sends titles and other side tasks there, and a thinking model
 /// can deliberate over a title's rules until the output limit while the real request waits.
 fn opencode_config(server: &ServerInfo) -> serde_json::Value {
     let id = &server.model_id;
@@ -220,7 +217,7 @@ fn opencode_config(server: &ServerInfo) -> serde_json::Value {
         "input": server.context.saturating_sub(server.max_output),
         "output": server.max_output,
     });
-    // OpenCode treats a custom model as text-only unless it says otherwise (009).
+    // OpenCode treats a custom model as text-only unless it says otherwise.
     let input = if server.vision {
         json!(["text", "image"])
     } else {
@@ -266,7 +263,6 @@ pub fn setup(client: Client, server: &ServerInfo) -> Setup {
         Client::ClaudeCode => Setup {
             env: claude_env(server),
             args: claude_args(),
-            ..Setup::default()
         },
         Client::Codex => {
             let c = |kv: String| ["-c".to_string(), kv];
@@ -384,7 +380,7 @@ impl Homes {
     }
 }
 
-/// Codex's separate profile file (D055): `codex --profile mrun` reads it, `config.toml` stays
+/// Codex's separate profile file: `codex --profile mrun` reads it, `config.toml` stays
 /// untouched.
 fn codex_profile(server: &ServerInfo) -> String {
     format!(
@@ -535,7 +531,10 @@ fn overriding_keys(settings: &str) -> Vec<String> {
 /// Parses `claude --version` output such as `2.1.300 (Claude Code)`.
 pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     let word = text.split_whitespace().find(|w| w.contains('.'))?;
-    let mut parts = word.split('.').map(|p| p.parse::<u32>().ok());
+    let mut parts = word
+        .trim_start_matches('v')
+        .split('.')
+        .map(|p| p.parse::<u32>().ok());
     Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
@@ -608,7 +607,6 @@ mod tests {
                 "WebSearch"
             ]
         );
-        assert!(s.files.is_empty());
         for key in env.keys() {
             assert!(CLAUDE_KEYS.contains(key), "{key} is in CLAUDE_KEYS");
         }
@@ -638,10 +636,6 @@ mod tests {
         assert!(!args.contains("model_catalog_json"));
         assert!(!args.contains("env_key"));
         assert!(s.env.is_empty());
-        assert!(
-            s.files.is_empty(),
-            "no catalog file: its schema changes per Codex release"
-        );
     }
 
     #[test]
@@ -660,7 +654,7 @@ mod tests {
             config["tools"]["execute"], false,
             "Code Mode off: the models call the direct tools"
         );
-        // Titles and other side tasks go to the same model without thinking (023).
+        // Titles and other side tasks go to the same model without thinking.
         let quick = "mlx-community/Qwen3.6-35B-A3B-4bit-no-thinking";
         assert_eq!(config["small_model"], format!("mrun/{quick}"));
         let small = &config["provider"]["mrun"]["models"][quick];

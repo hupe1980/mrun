@@ -1,4 +1,4 @@
-//! Run-to-run determinism (spec 016 FR-005, N2): the same request gives bit-identical logits
+//! Run-to-run determinism (N2): the same request gives bit-identical logits
 //! twice in one process and in a second process, on each device. Covered: every tiny family
 //! (dense `qwen3`, `qwen3_moe`, the hybrids `qwen3_5` and `qwen3_5_moe`), each prefilled in chunks
 //! and then decoded greedily through the engine's pipelined path (`sample` submits the token and
@@ -117,13 +117,13 @@ fn load_dir(dir: &Path, device: Device) -> NuvecEngine {
             backend: if device == Device::Cpu {
                 mrun_engine::tensor::Backend::Cpu
             } else {
-                mrun_engine::tensor::Backend::Metal
+                mrun_engine::tensor::Backend::GPU
             },
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
                 available: None,
-                estimated: false,
+                source: mrun_engine::budget::MemorySource::Metal,
             }),
             ..LoadOptions::default()
         },

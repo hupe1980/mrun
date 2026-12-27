@@ -1,10 +1,10 @@
-// The shapes the page reads: `/mrun/status` (012, through the host's proxy) and the UI host's
-// `/app/*` routes (spec 018: the UI host contract and data model).
+// The shapes the page reads: `/mrun/status` (through the host's proxy) and the UI host's
+// `/app/*` routes (the UI host contract and data model).
 
 export type Cause = "disabled" | "evicted" | "diverged" | "new" | "gap" | "image";
 export type Phase = "queued" | "prefill" | "generating";
 
-/** Speculative decoding's counts (006): draft tokens verified and kept, and verify passes. */
+/** Speculative decoding's counts: draft tokens verified and kept, and verify passes. */
 export interface Speculation {
   drafted: number;
   accepted: number;
@@ -62,7 +62,7 @@ export interface Finished extends Miss {
   speculation?: Speculation | null;
 }
 
-/** A finished request as session replay keeps it (025, `/mrun/sessions`). */
+/** A finished request as session replay keeps it (`/mrun/sessions`). */
 export interface ReplayRecord extends Finished {
   session: string;
   row: string;
@@ -135,14 +135,14 @@ export interface Status {
   requests: Request[];
   finished?: Finished[];
   lanes: { configured: number; busy: number };
-  /** Remote mode (013): the pod the relay serves from. */
+  /** Remote mode: the pod the relay serves from. */
   pod?: Pod | null;
-  /** This Mac's pool (026). */
+  /** This Mac's pool. */
   pool?: PoolView["pool"];
-  /** Speculative decoding (006): the mode and totals since the server started. */
+  /** Speculative decoding: the mode and totals since the server started. */
   speculation?: {
     mode: "auto" | "dflash" | "lookup" | "off";
-    /** Who drafts (030): the model's DFlash drafter, or prompt lookup; null when off. */
+    /** Who drafts: the model's DFlash drafter, or prompt lookup; null when off. */
     drafter?: "dflash" | "lookup" | null;
     drafter_repo?: string | null;
   } & Speculation;
@@ -151,7 +151,7 @@ export interface Status {
 /** What the server is doing, as one word the whole UI agrees on. */
 export type ServerState = "ready" | "reading" | "generating" | "loading" | "stopped" | "failed";
 
-/** A Mac in a pool, as the host sees it (026). */
+/** A Mac in a pool, as the host sees it. */
 export interface PoolMember {
   mac_id: string;
   name: string;
@@ -173,7 +173,7 @@ export interface PoolWaiting {
   waiting_s: number;
 }
 
-/** `GET /mrun/pool` (026). */
+/** `GET /mrun/pool`. */
 export interface PoolView {
   this: { mac_id: string | null; name: string; chip: string; memory_bytes: number };
   pool:
@@ -228,7 +228,7 @@ export interface PoolStage {
   link?: { kind: string; rtt_ms_p50: number; rtt_ms_p90: number; mbps: number } | null;
 }
 
-/** `GET /mrun/pool/plan` (026 data model). */
+/** `GET /mrun/pool/plan` (data model). */
 export interface PoolPlan {
   model: string;
   fits: boolean;
@@ -240,7 +240,7 @@ export interface PoolPlan {
   refusal: string | null;
 }
 
-/** The relay's pod (013, `/mrun/status` `pod`). */
+/** The relay's pod (`/mrun/status` `pod`). */
 export interface Pod {
   id: string | null;
   gpu: string | null;
@@ -253,7 +253,7 @@ export interface Pod {
   idle_stop_s?: number;
 }
 
-/** A step of `cloud up --json` (024): `pod`, `agent`, `loading`, `ready`. */
+/** A step of `cloud up --json`: `pod`, `agent`, `loading`, `ready`. */
 export type CloudStep = "pod" | "agent" | "loading" | "ready";
 
 export interface Job {
@@ -314,14 +314,16 @@ export interface Gpu {
   community_stock: string | null;
 }
 
-export type KeySource = "env" | "dotenv" | "keychain" | null;
+export type KeySource = "env" | "keychain" | null;
 
-/** The section `GET /app/cloud` (024 data model: CloudListing). */
+/** The section `GET /app/cloud` (data model: CloudListing). */
 export interface CloudListing {
   offers: Offer[];
   gpus: Gpu[];
   status: { pods: { id: string; model: string | null; gpu: string | null; cost_per_hr: number | null }[]; key: KeySource; error?: string };
   added: CloudModel[];
+  /** What `mrun cloud up` applies (built in, or from the config file), e.g. "30m". */
+  limits: { idle_stop: string | null; max_runtime: string | null; volume_dc: string | null };
 }
 
 /** A model the user added to the cloud section (window prefs `cloud_models`). */
@@ -363,9 +365,9 @@ export interface ModelEntry {
   preview: boolean;
   serving: boolean;
   family?: string;
-  /** A part (026): only layers `[first, end)`, for pool stages. */
+  /** A part: only layers `[first, end)`, for pool stages. */
   part?: [number, number];
-  /** What a context costs (027): `fixed + tokens × per_token` bytes. */
+  /** What a context costs: `fixed + tokens × per_token` bytes. */
   memory?: { fixed: number; per_token: number } | null;
   /** The budget that counts against. */
   budget?: number | null;
@@ -378,7 +380,7 @@ export interface AgentEntry {
   connected: boolean;
   files: { path: string; change: string }[];
   refusal: string | null;
-  /** The settings blocks `mrun connect <client>` prints (020 FR-008). */
+  /** The settings blocks `mrun connect <client>` prints. */
   blocks?: { path: string; note: string; text: string }[];
 }
 
@@ -388,7 +390,7 @@ export interface AppEntry {
   blocks?: { path: string; note: string; text: string }[];
 }
 
-/** `mrun pull <repo> --dry-run --json`'s plan (020 data model). */
+/** `mrun pull <repo> --dry-run --json`'s plan (data model). */
 export interface Plan {
   event: "plan";
   model: string;
@@ -421,7 +423,7 @@ export interface Stats {
   speculation?: Speculation;
 }
 
-/** A file in a user message (020 data model): sent whole, as a fenced block. */
+/** A file in a user message (data model): sent whole, as a fenced block. */
 export interface Attachment {
   name: string;
   text: string;
@@ -429,7 +431,7 @@ export interface Attachment {
   tokens: number;
   /** Counted without a server (`bytes / 3.5`), shown as "about". */
   estimated: boolean;
-  /** An image (009): sent inline as an `image` block; `text` is empty. */
+  /** An image: sent inline as an `image` block; `text` is empty. */
   image?: { media: string; data: string };
 }
 
@@ -439,23 +441,29 @@ export interface Message {
   attachments?: Attachment[];
   reasoning?: string;
   reasoning_ms?: number;
-  /** While reasoning streams (019 FR-001): when it began (epoch ms) and its tokens so far. */
+  /** While reasoning streams: when it began (epoch ms) and its tokens so far. */
   reasoning_started?: number;
   reasoning_tokens?: number;
   stats?: Stats;
   error?: string;
-  /** The tools this reply called (028), in order; their results go back with the next request. */
+  /** The tools this reply called, in order; their results go back with the next request. */
   tools?: ToolCall[];
 }
 
-/** A denial a sandbox reported, with what "Allow …" adds to the server's block (028 FR-009). */
+/** A denial a sandbox reported, with what "Allow …" adds to the server's block. */
 export interface Denial {
   text: string;
   fix?: { access: string; path: string } | { host: string };
   label?: string;
 }
 
-/** One tool call of a reply (028). */
+/** An image a tool returned: its media type and base64. */
+export interface Picture {
+  media: string;
+  data: string;
+}
+
+/** One tool call of a reply. */
 export interface ToolCall {
   id: string;
   /** `<server>__<tool>`, as the model named it. */
@@ -465,6 +473,8 @@ export interface ToolCall {
   raw?: string;
   state: "pending" | "asking" | "running" | "blocked" | "done" | "failed" | "denied";
   result?: string;
+  /** Images of the result, checked and typed by mrun; always inline. */
+  images?: Picture[];
   denials?: Denial[];
   /** Ran without asking: this tool is always allowed in this chat. */
   auto?: boolean;
@@ -499,12 +509,12 @@ export interface Chat {
   sampling: Sampling;
   thinking: boolean | null;
   messages: Message[];
-  /** The tool servers on in this chat (028), and the tools it always allows. */
+  /** The tool servers on in this chat, and the tools it always allows. */
   tools?: string[];
   always?: string[];
 }
 
-/** `mrun config show --json` (017): every setting with its value and where it comes from. */
+/** `mrun config show --json`: every setting with its value and where it comes from. */
 export interface ConfigView {
   path: string;
   exists: boolean;

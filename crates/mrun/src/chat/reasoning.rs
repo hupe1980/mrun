@@ -1,4 +1,4 @@
-//! Reasoning round-trip codecs (002 FR-016): the model's reasoning goes back to the client and
+//! Reasoning round-trip codecs: the model's reasoning goes back to the client and
 //! returns with the next request, so the model sees the same history.
 //!
 //! - Anthropic thinking blocks carry the text itself; their `signature` is a short digest that

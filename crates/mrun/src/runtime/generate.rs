@@ -1,9 +1,9 @@
-//! The per-request generation loop (D028: the runtime owns it): admission, cache preparation,
+//! The per-request generation loop (the runtime owns it): admission, cache preparation,
 //! the prefill chunk loop with checkpoints, memory pressure and `NeedsMemory` retries, pipelined
 //! decode with a decode hook and a loop guard, stop and UTF-8 handling, and a finish that leaves
 //! the state holding committed tokens only.
 //!
-//! Failures are typed (D052): a request-level failure (empty grammar mask, detokenizer error,
+//! Failures are typed: a request-level failure (empty grammar mask, detokenizer error,
 //! unmet `NeedsMemory`, a reservation overrun) ends that request and keeps the cache; only a
 //! backend failure resets the state.
 
@@ -14,17 +14,15 @@ use crate::chat::stop::{Fed, StopMatcher};
 use crate::chat::tokenizer::StreamDecoder;
 use crate::runtime::draft::{Drafter, Pace};
 use crate::runtime::pressure::PressureGauge;
-use mrun_engine::{CancelToken, Checkpoint, Engine, EngineError, Sampling, TokenMask};
+use mrun_engine::{CancelToken, Engine, EngineError, Sampling, TokenMask};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Decode tokens between memory-pressure checks.
-const PRESSURE_EVERY: u32 = 64;
-/// Tokens the engine's drafter (030) drafts per round: verifying up to 4 rows reads each weight
+/// Tokens the engine's drafter drafts per round: verifying up to 4 rows reads each weight
 /// once with row-exact products, so 3 drafts cost little more than a step (measured on Qwen3.5-9B
 /// against 5 and 7). A full prompt-lookup draft still takes the engine's maximum.
 const MODEL_DRAFT: usize = 3;
-/// Loop guard (D033): the last `LOOP_WINDOW` output tokens repeating with a period up to
+/// Loop guard: the last `LOOP_WINDOW` output tokens repeating with a period up to
 /// `LOOP_MAX_PERIOD` (two full copies at least: a looping paragraph, not only a phrase) end
 /// generation.
 const LOOP_WINDOW: usize = 512;
@@ -33,7 +31,7 @@ const LOOP_MAX_PERIOD: usize = 256;
 const LOOP_CHECK_EVERY: usize = 16;
 
 /// The tool-call opener and closer tokens: the loop guard ignores everything from an opener to
-/// its closer, so long repetitive arguments (file contents, tables) are never cut (D052). Inside
+/// its closer, so long repetitive arguments (file contents, tables) are never cut. Inside
 /// the reasoning (`think`: its open and close tokens; `thinking`: the reply starts in it) an
 /// opener is only text: a model thinking about tools must not switch the guard off.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,10 +128,11 @@ pub trait DecodeHook: Send {
     fn ignore_eos(&self) -> bool {
         false
     }
-    /// Whether any step may get a mask. Speculative decoding (006) samples drafted positions
-    /// without one, so it runs only under hooks that never mask.
-    fn masks(&self) -> bool {
-        true
+    /// How many leading tokens of `draft` may follow the output so far without a mask at any of
+    /// their positions or at the one after them. Speculative decoding samples those without
+    /// one, so it drafts no further.
+    fn unmasked(&self, _draft: &[u32]) -> usize {
+        0
     }
 }
 
@@ -153,15 +152,15 @@ pub struct GenerateRequest {
     pub hook: Option<Box<dyn DecodeHook>>,
     /// Tool-call delimiters of the model's syntax, for the loop guard.
     pub call_fence: Option<CallFence>,
-    /// Who waits for it (026: a pool member's id; `None` for this Mac): waiting requests are
+    /// Who waits for it (a pool member's id; `None` for this Mac): waiting requests are
     /// served in turns between them.
     pub turn: Option<String>,
-    /// Speculative decoding may run (006; the engine handle also applies the server's setting).
+    /// Speculative decoding may run (the engine handle also applies the server's setting).
     pub speculate: bool,
     /// Collect worker milestones for the short local status history.
     pub diagnostics: bool,
     /// A side request (`x-claude-code-request-class: auxiliary`): admitted before normal ones
-    /// when a lane frees (011 FR-005).
+    /// when a lane frees.
     pub auxiliary: bool,
 }
 
@@ -192,7 +191,7 @@ pub enum FinishReason {
         eos_token: Option<u32>,
     },
     Length,
-    /// The loop guard ended a repeating output (D033).
+    /// The loop guard ended a repeating output.
     Repetition,
     Cancelled,
     /// Refused before any processing.
@@ -241,7 +240,7 @@ pub enum Failure {
     /// The output could not be decoded to text. The cache is kept.
     #[error("cannot decode the output: {0}")]
     Detokenize(String),
-    /// An image could not be read (009). The cache is kept.
+    /// An image could not be read. The cache is kept.
     #[error("{0}")]
     Image(String),
     /// The engine failed or its state is unknown; the whole state was reset.
@@ -279,7 +278,7 @@ pub struct Stats {
     pub prefill_tps: f64,
     pub decode_tps: f64,
     pub miss: Option<MissReport>,
-    /// Speculative decoding (006): draft tokens verified, kept, and verify passes.
+    /// Speculative decoding: draft tokens verified, kept, and verify passes.
     pub drafted: u32,
     pub accepted: u32,
     pub passes: u32,
@@ -293,14 +292,14 @@ pub enum Event {
         max_tokens: u32,
         miss: Option<MissReport>,
         excerpt: Option<Arc<Excerpt>>,
-        /// The lane it runs on (011).
+        /// The lane it runs on.
         lane: u32,
     },
     Progress {
         done: u32,
         total: u32,
     },
-    /// A verify pass (006) ran: `drafted` tokens checked, `accepted` kept; its tokens follow.
+    /// A verify pass ran: `drafted` tokens checked, `accepted` kept; its tokens follow.
     Verified {
         model: bool,
         rows: Option<u32>,
@@ -349,7 +348,6 @@ struct Turn {
     text_ends: Vec<usize>,
     decoded_bytes: usize,
     emitted_bytes: usize,
-    captured: Vec<Checkpoint>,
 }
 
 impl Turn {
@@ -411,21 +409,15 @@ pub fn out_of_memory(needed: u32, reached: u32, detail: &str) -> String {
     )
 }
 
-/// Retries `op` after the store evicts, while `NeedsMemory` can be satisfied; then after
-/// dropping this request's own checkpoints, shallowest first: they save later work and must never
-/// cost this request its memory.
+/// Retries `op` while it needs memory that the store can still free.
 pub(crate) fn with_memory<E: Engine, T>(
     engine: &mut E,
     store: &mut PrefixStore,
-    captured: &mut Vec<Checkpoint>,
     mut op: impl FnMut(&mut E) -> Result<T, EngineError>,
 ) -> Result<T, Failure> {
     loop {
         match op(engine) {
             Err(EngineError::NeedsMemory { bytes }) if store.evict(engine, bytes, None) > 0 => {}
-            Err(EngineError::NeedsMemory { .. }) if !captured.is_empty() => {
-                engine.drop_checkpoint(captured.remove(0).id);
-            }
             result => return result.map_err(Failure::from),
         }
     }
@@ -453,7 +445,7 @@ fn looping(output: &[u32]) -> bool {
 /// What a step of a job left: go on, or it ended (with its finish reason, or a failure).
 pub type Next = Result<Option<FinishReason>, Failure>;
 
-/// One request on one lane (011), advanced a step at a time by the scheduler: [`Job::start`],
+/// One request on one lane, advanced a step at a time by the scheduler: [`Job::start`],
 /// then each prefill chunk ([`Job::next_chunk`], [`Job::chunk_done`]), then decode rounds, then
 /// [`Job::finish`]. Every call expects the job's lane selected in the store and the engine.
 pub struct Job<'a> {
@@ -472,7 +464,7 @@ pub struct Job<'a> {
     prefill_started: Instant,
     /// The stop matcher and output limit, from the start until decoding begins.
     ready: Option<(StopMatcher, u32)>,
-    /// Prompt tokens plus the clamped output limit, held while the job runs (FR-007).
+    /// Prompt tokens plus the clamped output limit, held while the job runs.
     pub reservation: u32,
 }
 
@@ -486,6 +478,7 @@ struct Decode {
     ignore_eos: bool,
     limit: u32,
     max_draft: usize,
+    /// Prompt lookup over the prompt and the output, built by the first round that drafts.
     drafter: Option<Drafter>,
     pace: Pace,
     /// The token fed next.
@@ -524,7 +517,6 @@ impl<'a> Job<'a> {
             text_ends: Vec::new(),
             decoded_bytes: 0,
             emitted_bytes: 0,
-            captured: Vec::new(),
         };
         Self {
             request,
@@ -551,7 +543,7 @@ impl<'a> Job<'a> {
         Some(request.max_tokens.min(room))
     }
 
-    /// What it reserves when admitted: its prompt and its clamped output limit (FR-007).
+    /// What it reserves when admitted: its prompt and its clamped output limit.
     pub fn need(request: &GenerateRequest, capacity: u32) -> u32 {
         let len = request.prompt.len();
         Self::limit(request, capacity).map_or(len, |limit| len + limit)
@@ -577,7 +569,7 @@ impl<'a> Job<'a> {
         Some(&self.request.prompt.tokens[self.at as usize..end as usize])
     }
 
-    /// Gives the selected lane this request's images (009); before every chunk and decoding,
+    /// Gives the selected lane this request's images; before every chunk and decoding,
     /// since another request may have used the lane meanwhile.
     pub fn media<E: Engine>(&self, engine: &mut E) -> Result<(), Failure> {
         let spans: Vec<_> = self
@@ -622,7 +614,7 @@ impl<'a> Job<'a> {
         self.sink.flush()
     }
 
-    /// Validates, plans the reuse (003 `prepare`) and reports `Started`.
+    /// Validates, plans the reuse (`prepare`) and reports `Started`.
     pub fn start<E: Engine>(
         &mut self,
         engine: &mut E,
@@ -709,10 +701,7 @@ impl<'a> Job<'a> {
         self.at = end;
         self.turn.prefilled = end;
         if self.checkpoints.contains(&end) {
-            let checkpoint = with_memory(engine, store, &mut self.turn.captured, |engine| {
-                engine.checkpoint()
-            })?;
-            self.turn.captured.push(checkpoint);
+            store.capture(engine, &self.request.prompt)?;
         }
         let total = (self.request.prompt.len() - 1).saturating_sub(self.resume);
         if !self.sink.send(Event::Progress {
@@ -739,10 +728,9 @@ impl<'a> Job<'a> {
         let mut hook = self.request.hook.take();
         let ignore_eos = hook.as_ref().is_some_and(|hook| hook.ignore_eos());
         let mask = hook.as_mut().and_then(|hook| hook.first_mask());
-        // Speculative decoding (006): prompt lookup over the prompt and the reply, verified
+        // Speculative decoding: prompt lookup over the prompt and the reply, verified
         // exactly.
-        let max_draft = if self.request.speculate && hook.as_ref().is_none_or(|hook| !hook.masks())
-        {
+        let max_draft = if self.request.speculate {
             engine.max_draft() as usize
         } else {
             0
@@ -757,7 +745,7 @@ impl<'a> Job<'a> {
             ignore_eos,
             limit,
             max_draft,
-            drafter: (max_draft > 0).then(|| Drafter::new(tokens)),
+            drafter: None,
             pace: Pace::default(),
             last: tokens[tokens.len() - 1],
             started: None,
@@ -774,7 +762,7 @@ impl<'a> Job<'a> {
         self.decoding.as_mut().expect("decoding").mask.take()
     }
 
-    /// One decode round of this job alone: a step, or (`solo`, 006) a verify of a draft.
+    /// One decode round of this job alone: a step, or (`solo`) a verify of a draft.
     pub fn decode_round<E: Engine>(
         &mut self,
         engine: &mut E,
@@ -785,14 +773,7 @@ impl<'a> Job<'a> {
         if self.cancelled() {
             return Ok(Some(FinishReason::Cancelled));
         }
-        if self
-            .turn
-            .stats
-            .generated_tokens
-            .is_multiple_of(PRESSURE_EVERY)
-        {
-            relieve_pressure(engine, store, pressure);
-        }
+        relieve_pressure(engine, store, pressure);
         let round = Instant::now();
         let d = self.decoding.as_mut().expect("decoding");
         // Room for the draft: the output limit counts every committed token, the final sample
@@ -800,36 +781,42 @@ impl<'a> Job<'a> {
         let room = (d.limit - self.turn.stats.generated_tokens).saturating_sub(1) as usize;
         let last = d.last;
         let mut model_draft = false;
-        let draft = match &d.drafter {
-            Some(drafter) if solo && d.mask.is_none() && d.pace.drafting() => {
-                // A full prompt-lookup match costs nothing to make; otherwise the engine's own
-                // drafter (030), when it has one. Either way the verify keeps only what plain
-                // decoding samples.
-                let n = d.max_draft.min(room);
-                let lookup = drafter.draft(n);
-                if lookup.len() >= n || engine.info().drafter.is_none() {
-                    lookup
-                } else {
-                    match engine.draft(last, n.min(MODEL_DRAFT) as u32) {
-                        Ok(model) if !model.is_empty() => {
-                            model_draft = true;
-                            model
-                        }
-                        _ => lookup,
+        // Never at the first step (the pace needs a plain one first), so indexing the prompt does
+        // not delay the first token.
+        let drafting = solo && d.max_draft > 0 && d.mask.is_none() && d.pace.drafting();
+        let mut draft = if drafting {
+            let drafter = d.drafter.get_or_insert_with(|| {
+                Drafter::new(&[&self.request.prompt.tokens[..], &self.turn.output].concat())
+            });
+            // A full prompt-lookup match costs nothing to make; otherwise the engine's own
+            // drafter, when it has one. Either way the verify keeps only what plain
+            // decoding samples.
+            let n = d.max_draft.min(room);
+            let lookup = drafter.draft(n);
+            if lookup.len() >= n || engine.info().drafter.is_none() {
+                lookup
+            } else {
+                match engine.draft(last, n.min(MODEL_DRAFT) as u32) {
+                    Ok(model) if !model.is_empty() => {
+                        model_draft = true;
+                        model
                     }
+                    _ => lookup,
                 }
             }
-            _ => Vec::new(),
+        } else {
+            Vec::new()
         };
+        if let Some(hook) = &d.hook {
+            draft.truncate(hook.unmasked(&draft));
+        }
         let committed = if draft.is_empty() {
-            let step = with_memory(engine, store, &mut self.turn.captured, |engine| {
-                engine.forward(last)
-            })?;
+            let step = with_memory(engine, store, |engine| engine.forward(last))?;
             let mask = d.mask.take();
             vec![engine.sample(step, &self.request.sampling, mask.as_ref())?]
         } else {
             let sampling = self.request.sampling;
-            let verification = with_memory(engine, store, &mut self.turn.captured, |engine| {
+            let verification = with_memory(engine, store, |engine| {
                 engine.verify(last, &draft, &sampling)
             })?;
             let committed = verification.tokens;
@@ -977,12 +964,7 @@ impl<'a> Job<'a> {
         reason
     }
 
-    /// This request's own checkpoints so far (dropped first when memory runs out).
-    pub fn captured(&mut self) -> &mut Vec<Checkpoint> {
-        &mut self.turn.captured
-    }
-
-    /// Ends the job: the state keeps what it committed (003 `commit`), or everything is dropped
+    /// Ends the job: the state keeps what it committed (`commit`), or everything is dropped
     /// after a backend failure. Its lane must be selected. Returns the report and the sink,
     /// which may still hold events for the client.
     pub fn finish<E: Engine>(
@@ -1009,11 +991,8 @@ impl<'a> Job<'a> {
         let prefilled = match reason {
             FinishReason::Rejected(_) => 0,
             FinishReason::Error(Failure::Backend(_)) => {
-                for checkpoint in turn.captured {
-                    engine.drop_checkpoint(checkpoint.id);
-                }
                 store.clear(engine);
-                // The state is unknown (a move failed half-way poisons the engine, FR-028):
+                // The state is unknown (a move failed half-way poisons the engine):
                 // `reset_all` clears the poison; the store already holds nothing.
                 engine.reset_all();
                 engine.select(store.lane());
@@ -1029,7 +1008,7 @@ impl<'a> Job<'a> {
                 } else {
                     turn.prefilled
                 };
-                let reached = store.commit(engine, prompt, &committed, target, turn.captured);
+                let reached = store.commit(engine, prompt, &committed, target);
                 reached.min(prompt.len())
             }
         };
@@ -1122,6 +1101,33 @@ mod tests {
         assert_eq!(text(&r.events), "ok");
         assert_eq!(r.finished.stats.generated_tokens, 2);
         assert_eq!(engine.tokens(), ids("hellook"));
+    }
+
+    #[test]
+    fn pressure_is_seen_at_the_next_decode_round() {
+        struct Raise<'a>(&'a PressureGauge, u32);
+        impl EventSink for Raise<'_> {
+            fn send(&mut self, event: Event) -> bool {
+                if matches!(event, Event::Token { .. }) {
+                    self.1 += 1;
+                    if self.1 == 3 {
+                        self.0.raise(Pressure::Warning);
+                    }
+                }
+                true
+            }
+        }
+        let gauge = PressureGauge::default();
+        let mut store = store();
+        generate(
+            &mut ScriptedEngine::new(ids("a short reply"), 1_000),
+            &mut store,
+            &mut byte_tokenizer().stream(),
+            request(ids("hello"), 10),
+            &mut Raise(&gauge, 0),
+            &gauge,
+        );
+        assert_eq!(store.stats().pressure_events, 1);
     }
 
     #[test]
@@ -1258,14 +1264,14 @@ mod tests {
         fn ignore_eos(&self) -> bool {
             true
         }
-        fn masks(&self) -> bool {
-            false
+        fn unmasked(&self, draft: &[u32]) -> usize {
+            draft.len()
         }
     }
 
     #[test]
     fn xapi_loop_guard_off_with_ignore_eos() {
-        // Forced-length runs (bench, FR-031) generate repeating output to the limit.
+        // Forced-length runs (bench) generate repeating output to the limit.
         let script: Vec<u32> = ids("ab").into_iter().cycle().take(2_000).collect();
         let mut engine = ScriptedEngine::new(script, 100_000);
         let mut store = store();
@@ -1436,7 +1442,7 @@ mod tests {
         }
     }
 
-    /// One request with speculation off and on (006), on an attention-only and a hybrid engine:
+    /// One request with speculation off and on, on an attention-only and a hybrid engine:
     /// the same events, finish, stats, live state and cache; returns the speculative run's
     /// drafted and accepted counts.
     fn same_with_speculation(
@@ -1624,6 +1630,32 @@ mod tests {
         let script: Vec<u32> = ids("ab").into_iter().cycle().take(2_000).collect();
         let (drafted, accepted) = same_with_speculation(&script, &ids("x"), 1_500, None, |_| {});
         assert!(accepted > drafted / 2, "a repeating reply drafts itself");
+    }
+
+    #[test]
+    fn drafts_end_where_the_hook_may_mask() {
+        /// Never masks, but says it may after two more tokens.
+        struct Two;
+        impl DecodeHook for Two {
+            fn on_token(&mut self, _id: u32) -> Option<TokenMask> {
+                None
+            }
+            fn unmasked(&self, draft: &[u32]) -> usize {
+                draft.len().min(2)
+            }
+        }
+        let prompt = ids("the quick brown fox jumps over the lazy dog. the quick");
+        let script = ids(" brown fox jumps over the lazy dog.");
+        let (_, accepted) = same_with_speculation(&script, &prompt, 100, None, |r| {
+            r.hook = Some(Box::new(Two));
+        });
+        assert!(accepted > 0);
+        let mut engine = ScriptedEngine::new(script, 10_000);
+        engine.max_draft = 7;
+        let mut req = request(prompt, 100);
+        req.hook = Some(Box::new(Two));
+        let stats = run(&mut engine, &mut store(), req).finished.stats;
+        assert!(stats.passes > 0 && stats.drafted <= 2 * stats.passes);
     }
 
     #[test]

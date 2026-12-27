@@ -1,21 +1,21 @@
-//! Parallel lanes (011): the scheduler that runs the jobs of up to four lanes on the engine
+//! Parallel lanes: the scheduler that runs the jobs of up to four lanes on the engine
 //! thread.
 //!
 //! Each iteration delivers held events, ends cancelled jobs, advances prefill and decodes:
 //!
 //! - **Prefill**: a layer per iteration of the chunk of the reading job with the fewest prompt
-//!   tokens left (FR-019), so a short prompt that arrives takes over from a long one at the next
+//!   tokens left, so a short prompt that arrives takes over from a long one at the next
 //!   layer (the long one's chunk waits, paused, on its lane), and decoding lanes step once
-//!   prefill has had [`PREFILL_SHARE`] decode steps' worth of time (FR-003). One lane runs
+//!   prefill has had [`PREFILL_SHARE`] decode steps' worth of time. One lane runs
 //!   whole chunks (`prefill_chunk`), as it always did.
 //! - **Decode**: every decoding job whose client takes events, in one batched step
 //!   (`forward_lanes`, `sample_lanes`); a job alone takes its own `forward`/`sample`, and
-//!   verifies drafts (006) only while it is the only busy job (FR-015).
+//!   verifies drafts only while it is the only busy job.
 //! - **Events** never block the thread: a job whose client stops reading waits (its events
 //!   held) while the others go on, and is cancelled after the stall timeout. A finished job's
 //!   held events are delivered before its `Finished`.
 //!
-//! With one busy job the engine sees exactly the calls one lane always made (FR-002).
+//! With one busy job the engine sees exactly the calls one lane always made.
 
 use crate::cache::PrefixStore;
 use crate::runtime::generate::{Delivery, EventSink, Failure, FinishReason, Finished, Job, Next};
@@ -32,7 +32,7 @@ struct Running<'a, T> {
     tag: T,
     /// Its prefill chunk is in flight (begun, possibly paused between layers).
     in_flight: bool,
-    /// Admission order (ties of FR-019).
+    /// Admission order, which breaks ties.
     order: u64,
 }
 
@@ -76,10 +76,6 @@ impl<'a, T> Lanes<'a, T> {
         }
     }
 
-    pub fn lanes(&self) -> usize {
-        self.jobs.len()
-    }
-
     /// Lanes without a job.
     pub fn free(&self) -> Vec<usize> {
         (0..self.jobs.len())
@@ -97,7 +93,7 @@ impl<'a, T> Lanes<'a, T> {
         self.busy() > 0 || !self.draining.is_empty()
     }
 
-    /// Context the running jobs reserve (FR-007).
+    /// Context the running jobs reserve.
     pub fn reserved(&self) -> u32 {
         self.jobs.iter().flatten().map(|r| r.job.reservation).sum()
     }
@@ -109,21 +105,22 @@ impl<'a, T> Lanes<'a, T> {
         engine: &mut E,
         store: &mut PrefixStore,
         pressure: &PressureGauge,
-        mut job: Job<'a>,
+        job: Job<'a>,
         tag: T,
     ) {
         let lane = job.lane;
         debug_assert!(self.jobs[lane].is_none(), "a free lane");
-        store.select(engine, lane);
-        store.set_busy(lane, true);
-        let started = job.start(engine, store, pressure);
         self.admitted += 1;
-        self.jobs[lane] = Some(Running {
+        // Held before it starts, so a panic in there still answers it (`fail_all`).
+        let running = self.jobs[lane].insert(Running {
             job,
             tag,
             in_flight: false,
             order: self.admitted,
         });
+        store.select(engine, lane);
+        store.set_busy(lane, true);
+        let started = running.job.start(engine, store, pressure);
         self.settle(engine, store, lane, started);
     }
 
@@ -184,7 +181,7 @@ impl<'a, T> Lanes<'a, T> {
         pressure: &PressureGauge,
         waiting: &[bool],
     ) -> bool {
-        // The reading job with the fewest tokens left (FR-019); with several lanes it takes over
+        // The reading job with the fewest tokens left; with several lanes it takes over
         // from a longer one between two layers.
         let Some(lane) = (0..self.jobs.len())
             .filter_map(|l| self.jobs[l].as_ref().map(|r| (l, r)))
@@ -202,7 +199,7 @@ impl<'a, T> Lanes<'a, T> {
         store.select(engine, lane);
         let running = self.jobs[lane].as_mut().expect("busy");
         let cancel = running.job.request.cancel.clone();
-        // Images (009): this lane's spans, and the next chunk's images encoded first.
+        // Images: this lane's spans, and the next chunk's images encoded first.
         if !running.in_flight {
             let ready = running
                 .job
@@ -223,7 +220,7 @@ impl<'a, T> Lanes<'a, T> {
         if engine.lanes() == 1 {
             // One lane: the whole chunk, as one lane always ran it.
             let tokens = running.job.next_chunk().expect("reading").to_vec();
-            let ran = with_memory(engine, store, running.job.captured(), |engine| {
+            let ran = with_memory(engine, store, |engine| {
                 engine.prefill_chunk(&tokens, &cancel)
             });
             let next = match ran {
@@ -236,9 +233,7 @@ impl<'a, T> Lanes<'a, T> {
         }
         if !running.in_flight {
             let tokens = running.job.next_chunk().expect("reading").to_vec();
-            let begun = with_memory(engine, store, running.job.captured(), |engine| {
-                engine.begin_chunk(&tokens)
-            });
+            let begun = with_memory(engine, store, |engine| engine.begin_chunk(&tokens));
             if let Err(failure) = begun {
                 self.end(engine, store, lane, Err(failure));
                 return true;
@@ -294,7 +289,7 @@ impl<'a, T> Lanes<'a, T> {
         }
         let began = Instant::now();
         if let [lane] = decoders[..] {
-            // One decoding job: its own step, a verify when it is the only job (FR-015).
+            // One decoding job: its own step, a verify when it is the only job.
             let solo = self.busy() == 1;
             store.select(engine, lane);
             let running = self.jobs[lane].as_mut().expect("busy");
@@ -317,12 +312,6 @@ impl<'a, T> Lanes<'a, T> {
                         let lane = rows[row].0;
                         store.select(engine, lane);
                         if store.evict(engine, bytes, None) > 0 {
-                            continue;
-                        }
-                        let running = self.jobs[lane].as_mut().expect("busy");
-                        if let Some(c) = running.job.captured().first().map(|c| c.id) {
-                            running.job.captured().remove(0);
-                            engine.drop_checkpoint(c);
                             continue;
                         }
                         let e = EngineError::NeedsMemory { bytes };
@@ -357,11 +346,12 @@ impl<'a, T> Lanes<'a, T> {
                     .collect();
                 let sampled = engine.sample_lanes(picks);
                 for (&lane, token) in decoders.iter().zip(sampled) {
+                    // Another lane's backend failure in this step ended every job.
+                    let Some(running) = &mut self.jobs[lane] else {
+                        continue;
+                    };
                     let next = match token {
-                        Ok(token) => {
-                            let running = self.jobs[lane].as_mut().expect("busy");
-                            running.job.commit(&[token], false, began)
-                        }
+                        Ok(token) => running.job.commit(&[token], false, began),
                         Err(e) => Err(Failure::from(e)),
                     };
                     self.settle(engine, store, lane, next);

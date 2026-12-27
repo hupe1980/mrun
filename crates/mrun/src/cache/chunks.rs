@@ -1,11 +1,11 @@
-//! Prefill chunk plan (D028: the runtime owns it; 003 FR-005). From position 0, the next end
+//! Prefill chunk plan (the runtime owns it). From position 0, the next end
 //! after `s` is the first checkpoint mark in `(s, s + chunk_len(s)]`, else the last message
 //! boundary in `[s + 256, s + chunk_len(s)]`, else `s + chunk_len(s)`. A pure function of the
 //! prompt (tokens and marks): never of the resume position, cache state or traffic, so a request
-//! served from the cache and a recomputation from empty state split its prompt alike (D049). A
+//! served from the cache and a recomputation from empty state split its prompt alike. A
 //! request resuming at `r` runs the planned ends above `r` ([`above`]). `chunk_len` is the
 //! engine's ([`ModelInfo::chunk_len`]: the memory-bound schedule, lowered where the warm-up
-//! calibration found a layer slower than 250 ms; fixed for the process, D059), so the runtime and
+//! calibration found a layer slower than 250 ms; fixed for the process), so the runtime and
 //! the engine agree and the plan stays a pure function of the prompt for a given engine.
 
 use crate::chat::prompt::RenderedPrompt;
@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn the_plan_ignores_the_resume_position() {
-        // Property (FR-005): for any prompt and any resume, the ends a resumed request runs are
+        // Property: for any prompt and any resume, the ends a resumed request runs are
         // the full plan's ends above it.
         let mut seed = 0x2545_f491_u64;
         let mut rand = |n: u32| {

@@ -47,7 +47,7 @@
   --reused: #34c759;
   --computed: rgba(120, 120, 128, 0.32);
   --attention: #a35200;  --attention-fill: rgba(255, 149, 0, 0.7);
-  /* Mac pool (026): one colour per Mac on the ring, the host first. */
+  /* Mac pool: one colour per Mac on the ring, the host first. */
   --pool-1: #007aff; --pool-2: #af52de; --pool-3: #30b0c7; --pool-4: #ff9500;
   --pool-5: #ff2d55; --pool-6: #5856d6; --pool-7: #34c759; --pool-8: #a2845e;
 
@@ -238,7 +238,7 @@ button {
   max-width: 62ch;
 }
 
-/* Skeleton rows (019 FR-017): the final layout's shape, no shimmer under Reduce Motion. */
+/* Skeleton rows: the final layout's shape, no shimmer under Reduce Motion. */
 .skeleton {
   display: block;
   height: 12px;
@@ -288,7 +288,7 @@ textarea {
   }
 }
 
-/* On/off preferences are switches, as in System Settings (019 FR-013): a native checkbox with
+/* On/off preferences are switches, as in System Settings: a native checkbox with
    role="switch", so Space toggles it and VoiceOver says "switch, on". */
 input[type="checkbox"][role="switch"] {
   appearance: none;
@@ -323,4 +323,15 @@ input[type="checkbox"][role="switch"]:checked::after {
 input[type="checkbox"][role="switch"]:focus-visible {
   outline: 3px solid var(--focus);
   outline-offset: 2px;
+}
+
+/* Sheets (lib/modal): their component places them; the page behind is dimmed. */
+dialog {
+  inset: auto;
+  max-width: none;
+  margin: 0;
+  color: inherit;
+}
+dialog::backdrop {
+  background: rgba(0, 0, 0, 0.2);
 }

@@ -1,16 +1,22 @@
-//! Parallel lanes (011) on `ScriptedEngine` through the engine worker: a side request streams
-//! while the main turn reads its prompt (US1), subagents run at once and their second fan-out
-//! finds the prefix on both lanes while the main conversation stays cached (US2), reservations
-//! that do not fit wait (US3), and a cancelled, failed or stalled lane ends alone (US4).
+//! Parallel lanes on `ScriptedEngine` through the engine worker: a side request streams
+//! while the main turn reads its prompt, subagents run at once and their second fan-out
+//! finds the prefix on both lanes while the main conversation stays cached, reservations
+//! that do not fit wait, and a cancelled, failed or stalled lane ends alone.
 
 mod common;
 
 use common::{TOKENIZER, ids};
+use mrun::cache::{CacheMode, PrefixStore};
 use mrun::chat::prompt::RenderedPrompt;
 use mrun::chat::tokenizer::test_support::byte_tokenizer;
-use mrun::runtime::generate::{Event, FinishReason, Finished, GenerateRequest};
+use mrun::runtime::generate::{Event, EventSink, FinishReason, Finished, GenerateRequest, Job};
 use mrun::runtime::handle::{EngineHandle, Generation};
-use mrun::runtime::scripted::ScriptedEngine;
+use mrun::runtime::lanes::Lanes;
+use mrun::runtime::pressure::PressureGauge;
+use mrun::runtime::scripted::{KV_BYTES, ScriptedEngine};
+use mrun_engine::Engine;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -258,6 +264,114 @@ fn a_client_that_stops_reading_does_not_stall_the_other_lane() {
         .wait()
         .unwrap();
     assert_eq!(after.reason, FinishReason::Length);
+}
+
+/// The scheduler driven by hand, so the engine can be inspected between runs.
+struct Bench {
+    engine: ScriptedEngine,
+    store: PrefixStore,
+}
+
+/// A sink the test reads after its job ended.
+#[derive(Clone, Default)]
+struct Shared(Rc<RefCell<Vec<Event>>>);
+
+impl EventSink for Shared {
+    fn send(&mut self, event: Event) -> bool {
+        self.0.borrow_mut().push(event);
+        true
+    }
+}
+
+impl Shared {
+    fn ids(&self) -> Vec<u32> {
+        let id = |e: &Event| match e {
+            Event::Token { id, .. } => Some(*id),
+            _ => None,
+        };
+        self.0.borrow().iter().filter_map(id).collect()
+    }
+}
+
+impl Bench {
+    fn new(engine: ScriptedEngine) -> Self {
+        let mut store = PrefixStore::new(CacheMode::Cached);
+        store.set_lanes(engine.lanes());
+        Self { engine, store }
+    }
+
+    /// Runs `(lane, request)` together; their output tokens and `Finished`, by position.
+    fn run(&mut self, requests: Vec<(usize, GenerateRequest)>) -> Vec<(Vec<u32>, Finished)> {
+        let pressure = PressureGauge::default();
+        let mut lanes: Lanes<'_, usize> = Lanes::new(self.engine.lanes(), Duration::MAX);
+        let mut out: Vec<(Shared, Option<Finished>)> = Vec::new();
+        for (i, (lane, request)) in requests.into_iter().enumerate() {
+            let sink = Shared::default();
+            let job = Job::new(request, lane, Box::new(sink.clone()), TOKENIZER.stream());
+            lanes.admit(&mut self.engine, &mut self.store, &pressure, job, i);
+            out.push((sink, None));
+        }
+        while lanes.active() {
+            let (ready, _) = lanes.step(&mut self.engine, &mut self.store, &pressure);
+            for (i, finished) in ready {
+                out[i].1 = Some(finished);
+            }
+        }
+        for lane in 0..self.engine.lanes() {
+            self.store.select(&mut self.engine, lane);
+            assert_eq!(
+                self.engine.tokens(),
+                self.store.live_tokens(),
+                "lane {lane}"
+            );
+            self.store.assert_invariants(&self.engine);
+        }
+        out.into_iter()
+            .map(|(sink, finished)| (sink.ids(), finished.expect("finished")))
+            .collect()
+    }
+}
+
+/// A reply the loop guard lets through.
+fn varied(len: usize) -> Vec<u32> {
+    let mut x = 7u32;
+    let text: String = (0..len)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            char::from(b'a' + (x >> 16) as u8 % 26)
+        })
+        .collect();
+    ids(&text)
+}
+
+#[test]
+fn a_batched_step_that_needs_memory_feeds_no_token_twice() {
+    // Lane 0's reservation is allocated at once; lane 1 grows once, 4,109 tokens into its reply,
+    // while lane 0 has a pipelined step pending and a stored conversation fills the memory.
+    let script = varied(4_201);
+    let engine = ScriptedEngine::new(script.clone(), 12_000)
+        .with_lanes(2)
+        .with_state_capacity_bytes((4_500 + 4_608 + 2_000) * KV_BYTES);
+    let mut bench = Bench::new(engine);
+    let old = bench.run(vec![(0, request(text(2_000, 'o'), 1))]);
+    assert_eq!(old[0].1.reason, FinishReason::Length);
+    let (a, b) = (text(300, 'a'), text(500, 'b'));
+    let both = bench.run(vec![
+        (0, request(a.clone(), 4_200)),
+        (1, request(b.clone(), 4_200)),
+    ]);
+    assert_eq!(bench.store.stats().evicted_total, 1, "the old conversation");
+    for (lane, prompt) in [(0, a), (1, b)] {
+        let (tokens, finished) = &both[lane];
+        assert_eq!(finished.reason, FinishReason::Length);
+        // The old conversation took lane 0's first token.
+        let script = script[1 - lane..].to_vec();
+        let mut alone = Bench::new(ScriptedEngine::new(script, 12_000));
+        let solo = alone.run(vec![(0, request(prompt, 4_200))]);
+        assert_eq!(*tokens, solo[0].0);
+        bench.store.select(&mut bench.engine, lane);
+        assert_eq!(bench.engine.tokens(), alone.engine.tokens(), "lane {lane}");
+    }
 }
 
 #[test]

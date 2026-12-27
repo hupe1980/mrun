@@ -1,8 +1,8 @@
-//! What the rest of the system holds (D062): the memory macOS can hand out without swapping and
+//! What the rest of the system holds: the memory macOS can hand out without swapping and
 //! the largest other processes by resident memory. Read through `sysctl` (`kern.memorystatus_level`,
 //! the kernel's own measure), `vm_stat` as a fallback, and `ps` (no unsafe
 //! code, no arguments of other processes: names only); the parsers are pure and tested. Outside
-//! macOS nothing is read and callers fall back to D048's budget.
+//! macOS nothing is read and callers fall back to the working set.
 
 /// Bytes macOS can hand out without swapping: free + inactive + purgeable + speculative pages,
 /// from `vm_stat` text. `None` when the page size or the free count is missing.
@@ -118,7 +118,7 @@ pub fn parse_ps(text: &str) -> Vec<Process> {
 
 /// Every process but this one, largest resident memory first; empty when `ps` fails.
 pub fn processes() -> Vec<Process> {
-    let Ok(out) = std::process::Command::new("ps")
+    let Ok(out) = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,rss=,comm="])
         .output()
     else {

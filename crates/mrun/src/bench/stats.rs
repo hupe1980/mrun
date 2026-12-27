@@ -1,13 +1,16 @@
-//! Statistics of a run (005 FR-004, D038).
+//! Statistics of a run.
 //!
 //! - A cell's summary: min, median and max always; nearest-rank p95 and the interquartile range
 //!   only from 20 samples, where they mean something.
 //! - Comparisons: mrun's speed-up over another system with a bootstrap 95 % interval. Agent cells
 //!   pair turns (the same turn of the same trace on both systems) and summarize the per-turn
-//!   ratios by their geometric mean; synthetic cells, which have no pairing, compare medians and
-//!   resample each side on its own. Resampling is seeded, so the same samples give the same
-//!   interval.
+//!   ratios by their geometric mean. Turns of one conversation share its prefix and its luck, so
+//!   whole conversations are resampled, not turns. Synthetic cells, which have no pairing,
+//!   compare medians and resample each side on its own. Resampling is seeded, so the same samples
+//!   give the same interval.
 
+/// Conversations needed before a paired comparison gets a verdict.
+pub const MIN_CLUSTERS: usize = 5;
 /// Samples needed before p95 and IQR are reported.
 pub const MIN_FOR_SPREAD: usize = 20;
 /// Bootstrap resamples per interval.
@@ -121,16 +124,22 @@ fn percentile_interval(estimate: f64, mut stats: Vec<f64>) -> Interval {
     }
 }
 
-/// Paired comparison: `ratios[i]` is mrun's speed-up on turn `i`. The estimate is their geometric
-/// mean; the interval resamples turns with replacement.
-pub fn paired(ratios: &[f64], resamples: u32, seed: u64) -> Option<Interval> {
-    let estimate = geometric_mean(ratios)?;
-    let logs: Vec<f64> = ratios.iter().map(|r| r.ln()).collect();
-    let n = logs.len();
+/// Paired comparison: each cluster holds mrun's speed-ups on the turns of one conversation. The
+/// estimate is the geometric mean over all turns; the interval resamples clusters with
+/// replacement.
+pub fn paired(clusters: &[Vec<f64>], resamples: u32, seed: u64) -> Option<Interval> {
+    let estimate = geometric_mean(&clusters.concat())?;
+    let sums: Vec<(f64, usize)> = clusters
+        .iter()
+        .filter(|c| !c.is_empty())
+        .map(|c| (c.iter().map(|r| r.ln()).sum(), c.len()))
+        .collect();
     let mut rng = SplitMix(seed);
     let stats = (0..resamples.max(1))
         .map(|_| {
-            let sum: f64 = (0..n).map(|_| logs[rng.below(n)]).sum();
+            let (sum, n) = (0..sums.len())
+                .map(|_| sums[rng.below(sums.len())])
+                .fold((0.0, 0), |(s, n), (cs, cn)| (s + cs, n + cn));
             (sum / n as f64).exp()
         })
         .collect();
@@ -190,17 +199,39 @@ mod tests {
         assert!(geometric_mean(&[1.0, f64::NAN]).is_none());
     }
 
+    /// Every ratio its own conversation.
+    fn apart(ratios: &[f64]) -> Vec<Vec<f64>> {
+        ratios.iter().map(|r| vec![*r]).collect()
+    }
+
+    #[test]
+    fn turns_of_one_conversation_do_not_narrow_the_interval() {
+        // Six conversations, each uniformly faster or slower: 20 turns each add no evidence.
+        let per_conversation = [0.8, 1.3, 0.9, 1.25, 0.85, 1.2];
+        let width = |i: Interval| i.high - i.low;
+        let one = paired(&apart(&per_conversation), RESAMPLES, SEED).unwrap();
+        let many: Vec<Vec<f64>> = per_conversation.iter().map(|r| vec![*r; 20]).collect();
+        let clustered = paired(&many, RESAMPLES, SEED).unwrap();
+        assert!((width(clustered) - width(one)).abs() < 1e-9);
+        // Treating the same turns as independent would claim over four times the precision.
+        let naive = paired(&apart(&many.concat()), RESAMPLES, SEED).unwrap();
+        assert!(
+            width(naive) * 4.0 < width(clustered),
+            "{naive:?} {clustered:?}"
+        );
+    }
+
     #[test]
     fn constant_ratios_give_a_point_interval() {
-        let i = paired(&[2.0; 10], RESAMPLES, SEED).unwrap();
+        let i = paired(&apart(&[2.0; 10]), RESAMPLES, SEED).unwrap();
         assert!((i.estimate - 2.0).abs() < 1e-12);
         assert!((i.low - 2.0).abs() < 1e-12 && (i.high - 2.0).abs() < 1e-12);
     }
 
     #[test]
     fn paired_interval_brackets_the_estimate_and_is_reproducible() {
-        let ratios: Vec<f64> = (0..40)
-            .map(|i| 1.2 + 0.05 * f64::from(i % 7) - 0.1)
+        let ratios: Vec<Vec<f64>> = (0..40)
+            .map(|i| vec![1.2 + 0.05 * f64::from(i % 7) - 0.1])
             .collect();
         let a = paired(&ratios, RESAMPLES, SEED).unwrap();
         let b = paired(&ratios, RESAMPLES, SEED).unwrap();
@@ -219,10 +250,10 @@ mod tests {
     #[test]
     fn noisy_ratios_around_one_include_one() {
         let ratios = [0.7, 1.4, 0.8, 1.3, 1.0, 0.9, 1.1, 0.75, 1.35, 1.05];
-        let i = paired(&ratios, RESAMPLES, SEED).unwrap();
+        let i = paired(&apart(&ratios), RESAMPLES, SEED).unwrap();
         assert!(i.low < 1.0 && i.high > 1.0, "{i:?}");
         assert!(paired(&[], RESAMPLES, SEED).is_none());
-        assert!(paired(&[1.0, -1.0], RESAMPLES, SEED).is_none());
+        assert!(paired(&[vec![1.0], vec![-1.0]], RESAMPLES, SEED).is_none());
     }
 
     #[test]

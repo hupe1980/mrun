@@ -1,4 +1,4 @@
-//! Query-blocked attention (D059, FR-017): when a chunk's unfused score buffer would exceed
+//! Query-blocked attention: when a chunk's unfused score buffer would exceed
 //! `SCORE_BLOCK_BYTES`, attention runs in query blocks over the same keys. On the tiny hybrids
 //! (head dim 32, so nuvec's unfused path) blocks of a few rows are forced and compared with the
 //! unblocked run: bit-identical for bf16 checkpoints (blocks keep at least 9 rows, so nuvec stays
@@ -25,7 +25,7 @@ fn blocked_attention_matches_the_whole_chunk() {
                 engine.set_limit(64).unwrap();
                 prefill(&mut engine, body, &[5, 23]);
                 let out = next(&mut engine, *last);
-                set_score_block_bytes(mrun_engine::models::SCORE_BLOCK_BYTES_DEFAULT);
+                set_score_block_bytes(mrun_engine::models::SCORE_BLOCK_BYTES);
                 out
             };
             let whole = run(u64::MAX);

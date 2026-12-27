@@ -1,4 +1,4 @@
-//! `mrun serve` skeleton (002 T000/T001): lifecycle, readiness, the loopback guard and probes.
+//! `mrun serve` skeleton: lifecycle, readiness, the loopback guard and probes.
 
 use mrun::chat::template::ChatTemplate;
 use mrun::chat::tokenizer::test_support::byte_tokenizer;
@@ -106,7 +106,7 @@ async fn failed_load_is_reported() {
     server.shutdown().await.unwrap();
 }
 
-/// 002 SC-006: recording is a command-line decision only; no environment variable enables it.
+/// Recording is a command-line decision only; no environment variable enables it.
 #[tokio::test]
 async fn xapi_record_cli_only_audit() {
     use clap::CommandFactory;
@@ -200,7 +200,7 @@ fn serve_flags_read_mrun_environment() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("not-a-port"));
 }
 
-/// 025: a tool loop and an edited prompt land on one session's main row; the edit's excerpt
+/// A tool loop and an edited prompt land on one session's main row; the edit's excerpt
 /// shows the changed text; `/mrun/sessions` carries no text.
 #[tokio::test]
 async fn sessions_group_a_tool_loop_and_explain_an_edit() {

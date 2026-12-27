@@ -2,7 +2,7 @@
 //! to a family, plus the per-layer state layout and byte costs derived from the config. Runs
 //! before any weights are read.
 
-use super::LoadError;
+use super::{LoadError, invalid};
 use crate::engine::{LayerKind, ModelInfo};
 use serde_json::Value;
 
@@ -43,7 +43,7 @@ static FAMILIES: [Family; 4] = [
         syntax: SyntaxId::QwenXml,
         default_layers: DefaultLayers::LinearWithFullInterval,
     },
-    // Qwen3.5 dense (Qwen3.5-9B, D040): the same hybrid decoder with a dense MLP.
+    // Qwen3.5 dense (Qwen3.5-9B): the same hybrid decoder with a dense MLP.
     Family {
         name: "qwen3_5",
         keys: &[("qwen3_5", None), ("qwen3_5", Some("qwen3_5_text"))],
@@ -56,7 +56,7 @@ static FAMILIES: [Family; 4] = [
         syntax: SyntaxId::QwenXml,
         default_layers: DefaultLayers::AllFull,
     },
-    // Qwen3-8B: a reference family without an alias (D040).
+    // Qwen3-8B: a reference family without an alias.
     Family {
         name: "qwen3",
         keys: &[("qwen3", None)],
@@ -115,14 +115,21 @@ impl FamilyConfig {
         let family = lookup(model_type, text_model_type)?;
         let cfg = Fields(text_config.unwrap_or(config));
 
-        let layers = cfg.u32("num_hidden_layers")?;
+        let layers = cfg.size("num_hidden_layers", MAX_LAYERS)?;
         let layer_kinds = layer_kinds(&cfg, family.default_layers, layers)?;
-        let heads = cfg.u32("num_attention_heads")?;
-        let kv_heads = cfg.u32("num_key_value_heads")?;
+        let heads = cfg.size("num_attention_heads", MAX_DIM)?;
+        let kv_heads = cfg.size("num_key_value_heads", MAX_DIM)?;
         let head_dim = match cfg.opt_u32("head_dim")? {
-            Some(dim) => dim,
-            None => cfg.u32("hidden_size")? / heads.max(1),
+            Some(_) => cfg.size("head_dim", MAX_DIM)?,
+            None => (cfg.u32("hidden_size")? / heads).max(1),
         };
+        // nuvec's shapes are `i32` (a gated projection holds the heads twice).
+        let shaped = |key: &str, width: u64| {
+            i32::try_from(width)
+                .map(|_| width)
+                .map_err(|_| invalid(key, format!("a width of {width} is too large")))
+        };
+        shaped("head_dim", 2 * u64::from(heads) * u64::from(head_dim))?;
         let dtype = dtype_bytes(config, &cfg)?;
         let attention = layer_kinds
             .iter()
@@ -131,18 +138,18 @@ impl FamilyConfig {
         let linear = layer_kinds.len() as u64 - attention;
         let recurrent_bytes = if linear > 0 {
             let (k_heads, v_heads) = (
-                cfg.u32("linear_num_key_heads")?,
-                cfg.u32("linear_num_value_heads")?,
+                u64::from(cfg.size("linear_num_key_heads", MAX_DIM)?),
+                u64::from(cfg.size("linear_num_value_heads", MAX_DIM)?),
             );
             let (k_dim, v_dim) = (
-                cfg.u32("linear_key_head_dim")?,
-                cfg.u32("linear_value_head_dim")?,
+                u64::from(cfg.size("linear_key_head_dim", MAX_DIM)?),
+                u64::from(cfg.size("linear_value_head_dim", MAX_DIM)?),
             );
-            let kernel = cfg.u32("linear_conv_kernel_dim")?;
-            let conv_dim = u64::from(2 * k_heads * k_dim + v_heads * v_dim);
+            let kernel = u64::from(cfg.size("linear_conv_kernel_dim", MAX_DIM)?);
+            let conv_dim = shaped("linear_key_head_dim", 2 * k_heads * k_dim + v_heads * v_dim)?;
             // f32 recurrent state plus the convolution tail in the activation dtype.
-            let state = u64::from(v_heads) * u64::from(v_dim) * u64::from(k_dim) * 4;
-            let conv = u64::from(kernel.saturating_sub(1)) * conv_dim * dtype;
+            let state = v_heads * v_dim * k_dim * 4;
+            let conv = (kernel - 1) * conv_dim * dtype;
             linear * (state + conv)
         } else {
             0
@@ -152,8 +159,8 @@ impl FamilyConfig {
             layer_kinds,
             kv_heads,
             head_dim,
-            vocab: cfg.u32("vocab_size")?,
-            max_position: cfg.u32("max_position_embeddings")?,
+            vocab: cfg.size("vocab_size", i32::MAX as u32)?,
+            max_position: cfg.size("max_position_embeddings", i32::MAX as u32)?,
             kv_bytes_per_token: attention * 2 * u64::from(kv_heads) * u64::from(head_dim) * dtype,
             recurrent_bytes,
         })
@@ -176,12 +183,10 @@ impl FamilyConfig {
     }
 }
 
-fn invalid(key: &str, reason: impl Into<String>) -> LoadError {
-    LoadError::InvalidConfig {
-        key: key.to_string(),
-        reason: reason.into(),
-    }
-}
+/// Most layers and the largest head count or size a config may name: far above any model, and
+/// low enough that no byte count below overflows a `u64`.
+const MAX_LAYERS: u32 = 4096;
+const MAX_DIM: u32 = 1 << 16;
 
 /// Typed access to the (text) config object.
 struct Fields<'a>(&'a Value);
@@ -202,6 +207,15 @@ impl Fields<'_> {
 
     fn u32(&self, key: &str) -> Result<u32, LoadError> {
         self.opt_u32(key)?.ok_or_else(|| invalid(key, "is missing"))
+    }
+
+    /// A required size or count in `1..=most`.
+    fn size(&self, key: &str, most: u32) -> Result<u32, LoadError> {
+        let n = self.u32(key)?;
+        if n == 0 || n > most {
+            return Err(invalid(key, format!("{n} is not in 1..={most}")));
+        }
+        Ok(n)
     }
 }
 
@@ -417,7 +431,40 @@ mod tests {
         wrong_types["layer_types"] = json!(["full_attention"]);
         let mut no_type = qwen3_8b();
         no_type.as_object_mut().unwrap().remove("model_type");
+        let with = |mut config: Value, key: &str, value: u64| {
+            config[key] = json!(value);
+            config
+        };
+        let hybrid = json!({"model_type": "qwen3_5_moe", "text_config": qwen3_6_text()});
+        let wide = |key: &str| {
+            let mut config = hybrid.clone();
+            config["text_config"][key] = json!(65_536);
+            config["text_config"]["linear_num_key_heads"] = json!(65_536);
+            config
+        };
         for (config, key) in [
+            (
+                with(qwen3_8b(), "num_attention_heads", 0),
+                "num_attention_heads",
+            ),
+            (
+                with(qwen3_8b(), "num_hidden_layers", 4_000_000_000),
+                "num_hidden_layers",
+            ),
+            (with(qwen3_8b(), "head_dim", 4_000_000_000), "head_dim"),
+            (
+                with(
+                    with(qwen3_8b(), "head_dim", 65_536),
+                    "num_attention_heads",
+                    65_536,
+                ),
+                "head_dim",
+            ),
+            (
+                with(qwen3_8b(), "max_position_embeddings", 0),
+                "max_position_embeddings",
+            ),
+            (wide("linear_key_head_dim"), "linear_key_head_dim"),
             (missing, "num_key_value_heads"),
             (wrong_types, "layer_types"),
             (no_type, "model_type"),

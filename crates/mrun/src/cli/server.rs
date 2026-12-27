@@ -13,11 +13,13 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a model may take to load before `serve --detach` and `launch` give up waiting.
 pub const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// The port commands talk to: `MRUN_PORT`, else the default.
+/// The port commands without a `--port` talk to: `MRUN_PORT`, the config file's, else the default
+/// (as the default of a `--port`, evaluated before the file is read, the file's value replaces it).
 pub fn default_port() -> u16 {
     std::env::var("MRUN_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
+        .or_else(crate::config::file_port)
         .unwrap_or(crate::cli::serve::DEFAULT_PORT)
 }
 
@@ -32,7 +34,7 @@ pub struct ServerInfo {
     pub max_output: u32,
     /// The server records requests (`--record`).
     pub recording: bool,
-    /// The served model reads images (009).
+    /// The served model reads images.
     pub vision: bool,
 }
 

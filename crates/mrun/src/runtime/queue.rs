@@ -1,11 +1,11 @@
-//! Admission for the engine worker (002 FR-010): a bounded FIFO of waiting requests.
+//! Admission for the engine worker: a bounded FIFO of waiting requests.
 //!
-//! The worker runs one request per lane (011); up to `capacity` more wait. A full queue refuses at
+//! The worker runs one request per lane; up to `capacity` more wait. A full queue refuses at
 //! once with a `retry-after` hint. Waiting deadlines and keepalives are enforced by the caller
-//! (it cancels the request's token), so the worker drops a cancelled request when it reaches it
-//! without touching the engine. The gauge keeps a moving average of request durations, so a
+//! (it cancels the request's token), so the worker drops a cancelled request without
+//! touching the engine. The gauge keeps a moving average of completed requests' durations, so a
 //! non-streaming request can be refused at admission when its estimated wait exceeds the
-//! deadline (D052).
+//! deadline.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;

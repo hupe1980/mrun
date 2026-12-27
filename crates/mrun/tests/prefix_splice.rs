@@ -1,12 +1,12 @@
-//! SC-003 (003 T020, FR-016, D051) with the real Qwen3-8B chat template and BPE tokenizer
-//! (T007, T041; never a byte tokenizer or a hand-written template): 20-turn tool loops with
+//! Splicing with the real Qwen3-8B chat template and BPE tokenizer
+//! (never a byte tokenizer or a hand-written template): 20-turn tool loops with
 //! thinking on, off, and with a client that drops reasoning, then a new user message; a 30-reply
 //! subagent loop between two main turns. Every loop turn's cached tokens are the previous prompt
 //! plus its generated ids; the turn after the new user message is `diverged` at the first
 //! re-rendered assistant message. On `ScriptedEngine` and on `NuvecEngine` with a tiny `qwen3`
 //! using the real vocabulary, its replies produced through the real decode path by a one-token
-//! mask (T009); on `NuvecEngine` every turn is also checked by the SC-005 oracle. `cache.splice`
-//! (FR-020) counts seen and spliced messages per client.
+//! mask; on `NuvecEngine` every turn is also checked by the recomputation oracle. `cache.splice`
+//! counts seen and spliced messages per client.
 //!
 //! Skips with a message when Qwen3-8B-4bit's `tokenizer.json` is not in the Hugging Face cache.
 
@@ -142,7 +142,7 @@ struct Turn {
     spliced: u32,
 }
 
-/// The ids the model "samples" for a reply: not its re-tokenization (D051).
+/// The ids the model "samples" for a reply: not its re-tokenization.
 fn script(tokenizer: &Tokenizer, said: &Said) -> Vec<u32> {
     sampled_ids(tokenizer, &said.output())
 }
@@ -306,7 +306,7 @@ fn loop_replies(thinking: bool) -> Vec<Said> {
     replies
 }
 
-/// A 20-call tool loop, an answer, and a new user message (SC-003).
+/// A 20-call tool loop, an answer, and a new user message.
 fn loop_then_new_message<B: Backend>(server: &mut Server<B>, thinking: bool, drop_reasoning: bool) {
     let replies = loop_replies(thinking);
     let mut request = request(
@@ -348,7 +348,7 @@ fn loop_then_new_message<B: Backend>(server: &mut Server<B>, thinking: bool, dro
     assert_eq!((at.index, at.role), (2, Role::Assistant), "{:?}", turn.miss);
     let first_reply = turn.prompt.messages[2].start;
     assert!(turn.miss.cached >= first_reply, "{:?}", turn.miss);
-    // FR-020: every loop turn's assistant messages were seen, and all of them spliced.
+    // Every loop turn's assistant messages were seen, and all of them spliced.
     let after = server.splice_counts_or_default();
     let seen: u64 = (0..21).sum();
     assert_eq!(after.seen - before.seen, seen);

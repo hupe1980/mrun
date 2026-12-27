@@ -1,6 +1,6 @@
 +++
 title = "Models"
-description = "Supported models and aliases, the per-machine default, where models are stored, verification and thinking."
+description = "Which local models mrun runs, how much context each gets on your computer, and how models are stored and verified."
 weight = 60
 +++
 
@@ -16,13 +16,9 @@ Each alias is pinned to a Hugging Face revision with the hash of every file `pul
 **The default is computed per machine**: the largest alias whose memory budget leaves at least
 64K tokens (65,536) of context, counting each family's scratch (see
 [Memory](@/docs/memory.md#the-budget)). `mrun ls` shows both aliases with the context each gets on
-your Mac; `serve`, `run` and `launch` use the default when no model is named.
+your computer; `serve`, `run` and `launch` use the default when no model is named.
 
 **`qwen3.5` is a preview.** It is best suited to short, well-defined edits. Longer tasks can loop or time out. [Client results](@/docs/clients.md#client-gate)
-
-Qwen3-8B is not the small alias: its 40,960-token window barely holds Claude Code's system prompt
-and tools, and its state costs 144 KiB per token. Qwen3.5-9B has a 262K window at about 32 KiB per
-token plus a fixed linear-attention state.
 
 Both aliases read images ([API](@/docs/api.md)). Their vision tower (0.9 GB) loads with the
 model unless it alone would leave less than 64K tokens of context, as on 16 GB Macs; `--vision
@@ -30,8 +26,8 @@ on|off` decides instead. `mrun show` says whether a model reads images.
 
 ## Without an alias
 
-Qwen3-8B (family `qwen3`: dense full attention, Hermes JSON tool calls), the reference model for
-parity and tests:
+Qwen3-8B (family `qwen3`: dense full attention, Hermes JSON tool calls). Its 40,960-token window is
+too small for Claude Code:
 
 ```sh
 mrun pull mlx-community/Qwen3-8B-4bit

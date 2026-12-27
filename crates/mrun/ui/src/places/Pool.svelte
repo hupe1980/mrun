@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Pool (026): Macs on the local network running one model together, colleagues' included.
+  // Pool: Macs on the local network running one model together, colleagues' included.
   // No pool: start one, or join one nearby. Hosting: the ring of Macs, joins to admit, a model
   // to plan and start. A member: its pool and Leave. Every action is its `mrun pool` command.
   import { onDestroy, onMount } from "svelte";
@@ -11,7 +11,7 @@
   import { bytes } from "../lib/format";
   import { jobs } from "../lib/jobs.svelte";
   import { live } from "../lib/live.svelte";
-  import { backMacs, hostRing, memberWord, owner, placeWords, takePlan, type RingMac } from "../lib/pool";
+  import { backMacs, hostRing, memberWord, owner, placeWords, shortId, takePlan, type RingMac } from "../lib/pool";
   import type { PoolPlan, PoolView } from "../lib/types";
 
   let { onError }: { onError: (message: string) => void } = $props();
@@ -146,6 +146,8 @@
   <PlanSheet {plan} members={hosting.members} hostName={view?.this.name ?? "this Mac"} busy={jobs.running("pool-serve", plan.model)} onstart={start} onclose={() => (plan = null)} />
 {/if}
 
+{#snippet id(mac: string)}<span class="id" title="This Mac's id: two Macs can share a name, never an id">{shortId(mac)}</span>{/snippet}
+
 <div class="pool">
   {#if !pool && view?.rejoin}
     <div class="banner calm" role="status">
@@ -188,7 +190,7 @@
               </span>
               <span class="what">
                 <strong>{p.name}</strong>
-                <small>{p.members} {p.members === 1 ? "Mac" : "Macs"}{p.model ? ` · ${p.model}` : ""} · hosted by {owner(p.host)}</small>
+                <small>{p.members} {p.members === 1 ? "Mac" : "Macs"}{p.model ? ` · ${p.model}` : ""} · hosted by {owner(p.host)} · {@render id(p.host_id)}</small>
               </span>
               <button class="btn" onclick={() => act("pool-join", p.addresses[0] ?? p.name)} disabled={jobs.running("pool-join", p.addresses[0] ?? p.name)}>Join</button>
             </li>
@@ -254,10 +256,10 @@
       <section class="card">
         <h2 class="section-title">Macs in {hosting.name}</h2>
         <ul class="members">
-          <li><span><strong>{view?.this.name}</strong> <small>host · this Mac</small></span></li>
+          <li><span><strong>{view?.this.name}</strong> <small>host · this Mac{#if view?.this.mac_id} · {@render id(view.this.mac_id)}{/if}</small></span></li>
           {#each hosting.members as m (m.mac_id)}
             <li>
-              <span><strong>{m.name}</strong> <small>{m.chip.replace(/^Apple /, "")} · {bytes(m.memory_bytes)} · {memberWord(m.state)}</small></span>
+              <span><strong>{m.name}</strong> <small>{m.chip.replace(/^Apple /, "")} · {bytes(m.memory_bytes)} · {memberWord(m.state)} · {@render id(m.mac_id)}</small></span>
               <button class="btn plain" onclick={() => act("pool-remove", m.mac_id)}>Remove</button>
             </li>
           {:else}
@@ -277,6 +279,10 @@
 </div>
 
 <style>
+  .id {
+    font-family: var(--mono);
+    user-select: text;
+  }
   .pool {
     display: grid;
     gap: var(--s4);

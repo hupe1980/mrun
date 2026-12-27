@@ -17,12 +17,21 @@ pub fn num(config: &Value, key: &str) -> Result<f64, LoadError> {
         .ok_or_else(|| invalid(key, "is missing or not a number"))
 }
 
-/// A required integer from a config object.
+/// A required size or count from a config object: at least 1, at most 2²⁰.
 pub fn int(config: &Value, key: &str) -> Result<i32, LoadError> {
-    config[key]
-        .as_i64()
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| invalid(key, "is missing or not an integer"))
+    match config[key].as_i64() {
+        Some(n @ 1..=0x10_0000) => Ok(n as i32),
+        Some(n) => Err(invalid(key, format!("{n} is not in 1..=1048576"))),
+        None => Err(invalid(key, "is missing or not an integer")),
+    }
+}
+
+/// `factors` multiplied, refused under `key` when nuvec's `i32` shapes cannot hold it.
+pub fn product(key: &str, factors: &[i32]) -> Result<i32, LoadError> {
+    factors
+        .iter()
+        .try_fold(1i32, |n, &f| n.checked_mul(f))
+        .ok_or_else(|| invalid(key, format!("{factors:?} is too large")))
 }
 
 /// RoPE scale of a `rope_scaling`/`rope_parameters` object as mlx-lm `initialize_rope` reads it:
@@ -59,7 +68,7 @@ pub struct AttentionConfig {
     pub eps: f32,
     /// `q_proj` also emits a per-feature output gate (Qwen3-Next `Qwen3NextAttention`).
     pub gated: bool,
-    /// Interleaved M-RoPE sections (t, h, w) of image rows (009); `None` for text-only families.
+    /// Interleaved M-RoPE sections (t, h, w) of image rows; `None` for text-only families.
     pub mrope: Option<[i32; 3]>,
 }
 
@@ -92,12 +101,10 @@ pub struct Attention {
     scale: f32,
 }
 
-/// The score buffer of a chunk's attention may hold at most this many bytes (D059, FR-017):
+/// The score buffer of a chunk's attention may hold at most this many bytes:
 /// nuvec takes its tiled kernel instead of materialising larger scores. At 16 heads, 2,048
 /// queries and 8,192 keys in bf16 it is exactly reached.
 pub const SCORE_BLOCK_BYTES: u64 = 512 << 20;
-#[doc(hidden)]
-pub const SCORE_BLOCK_BYTES_DEFAULT: u64 = SCORE_BLOCK_BYTES;
 
 thread_local! {
     static SCORE_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(SCORE_BLOCK_BYTES) };
@@ -137,7 +144,7 @@ impl Attention {
         self.o_proj.forward(&o)
     }
 
-    /// One decode step of several lanes (011): row `b` of `x` `[1, B, hidden]` attends over
+    /// One decode step of several lanes: row `b` of `x` `[1, B, hidden]` attends over
     /// `kvs[b]` at `positions[b]`. The projections run on every row at once, the attention per
     /// lane.
     pub fn forward_lanes(
@@ -147,11 +154,7 @@ impl Attention {
         positions: &[Pos<'_>],
     ) -> tensor::Result<Array> {
         let [q, k, v] = self.project(x)?;
-        let (q, k, v) = (
-            super::per_row(&q, |_, r| Ok(r.clone()))?,
-            super::per_row(&k, |_, r| Ok(r.clone()))?,
-            super::per_row(&v, |_, r| Ok(r.clone()))?,
-        );
+        let (q, k, v) = (super::rows(&q)?, super::rows(&k)?, super::rows(&v)?);
         let mut rows = Vec::with_capacity(kvs.len());
         for (b, kv) in kvs.iter_mut().enumerate() {
             let row = [q[b].clone(), k[b].clone(), v[b].clone()];
@@ -201,8 +204,12 @@ impl Attention {
         } else {
             fast::Mask::None
         };
-        let limit = SCORE_LIMIT.with(std::cell::Cell::get);
-        let o = fast::scaled_dot_product_attention(&q, &keys, &values, self.scale, mask, limit)?;
+        let o = if by_products(c.head_dim, len as u32) {
+            attention_by_products(&q, &keys, &values, self.scale)?
+        } else {
+            let limit = SCORE_LIMIT.with(std::cell::Cell::get);
+            fast::scaled_dot_product_attention(&q, &keys, &values, self.scale, mask, limit)?
+        };
         let o = tensor::reshape(&to_bhld(&o)?, &[1, len, -1])?;
         match gate {
             Some(gate) => tensor::multiply(&o, &tensor::sigmoid(&gate)?),
@@ -246,7 +253,7 @@ impl Attention {
         tensor::concatenate(&parts.iter().collect::<Vec<_>>(), 2)
     }
 
-    /// Interleaved M-RoPE of image rows `y` `[1, H, n, D]` (009 FR-005): the image's token `k`
+    /// Interleaved M-RoPE of image rows `y` `[1, H, n, D]`: the image's token `k`
     /// (`first + row`) sits at (t, h, w) = (base, base + k / width, base + k % width); each
     /// frequency takes its axis from [`mrope_axes`]; halves rotated as `fast::rope` does.
     fn mrope(&self, y: &Array, first: i32, width: i32, base: i32) -> tensor::Result<Array> {
@@ -288,7 +295,7 @@ impl Attention {
     }
 
     /// Activation bytes of one chunk of `len` tokens at `depth` (f32 at worst): projections, and
-    /// the attention's scratch as nuvec plans it for the kernel it will run (D059, FR-017).
+    /// the attention's scratch as nuvec plans it for the kernel it will run.
     pub fn chunk_scratch(&self, len: u32, depth: u32) -> u64 {
         let c = &self.cfg;
         let q_width = c.heads * c.head_dim * if c.gated { 2 } else { 1 };
@@ -305,9 +312,74 @@ impl Attention {
             },
             SCORE_LIMIT.with(std::cell::Cell::get),
         );
-        let scores = planned.unwrap_or(0);
+        let mut scores = planned.unwrap_or(0);
+        if by_products(c.head_dim, len) {
+            // Keys and values made whole, the keys in f32, both again for a row that sees fewer of
+            // them, and scores and weights.
+            let rows = u64::from(len) * c.heads as u64 * 8;
+            let size = padded(keys as i32) as u64;
+            scores += size * ((c.kv_heads * c.head_dim) as u64 * 14 + rows);
+        }
         u64::from(len) * 2 * qkv * 4 + scores
     }
+}
+
+/// Whether `len` rows take [`attention_by_products`]: nuvec's CUDA attention handles heads wider than
+/// 128 (Qwen3.5 and Qwen3.6 have 256) in a kernel that takes 7 to 14 times as long for one row, and
+/// about half as long for a prompt chunk.
+fn by_products(head_dim: i32, len: u32) -> bool {
+    head_dim > 128 && len <= tensor::ROW_INDEPENDENT_ROWS as u32 && tensor::on_cuda()
+}
+
+/// The size [`attention_by_products`] works in for `seen` keys. Copies that grew with every token
+/// would never fit a block an earlier step freed: at 32,768 tokens that cost two thirds of the speed.
+fn padded(seen: i32) -> i32 {
+    const STEP: i32 = 256;
+    (seen + STEP - 1) / STEP * STEP
+}
+
+/// Causal attention of a few query rows `q` `[1, H, L, D]` over `k` and `v` `[1, Hkv, T, D]`, the last
+/// row at position `T − 1`, as matrix products. Each row runs alone, over a size that follows from its
+/// position, so it has the bits of a decode step there.
+fn attention_by_products(q: &Array, k: &Array, v: &Array, scale: f32) -> tensor::Result<Array> {
+    let (heads, rows, width) = (q.dim(1), q.dim(2), q.dim(3));
+    let (kv_heads, total) = (k.dim(1), k.dim(2));
+    let full = padded(total);
+    let fill = |x: &Array| {
+        if full == total {
+            return Ok(x.clone());
+        }
+        let rest = tensor::zeros(&[1, kv_heads, full - total, width], x.dtype())?;
+        tensor::concatenate(&[x, &rest], 2)
+    };
+    let q = tensor::astype(q, Dtype::Float32)?;
+    let q = tensor::multiply(&q, &tensor::scalar(scale, Dtype::Float32)?)?;
+    let (keys, values) = (tensor::astype(&fill(k)?, Dtype::Float32)?, fill(v)?);
+    let never = tensor::scalar(f32::NEG_INFINITY, Dtype::Float32)?;
+    let mut outs = Vec::with_capacity(rows as usize);
+    for row in 0..rows {
+        let seen = total - rows + 1 + row;
+        let size = padded(seen);
+        let part = |x: &Array| {
+            if size == full {
+                return Ok(x.clone());
+            }
+            tensor::slice(x, &[0, 0, 0, 0], &[1, kv_heads, size, width])
+        };
+        let query = tensor::slice(&q, &[0, 0, row, 0], &[1, heads, row + 1, width])?;
+        let query = tensor::reshape(&query, &[1, kv_heads, heads / kv_heads, width])?;
+        let keys = tensor::transpose(&part(&keys)?, &[0, 1, 3, 2])?;
+        let mut scores = tensor::matmul(&query, &keys)?;
+        if seen < size {
+            let mask: Vec<bool> = (0..size).map(|at| at < seen).collect();
+            let mask = Array::try_from_bool(&mask, &[1, 1, 1, size])?;
+            scores = tensor::where_(&mask, &scores, &never)?;
+        }
+        let weights = tensor::softmax(&scores, -1, true)?;
+        let out = tensor::matmul(&tensor::astype(&weights, v.dtype())?, &part(&values)?)?;
+        outs.push(tensor::reshape(&out, &[1, heads, 1, width])?);
+    }
+    tensor::concatenate(&outs.iter().collect::<Vec<_>>(), 2)
 }
 
 /// SwiGLU MLP: `down(swiglu(gate(x), up(x)))`.
@@ -381,22 +453,8 @@ impl Head {
         })
     }
 
-    /// Hidden states `[1, L, hidden]` → logits of the last position `[1, vocab]`.
-    pub fn logits(&self, x: &Array) -> tensor::Result<Array> {
-        let (len, hidden) = (x.dim(1), x.dim(2));
-        let last = tensor::slice(x, &[0, len - 1, 0], &[1, len, hidden])?;
-        let h = self.norm.forward(&last)?;
-        let logits = match &self.lm_head {
-            Some(head) => head.forward(&h)?,
-            None => self.embed.as_linear(&h)?,
-        };
-        let vocab = logits.dim(-1);
-        tensor::reshape(&logits, &[1, vocab])
-    }
-
-    /// Hidden states `[1, L, hidden]` → logits of every position `[L, vocab]` through the output
-    /// projection alone, without the final norm (a DFlash drafter's head, 030).
-    pub fn raw(&self, x: &Array) -> tensor::Result<Array> {
+    /// `x` `[1, L, hidden]` through the output projection: logits `[L, vocab]`.
+    pub fn project(&self, x: &Array) -> tensor::Result<Array> {
         let logits = match &self.lm_head {
             Some(head) => head.forward(x)?,
             None => self.embed.as_linear(x)?,
@@ -404,38 +462,73 @@ impl Head {
         let vocab = logits.dim(-1);
         tensor::reshape(&logits, &[x.dim(1), vocab])
     }
-
-    /// Hidden states `[1, L, hidden]` → logits of every position `[L, vocab]` (a verify's rows).
-    pub fn rows(&self, x: &Array) -> tensor::Result<Array> {
-        let h = self.norm.forward(x)?;
-        let logits = match &self.lm_head {
-            Some(head) => head.forward(&h)?,
-            None => self.embed.as_linear(&h)?,
-        };
-        let vocab = logits.dim(-1);
-        tensor::reshape(&logits, &[x.dim(1), vocab])
-    }
 }
 
 /// Fails on tensors no layer took (after the family dropped what it ignores).
-/// The head of a part that has it; a stage of a pool without it cannot embed or give logits.
-pub fn head(head: &Option<Head>) -> tensor::Result<&Head> {
-    head.as_ref()
-        .ok_or_else(|| tensor::Error("this part of the model has no embeddings or head".into()))
-}
-
-/// The dtype of a part's weights: the head's norm, else its first layer's (a part without either
-/// loads nothing and is refused).
-pub fn part_dtype(head: Option<&Head>, first: Option<&RmsNorm>) -> Result<Dtype, LoadError> {
-    head.map(|h| &h.norm)
-        .or(first)
-        .map(|norm| norm.weight.dtype())
-        .ok_or_else(|| invalid("layers", "the part holds no layers"))
-}
-
 pub fn ensure_consumed(weights: &Weights) -> Result<(), LoadError> {
     match weights.remaining().first() {
         Some(name) => Err(invalid("weights", format!("unexpected tensor {name}"))),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::{Device, use_device};
+
+    fn noise(seed: u32, shape: &[i32]) -> Array {
+        let n: i32 = shape.iter().product();
+        let data: Vec<f32> = (0..n as u32)
+            .map(|i| {
+                let x = (i + 1).wrapping_mul(2_654_435_761).rotate_left(seed) >> 8;
+                x as f32 / (1 << 23) as f32 - 1.0
+            })
+            .collect();
+        let x = Array::try_from_f32(&data, shape).unwrap();
+        tensor::astype(&x, Dtype::Bfloat16).unwrap()
+    }
+
+    fn values(x: &Array) -> Vec<f32> {
+        let x = tensor::astype(x, Dtype::Float32).unwrap();
+        x.to_vec_f32().unwrap()
+    }
+
+    /// Several rows at once compute the attention of nuvec's kernel, and each has the bits it has
+    /// alone.
+    #[test]
+    fn attention_by_products_is_attention_row_by_row() {
+        let devices: &[Device] = if tensor::gpu_available() {
+            &[Device::Cpu, Device::Default]
+        } else {
+            &[Device::Cpu]
+        };
+        // The second lies on both sides of a working size, the third fills one.
+        let (heads, kv_heads, width, rows) = (8, 2, 256, 5);
+        for (&device, total) in devices.iter().flat_map(|d| [(d, 300), (d, 258), (d, 256)]) {
+            use_device(device);
+            let q = noise(3, &[1, heads, rows, width]);
+            let k = noise(7, &[1, kv_heads, total, width]);
+            let v = noise(11, &[1, kv_heads, total, width]);
+            let scale = (width as f32).powf(-0.5);
+            let all = attention_by_products(&q, &k, &v, scale).unwrap();
+            let mask = fast::Mask::Causal;
+            let want =
+                fast::scaled_dot_product_attention(&q, &k, &v, scale, mask, u64::MAX).unwrap();
+            for (a, b) in values(&all).iter().zip(values(&want)) {
+                assert!((a - b).abs() < 0.02, "{device:?}: {a} instead of {b}");
+            }
+            for row in 0..rows {
+                let seen = total - rows + 1 + row;
+                let part = |x: &Array| {
+                    tensor::slice(x, &[0, 0, 0, 0], &[1, kv_heads, seen, width]).unwrap()
+                };
+                let at = |x: &Array| {
+                    tensor::slice(x, &[0, 0, row, 0], &[1, heads, row + 1, width]).unwrap()
+                };
+                let alone = attention_by_products(&at(&q), &part(&k), &part(&v), scale).unwrap();
+                assert_eq!(values(&alone), values(&at(&all)), "{device:?} row {row}");
+            }
+        }
     }
 }

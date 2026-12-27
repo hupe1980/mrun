@@ -1,4 +1,4 @@
-// The pool's ring (026 R7): Macs as tiles on a circle, the model's layers as the circle's arc
+// The pool's ring: Macs as tiles on a circle, the model's layers as the circle's arc
 // (one segment per Mac, sized by its layers), link chips at the joints. Pure, so the component
 // only draws and the tests check geometry.
 
@@ -110,6 +110,11 @@ export function memberWord(state: string): string {
     default:
       return "Ready to lend";
   }
+}
+
+/** The start of a Mac's id, shown beside its name: names repeat and can be made to look alike. */
+export function shortId(id: string | null | undefined): string {
+  return (id ?? "").slice(0, 8);
 }
 
 /** "Ben" from "Ben's MacBook Pro". */

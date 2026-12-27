@@ -1,6 +1,6 @@
 <script lang="ts">
-  // One running or waiting request: real progress, never an indefinite spinner (US1 AS2). With
-  // several lanes (011) it names the lane it runs on.
+  // One running or waiting request: real progress, never an indefinite spinner (AS2). With
+  // several lanes it names the lane it runs on.
   import { phaseLine, seconds } from "../lib/format";
   import type { Request } from "../lib/types";
   import ReuseRibbon from "./ReuseRibbon.svelte";

@@ -232,5 +232,5 @@ pub fn plan(body: &Value) -> mrun::chat::constrain::Plan {
     let request =
         mrun::api::chat_completions::decode(body, mrun::api::decode::DecodeOptions::default())
             .unwrap();
-    mrun::chat::constrain::plan(&request, SyntaxId::Hermes, &env)
+    mrun::chat::constrain::plan(&request, SyntaxId::Hermes, &env, true)
 }

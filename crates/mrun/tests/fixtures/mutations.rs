@@ -1,4 +1,4 @@
-//! The mutation suite (003 SC-004, R-mutations; T024), shared by the `ScriptedEngine` suite
+//! The mutation suite (R-mutations), shared by the `ScriptedEngine` suite
 //! (`prefix_cache.rs`) and the `NuvecEngine` one (`prefix_engine.rs`); included with
 //! `#[path = "fixtures/mutations.rs"] mod mutations;`.
 //!
@@ -358,7 +358,7 @@ pub fn run(
             );
         } else {
             // Lost state the ring cannot see: it keeps prefix hashes one token past the drop
-            // point, at multiples of 256 and at the full length (FR-018), so a prompt sharing a
+            // point, at multiples of 256 and at the full length, so a prompt sharing a
             // dropped path only between those points is classified against what is stored.
             summary.unseen += 1;
             assert_eq!(miss.unreused, miss.gap, "{ctx}: unreused");

@@ -1,6 +1,6 @@
 //! `mrun pull`: hub metadata, pinned hashes and the architecture gate (`config.json` before any
-//! weight, FR-014), the size/license/fit preview, a disk-space check, the files into mrun's model
-//! store (022), verification and the manifest.
+//! weight), the size/license/fit preview, a disk-space check, the files into mrun's model
+//! store, verification and the manifest.
 //!
 //! Plain HTTP against the hub: `GET {endpoint}/api/models/{repo}/revision/{rev}?blobs=true` for
 //! the commit, file list, sizes and hashes, and `GET {endpoint}/{repo}/resolve/{commit}/{file}`
@@ -211,7 +211,7 @@ pub struct Plan {
     family: FamilyConfig,
     config: Value,
     quantization: Option<Quantization>,
-    /// Layers `[first, end)` only, for a pool stage (026).
+    /// Layers `[first, end)` only, for a pool stage.
     part: Option<[usize; 2]>,
 }
 
@@ -352,7 +352,7 @@ fn shards_for(index: &Value, first: usize, end: usize) -> std::collections::BTre
         .collect()
 }
 
-/// Layers `first..end` of `target` for a pool stage (026 T029): the small files and only the
+/// Layers `first..end` of `target` for a pool stage: the small files and only the
 /// shards holding those layers, into the directory the whole model uses, with a manifest that
 /// records the part (a part pulled before widens to cover both). A whole model pulled already
 /// is returned as it is; `mrun pull` later completes a part with the files it has.
@@ -391,7 +391,7 @@ pub async fn pull_part(
     download_with(ctx, &plan, report).await
 }
 
-/// `mrun pull --dry-run` (020 FR-005): the plan line or `plan` event, then nothing else: no
+/// `mrun pull --dry-run`: the plan line or `plan` event, then nothing else: no
 /// confirmation, no download, nothing written, whether or not the model fits.
 pub async fn dry_run(ctx: &Ctx, target: &str, report: &Report) -> Result<Plan, CliError> {
     let plan = plan(ctx, target).await?;
@@ -403,7 +403,7 @@ pub async fn dry_run(ctx: &Ctx, target: &str, report: &Report) -> Result<Plan, C
 fn announce(ctx: &Ctx, plan: &Plan, report: &Report) -> Option<(Fit, bool)> {
     let fit = ctx
         .device
-        .map(|device| (plan.fit(device), device.estimated));
+        .map(|device| (plan.fit(device), device.estimated()));
     report.note(&plan_line(plan, fit));
     report.emit(serde_json::json!({
         "event": "plan",
@@ -419,7 +419,7 @@ fn announce(ctx: &Ctx, plan: &Plan, report: &Report) -> Option<(Fit, bool)> {
     fit
 }
 
-/// The CLI's fit classes (D048): `tight` fits with less than
+/// The CLI's fit classes: `tight` fits with less than
 /// [`budget::DEFAULT_ALIAS_MIN_TOKENS`](mrun_engine::budget::DEFAULT_ALIAS_MIN_TOKENS) tokens of
 /// context, too little for the coding agents.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -451,7 +451,7 @@ impl FitClass {
     }
 }
 
-/// `n` with its thousands grouped by commas (`221,819`), as the page shows counts (019 R4).
+/// `n` with its thousands grouped by commas (`221,819`), as the page shows counts.
 pub fn group(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -508,7 +508,7 @@ pub fn verdict(fit: Option<(Fit, bool)>) -> String {
     sentence
 }
 
-/// The plan line (FR-001): `qwen3.5 → org/name@abc1234, 6.0 GB, license apache-2.0, fits with
+/// The plan line: `qwen3.5 → org/name@abc1234, 6.0 GB, license apache-2.0, fits with
 /// 262,144 tokens`.
 pub fn plan_line(plan: &Plan, fit: Option<(Fit, bool)>) -> String {
     let name = match plan.alias {
@@ -543,7 +543,7 @@ fn already_pulled(ctx: &Ctx, plan: &Plan) -> Option<Manifest> {
 /// Metadata and `config.json` of `target`; nothing else is fetched. Refuses unsupported
 /// architectures and quantizations, and an alias whose pins the hub no longer matches.
 /// The bytes of a repo's weights (`.safetensors` at the top level), for a model a rented GPU
-/// serves (024): no family check, nothing downloaded.
+/// serves: no family check, nothing downloaded.
 pub async fn weights_bytes(ctx: &Ctx, repo: &str) -> Result<u64, CliError> {
     let (repo, revision) = match split_revision(repo) {
         (repo, rev) if is_repo_id(repo) && rev.is_none_or(is_revision) => {
@@ -737,14 +737,15 @@ pub async fn download_with(ctx: &Ctx, plan: &Plan, report: &Report) -> Result<Ma
             fs::remove_file(&target).map_err(|error| write_error(error, &target))?;
         }
         let source = cached.join(&file.path);
-        let pad = if in_cache(&source, file) {
-            if imported == 0 {
-                report.note(&format!(
-                    "Importing {} from the Hugging Face cache ({}, no download).",
-                    plan.alias.map_or(repo, |alias| alias.name),
-                    human_bytes(plan.size())
-                ));
-            }
+        let held = in_cache(&source, file);
+        if held && imported == 0 {
+            report.note(&format!(
+                "Importing {} from the Hugging Face cache ({}, no download).",
+                plan.alias.map_or(repo, |alias| alias.name),
+                human_bytes(plan.size())
+            ));
+        }
+        let pad = if held && intact(&source, file, report) {
             imported += file.size;
             // A download an earlier pull left unfinished is not needed any more.
             let _ = fs::remove_file(incomplete(&dir, file));
@@ -859,8 +860,7 @@ fn present(target: &Path, file: &RemoteFile, recorded: &[Manifest]) -> Option<u3
 }
 
 /// Whether the Hugging Face cache holds `file` at `source` (a snapshot link): an LFS file of the
-/// right size whose snapshot link names its sha256 (`../../blobs/<sha256>`, trusted by size as
-/// `huggingface_hub` does; newer versions link that blob on into a shared store under another
+/// right size whose snapshot link names its sha256 (`../../blobs/<sha256>`; newer versions link that blob on into a shared store under another
 /// name), or a small file with the right git blob id.
 fn in_cache(source: &Path, file: &RemoteFile) -> bool {
     let Ok(content) = fs::canonicalize(source) else {
@@ -877,6 +877,26 @@ fn in_cache(source: &Path, file: &RemoteFile) -> bool {
     } else {
         git_sha1_file(&content).is_ok_and(|hash| hash == file.blob)
     }
+}
+
+/// Whether the cached `source` has the bytes its name promises: its hash is checked before mrun
+/// calls it verified.
+fn intact(source: &Path, file: &RemoteFile, report: &Report) -> bool {
+    // `in_cache` compared the hash of the small files.
+    if !file.lfs {
+        return true;
+    }
+    let bar = report.start("hashing", &file.path, file.size, 0);
+    let hash = verify::sha256_with(source, |bytes| bar.add(bytes));
+    bar.finish();
+    let intact = hash.is_ok_and(|hash| hash == file.blob);
+    if !intact {
+        report.note(&format!(
+            "  {} in the Hugging Face cache does not match its hash; downloading it",
+            file.path
+        ));
+    }
+    intact
 }
 
 /// Puts the verified `source` at `target`, realigned when it is a safetensors file that needs it,
@@ -1095,7 +1115,8 @@ async fn lock_file(lock: &Path, path: &str) -> Result<fs::File, CliError> {
     }
 }
 
-/// [`fetch`] with up to [`RETRIES`] resumed attempts after network failures.
+/// [`fetch`], resumed after network failures until [`RETRIES`] in a row brought nothing new; a
+/// file that does not match its hash is fetched once more.
 pub(super) async fn fetch_with_retries(
     remote: &Remote<'_>,
     at: Fetch<'_>,
@@ -1103,9 +1124,21 @@ pub(super) async fn fetch_with_retries(
     dir: &Path,
     report: &Report,
 ) -> Result<(), CliError> {
+    let held = || fs::metadata(incomplete(dir, file)).map_or(0, |meta| meta.len());
     let mut attempt = 0;
+    let mut furthest = held();
+    let mut refetched = false;
     loop {
-        match fetch(remote, at, file, dir, report).await {
+        let result = fetch(remote, at, file, dir, report).await;
+        if held() > furthest {
+            furthest = held();
+            attempt = 0;
+        }
+        match result {
+            Err(error) if error.code == Code::ModelCorrupt && !refetched => {
+                refetched = true;
+                eprintln!("  {}; fetching it once more", error.message);
+            }
             Err(error) if error.code == Code::Network && attempt < RETRIES => {
                 let wait = Duration::from_secs(1 << attempt);
                 attempt += 1;
@@ -1188,7 +1221,7 @@ async fn fetch(
     if !blob_matches(&partial, file) {
         let _ = fs::remove_file(&partial);
         return Err(CliError::new(
-            Code::Network,
+            Code::ModelCorrupt,
             format!(
                 "{} does not match its hash; the download was removed",
                 file.path

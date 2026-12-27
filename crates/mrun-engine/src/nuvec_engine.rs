@@ -1,4 +1,4 @@
-//! `NuvecEngine`: the [`Engine`] contract v2 (D028) over nuvec, for attention-only and hybrid
+//! `NuvecEngine`: the [`Engine`] contract v2 over nuvec, for attention-only and hybrid
 //! (attention + Gated DeltaNet) families. `ScriptedEngine` in `mrun` is the behavioural
 //! reference; both allocate and account alike.
 //!
@@ -18,7 +18,7 @@
 //!   checkpoints share the evaluated handles; `detach_tail` moves the live recurrent state into
 //!   the segment, after which prefill and forward fail with `NoRecurrentState` until `restore` or
 //!   `attach`.
-//! - Memory (D029, D048): the buffer cache is limited and cleared after growth, moves, drops, each
+//! - Memory: the buffer cache is limited and cleared after growth, moves, drops, each
 //!   prefill chunk and every 256 decode positions; weights are measured after warm-up and wired;
 //!   scratch is (warm-up peak above the weights and the warm-up's own state +
 //!   `analytic_scratch`) × 1.25, its position-dependent terms at the capacity-limited depth.
@@ -27,7 +27,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::budget::{self, BudgetError, DeviceMemory, GIB, INITIAL_STATE_TOKENS, Overrides};
+use crate::budget::{
+    self, BudgetError, DeviceMemory, GIB, INITIAL_STATE_TOKENS, MemorySource, Overrides,
+};
 use crate::calibration;
 use crate::engine::{
     CancelToken, Checkpoint, CheckpointId, ChunkProgress, Engine, EngineError, ImageSpan,
@@ -43,8 +45,21 @@ use crate::sample;
 use crate::state::{self, KvTail, LayerKv, LayerState, Recurrent, RecurrentState, SeqState};
 use crate::tensor::{self, Array, Pipe};
 
-/// The buffer cache limit; counted inside scratch.
-pub const CACHE_LIMIT: u64 = 256 << 20;
+/// The buffer cache limit; counted inside scratch. On CUDA a chunk's buffers must fit in it: past
+/// the limit nuvec waits for the GPU and gives memory back, which the next layer allocates and
+/// faults in again (Qwen3.6 on an L40S reads prompts 2.6 times faster with 2 GiB than with 256 MiB).
+/// There it is a sixteenth of the GPU's memory, at most 2 GiB.
+pub fn cache_limit() -> u64 {
+    const LEAST: u64 = 256 << 20;
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if !tensor::on_cuda() {
+        return LEAST;
+    }
+    *LIMIT.get_or_init(|| {
+        let total = tensor::device_memory().map_or(0, |m| m.physical);
+        (total / 16).clamp(LEAST, 2 << 30)
+    })
+}
 /// Safety factor on scratch.
 const SCRATCH_MARGIN: f64 = 1.25;
 /// Decode returns freed buffers to the system every this many positions.
@@ -63,19 +78,19 @@ pub struct LoadOptions {
     /// Where the `chunk_len` calibration is persisted ([`calibration::default_path`] in mrun);
     /// `None` calibrates without storing. CPU engines are not calibrated.
     pub calibration: Option<PathBuf>,
-    /// The layers to load (026: one Mac's part of a pool); `None` loads all of them.
+    /// The layers to load (one Mac's part of a pool); `None` loads all of them.
     pub part: Option<Part>,
-    /// Lanes to run (011, 1–4); `None` decides from the context capacity. A part of a pool runs
+    /// Lanes to run (1–4); `None` decides from the context capacity. A part of a pool runs
     /// one.
     pub lanes: Option<usize>,
-    /// Skip the vision tower even when the model has one (009 `--vision off`).
+    /// Skip the vision tower even when the model has one (`--vision off`).
     pub no_vision: bool,
-    /// A DFlash drafter's directory to load beside the model (030); ignored for a part of a
+    /// A DFlash drafter's directory to load beside the model; ignored for a part of a
     /// pool.
     pub drafter: Option<PathBuf>,
 }
 
-/// Where an injected failure strikes (test hook for FR-028/SC-012, [`NuvecEngine::fail_next`]).
+/// Where an injected failure strikes (test hook, [`NuvecEngine::fail_next`]).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailPoint {
@@ -135,22 +150,21 @@ struct StoredSegment {
     recurrent: Option<RecurrentState>,
     /// The token ids of the segment's positions (for the repetition penalty).
     ids: Vec<u32>,
-    /// The drafter's context for the segment's last positions (030).
+    /// The drafter's context for the segment's last positions.
     draft: Option<DraftContext>,
 }
 
-/// A lane's own state while another lane is selected (011); the ledger parks its live fields.
+/// A lane's own state while another lane is selected; the ledger parks its live fields.
 #[derive(Debug)]
 struct LaneSlot {
     seq: SeqState,
     step: Option<(u64, Array)>,
     draws: u64,
     ids: Vec<u32>,
-    verified: Vec<RecurrentState>,
     draft: Option<DraftContext>,
 }
 
-/// A prefill chunk run a few layers at a time (011): the hidden state between layers, the next
+/// A prefill chunk run a few layers at a time: the hidden state between layers, the next
 /// layer, the layer still being awaited, and what undoes the chunk.
 #[derive(Debug)]
 struct InFlight {
@@ -158,20 +172,20 @@ struct InFlight {
     tokens: Vec<u32>,
     x: Array,
     next: usize,
-    /// The chunk's first slot, its delta and rotation runs (009).
+    /// The chunk's first slot, its delta and rotation runs.
     at: u32,
     delta: i32,
     runs: Vec<Run>,
     previous: Option<Array>,
     capacity: u32,
     start: Option<RecurrentState>,
-    /// The drafter's taps of the layers run so far (030).
+    /// The drafter's taps of the layers run so far.
     taps: Vec<Array>,
 }
 
 pub struct NuvecEngine {
     info: ModelInfo,
-    model: Box<dyn Model>,
+    model: Model,
     seq: SeqState,
     /// Checkpoints hold the recurrent state at their position (empty for attention-only
     /// models).
@@ -187,23 +201,21 @@ pub struct NuvecEngine {
     fail: Option<FailPoint>,
     /// The layers this engine runs (all, or its part of a pool).
     part: Part,
-    /// The ring to the pool's other parts (026); `None` alone.
+    /// The ring to the pool's other parts; `None` alone.
     pipe: Option<Pipe>,
-    /// Hybrids after a verify (006): the recurrent state after each position from the verify's
+    /// Hybrids after a verify: the recurrent state after each position from the verify's
     /// start (index 0: before `last`), for exact trims while the ledger's window is open.
     verified: Vec<RecurrentState>,
-    /// The selected lane (011); the fields above (`seq`, `step`, `draws`, `ids`, `verified`) are
-    /// its.
+    /// The selected lane; the fields above (`seq`, `step`, `draws`, `ids`) are its.
     lane: usize,
     /// Every lane's slot but the selected one's (`None` at the selected index).
     parked: Vec<Option<LaneSlot>>,
-    /// The chunk in flight, if any.
-    /// Each lane's chunk in flight (011: a shorter prompt may take over between layers).
+    /// Each lane's chunk in flight (a shorter prompt may take over between layers).
     chunks: Vec<Option<InFlight>>,
-    /// The vision tower (009) and its encoder scratch at the image cap.
+    /// The vision tower and its encoder scratch at the image cap.
     vision: Option<models::vision::VisionTower>,
     encoder: u64,
-    /// The DFlash drafter (030), the layers it reads (`tapped[k]`: layer `k`'s output) and the
+    /// The DFlash drafter, the layers it reads (`tapped[k]`: layer `k`'s output) and the
     /// selected lane's context (the other lanes' are parked with them).
     drafter: Option<DFlash>,
     tapped: Vec<bool>,
@@ -230,11 +242,11 @@ fn key_at(seed: Option<u64>, draw: u64) -> tensor::Result<Array> {
     tensor::random_key(base.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(draw))
 }
 
-/// A verify pass's logits rows, the recurrent states after each position, and the drafter's
-/// taps (030).
-type Verified = (Array, Vec<RecurrentState>, Vec<Array>);
+/// A verify pass's logits rows (or their samples), the recurrent states after each position, and
+/// the drafter's taps.
+type Verified<T> = (T, Vec<RecurrentState>, Vec<Array>);
 
-/// Feeds `features` of positions from `at` to `ctx` (030). The drafter only proposes, so a
+/// Feeds `features` of positions from `at` to `ctx`. The drafter only proposes, so a
 /// failure clears its context instead of failing the step.
 fn feed_drafter(
     drafter: Option<&DFlash>,
@@ -295,7 +307,7 @@ impl NuvecEngine {
             })?;
         let family = FamilyConfig::from_config(&config)?;
         // Quantization mode, bits, group sizes and per-path overrides are refused from
-        // `config.json` alone, before any safetensors file is opened (FR-002, SC-010).
+        // `config.json` alone, before any safetensors file is opened.
         load::Quantization::from_config(&config)?;
         if let Some(text) = config.get("text_config").filter(|t| t.is_object()) {
             load::Quantization::from_config(text)?;
@@ -304,13 +316,7 @@ impl NuvecEngine {
         let mut info = family.model_info(options.identity.clone(), eos);
 
         let device = if tensor::on_gpu() {
-            let (physical, working) = tensor::device_memory().ok_or(NuvecLoadError::NoDevice)?;
-            DeviceMemory {
-                physical,
-                recommended_working_set: working,
-                available: crate::sysmem::available(),
-                estimated: false,
-            }
+            tensor::device_memory().ok_or(NuvecLoadError::NoDevice)?
         } else {
             options.fallback_device.ok_or(NuvecLoadError::NoDevice)?
         };
@@ -326,7 +332,7 @@ impl NuvecEngine {
             }
             .into());
         }
-        // The vision tower (009): whole models of the Qwen3.5 families that ship one.
+        // The vision tower: whole models of the Qwen3.5 families that ship one.
         let whole_model = part == Part::whole(layers);
         let vision_on = !options.no_vision
             && whole_model
@@ -339,9 +345,9 @@ impl NuvecEngine {
         let plan = budget::plan(device, options.overrides)?;
         let weights_bytes = load::weights_bytes_of(dir, keep);
         // Refuse early, before reading gigabytes, when the files alone cannot fit.
-        budget::check_fits(&plan, weights_bytes, 0, &info)?;
+        budget::check_fits(&plan, weights_bytes, 0, &info, 1)?;
         if tensor::on_gpu() {
-            tensor::memory::set_cache_limit(CACHE_LIMIT);
+            tensor::memory::set_cache_limit(cache_limit());
         }
 
         let text_config = config
@@ -366,15 +372,8 @@ impl NuvecEngine {
                 temporal: c.temporal as u32,
             }
         });
-        let model = models::build(family.family.name, &config, text_config, weights, part)?;
-        if model.layer_kinds() != info.layer_kinds.as_slice() {
-            return Err(LoadError::InvalidConfig {
-                key: "layer_types".into(),
-                reason: "disagrees with full_attention_interval".into(),
-            }
-            .into());
-        }
-        // The drafter (030) reads the whole model's layers on this Mac.
+        let model = models::build(&family, &config, text_config, weights, part)?;
+        // The drafter reads the whole model's layers on this Mac.
         let drafter = match options.drafter.as_deref().filter(|_| whole_model) {
             Some(dir) => {
                 let target = dflash::Target {
@@ -416,14 +415,19 @@ impl NuvecEngine {
         let encoder = vision
             .as_ref()
             .map_or(0, |v| v.scratch(u64::from(MAX_IMAGE_TOKENS) * 4));
+        // What the drafter's tapped layers keep of every position until its chunk ends.
+        let taps = tapped.iter().filter(|&&t| t).count() as u64
+            * model.hidden() as u64
+            * model.state_dtype().size();
         let initial = analytic_scratch(
-            model.as_ref(),
+            &model,
             &info,
             part,
             INITIAL_STATE_TOKENS as u32,
             encoder,
+            taps,
         );
-        budget::check_fits(&plan, weights_bytes, initial, &info)?;
+        budget::check_fits(&plan, weights_bytes, initial, &info, 1)?;
         let mut engine = Self {
             ledger: Ledger::new(&info, plan),
             info,
@@ -448,35 +452,37 @@ impl NuvecEngine {
         let (weights, peak) = engine.warm_up(weights_bytes)?;
         let scratch = |depth: u32| {
             let analytic = analytic_scratch(
-                engine.model.as_ref(),
+                &engine.model,
                 &engine.info,
                 engine.part,
                 depth,
                 engine.encoder,
+                taps,
             );
             ((peak + analytic) as f64 * SCRATCH_MARGIN) as u64
         };
-        let plan = match options.overrides.context {
-            Some(context) => budget::for_context(plan, context, weights, &scratch, &engine.info)?,
-            None => plan,
-        };
-        // Lanes (011): each beyond the first holds back its live position-bound state and adds a
+        // Lanes: each beyond the first holds back its live position-bound state and adds a
         // decode row and a paused chunk's hidden state to the scratch.
         let budget_for = |lanes: usize| {
             let rows = (lanes - 1) as u64;
-            // A paused chunk of another lane holds its hidden state between layers, and the lane
-            // two more recurrent states: one a pipelined step rolls back to, one its chunk does.
-            let paused = u64::from(chunk_len(0)) * engine.model.hidden() as u64 * 4
+            // A paused chunk of another lane holds its hidden state between layers and its taps
+            // so far, and the lane two more recurrent states: one a pipelined step rolls back
+            // to, one its chunk does.
+            let paused = u64::from(chunk_len(0)) * (engine.model.hidden() as u64 * 4 + taps)
                 + 2 * engine.info.recurrent_bytes;
-            // Each lane beyond the first also holds its drafter context (030); the warm-up's peak
+            // Each lane beyond the first also holds its drafter context; the warm-up's peak
             // counted the first one.
             let contexts = rows * engine.info.drafter.as_ref().map_or(0, |d| d.context_bytes);
             let scratch = |depth: u32| {
                 let row = engine.model.chunk_scratch(1, depth) + paused;
                 scratch(depth) + ((rows * row) as f64 * SCRATCH_MARGIN) as u64 + contexts
             };
-            budget::with_state_capacity(plan, weights, &scratch, &engine.info)
-                .map(|b| budget::with_lanes(b, lanes, &engine.info))
+            let info = &engine.info;
+            let plan = match options.overrides.context {
+                Some(c) => budget::for_context(plan, c, weights, &scratch, info, lanes)?,
+                None => plan,
+            };
+            budget::with_state_capacity(plan, weights, &scratch, info, lanes)
         };
         let whole = engine.part == Part::whole(engine.info.layers() as usize);
         let fits = |b: &MemoryBudget, lanes: usize| {
@@ -509,16 +515,18 @@ impl NuvecEngine {
         engine.set_lanes(lanes);
         if tensor::on_gpu() {
             tensor::memory::set_memory_limit(budget.budget);
-            // D062: wire the weights only when they fit what was available before the load;
-            // wiring into a system already short of memory starves everything else.
-            if budget::may_wire(device, weights) {
+            // Wire the weights only when they fit what was available before the load;
+            // wiring into a system already short of memory starves everything else. Only Metal
+            // wires.
+            let metal = device.source == MemorySource::Metal;
+            if metal && budget::may_wire(device, weights) {
                 tensor::memory::set_wired_limit(weights.min(device.recommended_working_set));
-            } else {
+            } else if metal {
                 eprintln!(
                     "note: weights not wired: {} of weights exceed the {} available (after a {} margin for other apps); macOS may page them out under pressure",
                     budget::gib(weights),
                     budget::gib(device.available_room().unwrap_or(0)),
-                    budget::gib(budget::margin(device.physical))
+                    budget::gib(device.margin())
                 );
             }
         }
@@ -527,7 +535,7 @@ impl NuvecEngine {
             let key = calibration::Key {
                 device: format!(
                     "{}, {} GiB",
-                    tensor::gpu_info_string(c"device_name").unwrap_or_else(|| "unknown GPU".into()),
+                    tensor::gpu_name().unwrap_or_else(|| "unknown GPU".into()),
                     device.physical.div_ceil(GIB)
                 ),
                 family: engine.info.family.clone(),
@@ -561,76 +569,7 @@ impl NuvecEngine {
         Ok(engine)
     }
 
-    /// `prefill_chunk` that also stores checkpoints of the position-bound state at the
-    /// chunk-relative positions `at` (ascending, inside `(0, tokens.len())`), captured by running
-    /// the Gated DeltaNet recurrence in segments that thread the state (003 SC-009; projections
-    /// and convolution unchanged). `Ok(None)` when cancelled (nothing changed, as
-    /// `prefill_chunk`). Attention-only models store zero-byte checkpoints.
-    ///
-    /// Measurement only (003 T040, `tests/segmented_scan.rs`): segmenting leaves the chunk's
-    /// outputs bit-identical, and on the CPU the captured state equals a chunk end's; on Metal it
-    /// does not (projections and attention of a chunk of another length differ in the last bits),
-    /// so it is not part of the [`Engine`] contract and the cache must keep chunk ends.
-    #[doc(hidden)]
-    pub fn prefill_chunk_with_checkpoints(
-        &mut self,
-        tokens: &[u32],
-        cancel: &CancelToken,
-        at: &[u32],
-    ) -> Result<Option<Vec<Checkpoint>>, EngineError> {
-        if at.windows(2).any(|w| w[0] >= w[1])
-            || at.first().is_some_and(|&a| a == 0)
-            || at.last().is_some_and(|&a| a as usize >= tokens.len())
-        {
-            let len = self.ledger.len();
-            return Err(EngineError::InvalidRange {
-                start: len + at.first().copied().unwrap_or(0),
-                end: len + at.last().copied().unwrap_or(0),
-                len: len + tokens.len() as u32,
-            });
-        }
-        let growth = self
-            .ledger
-            .plan_append_with_checkpoints(tokens.len() as u32, at.len() as u32)?;
-        let capacity = self.grow(growth)?;
-        self.step = None;
-        let start = self.hybrid().then(|| self.seq.recurrent());
-        let splits: Vec<i32> = if self.hybrid() {
-            at.iter().map(|&a| a as i32).collect()
-        } else {
-            Vec::new()
-        };
-        let mut captured = Vec::new();
-        let outcome = self.run_chunk(tokens, cancel, &splits, &mut captured);
-        if !matches!(outcome, Ok(true)) {
-            if let Some(start) = start {
-                self.seq.set_recurrent(start);
-            }
-            self.shrink_back(capacity)?;
-            tensor::memory::clear_cache();
-            return outcome.map(|_| None);
-        }
-        let base = self.ledger.len();
-        self.ledger.advance(tokens.len() as u32);
-        self.record(base, tokens);
-        let bytes = self.info.recurrent_bytes;
-        let mut states = captured.into_iter();
-        let checkpoints = at
-            .iter()
-            .map(|&a| {
-                let state = if self.hybrid() {
-                    states.next().unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                self.ledger.commit_checkpoint_at(base + a, bytes, state)
-            })
-            .collect();
-        tensor::memory::clear_cache();
-        Ok(Some(checkpoints))
-    }
-
-    /// The selected lane's drafter context: its first and end position (030 tests).
+    /// The selected lane's drafter context: its first and end position (tests).
     #[doc(hidden)]
     pub fn draft_span(&self) -> Option<(u32, u32)> {
         self.draft.as_ref().map(DraftContext::span)
@@ -644,28 +583,7 @@ impl NuvecEngine {
         self.set_lanes(lanes.clamp(1, MAX_LANES));
     }
 
-    /// The arrays of checkpoint `id` as f32 values (conv tail, then delta state, per linear
-    /// layer), for bitwise comparisons in tests.
-    #[doc(hidden)]
-    pub fn checkpoint_values(&self, id: CheckpointId) -> Result<Vec<Vec<f32>>, EngineError> {
-        let state = self
-            .ledger
-            .checkpoint_data(id)
-            .ok_or(EngineError::UnknownCheckpoint(id))?;
-        let mut out = Vec::new();
-        for r in state {
-            for a in r.conv.iter().chain(&r.state) {
-                out.push(
-                    tensor::astype(a, tensor::Dtype::Float32)
-                        .and_then(|a| a.to_vec_f32())
-                        .map_err(backend)?,
-                );
-            }
-        }
-        Ok(out)
-    }
-
-    /// Arms a failure at `at` for the next call that reaches it (test hook, FR-028/SC-012).
+    /// Arms a failure at `at` for the next call that reaches it (test hook).
     #[doc(hidden)]
     pub fn fail_next(&mut self, at: FailPoint) {
         self.fail = Some(at);
@@ -680,7 +598,7 @@ impl NuvecEngine {
         false
     }
 
-    /// The `chunk_len` time bound (FR-007, D050): one attention layer at each calibration depth
+    /// The `chunk_len` time bound: one attention layer at each calibration depth
     /// and one linear layer (depth-independent), the slower of the two per chunk length.
     fn calibrate(&self) -> tensor::Result<TimeLen> {
         let kinds = &self.info.layer_kinds;
@@ -722,7 +640,7 @@ impl NuvecEngine {
     }
 
     /// Milliseconds layer `i` takes for a `len`-token chunk at `depth`: the fastest of three
-    /// timed runs after an untimed one that compiles the kernels (D059), on zeroed state.
+    /// timed runs after an untimed one that compiles the kernels, on zeroed state.
     fn time_layer(&self, i: usize, len: u32, depth: u32) -> tensor::Result<f64> {
         let ids = Array::try_from_u32(&vec![0; len as usize], &[1, len as i32])?;
         let x = if self.part.head {
@@ -776,7 +694,7 @@ impl NuvecEngine {
             .map_err(backend)?;
         let step = self.forward(0).map_err(backend)?;
         self.current_logits(&step).map_err(backend)?.eval()?;
-        // A draft (030): its kernels compile here and its scratch counts in the peak.
+        // A draft: its kernels compile here and its scratch counts in the peak.
         if self.drafter.is_some() {
             let max = self.max_draft();
             self.draft(0, max).map_err(backend)?;
@@ -817,7 +735,6 @@ impl NuvecEngine {
                     step: None,
                     draws: 0,
                     ids: Vec::new(),
-                    verified: Vec::new(),
                     draft: self.drafter.as_ref().map(DFlash::context),
                 })
             })
@@ -829,13 +746,13 @@ impl NuvecEngine {
         if lane == self.lane {
             return;
         }
+        self.end_verify();
         let incoming = self.parked[lane].take().expect("a parked lane");
         let outgoing = LaneSlot {
             seq: std::mem::replace(&mut self.seq, incoming.seq),
             step: std::mem::replace(&mut self.step, incoming.step),
             draws: std::mem::replace(&mut self.draws, incoming.draws),
             ids: std::mem::replace(&mut self.ids, incoming.ids),
-            verified: std::mem::replace(&mut self.verified, incoming.verified),
             draft: std::mem::replace(&mut self.draft, incoming.draft),
         };
         self.parked[self.lane] = Some(outgoing);
@@ -915,7 +832,7 @@ impl NuvecEngine {
         out
     }
 
-    /// Lane `lane`'s drafter context slot (030).
+    /// Lane `lane`'s drafter context slot.
     fn lane_draft(&mut self, lane: usize) -> &mut Option<DraftContext> {
         if lane == self.lane {
             &mut self.draft
@@ -924,7 +841,7 @@ impl NuvecEngine {
         }
     }
 
-    /// Feeds the selected lane's drafter the concatenated `taps` of positions from `at` (030).
+    /// Feeds the selected lane's drafter the concatenated `taps` of positions from `at`.
     fn feed_draft(&mut self, taps: Vec<Array>, at: u32) {
         if taps.is_empty() {
             return;
@@ -966,16 +883,83 @@ impl NuvecEngine {
         self.ids.extend_from_slice(tokens);
     }
 
-    /// The last [`sample::REPETITION_CONTEXT`] token ids of the live sequence as a `[1, n]`
-    /// array, when `sampling` has a repetition penalty (`None` otherwise: nothing is built).
-    fn recent_ids(&self, sampling: &Sampling) -> Result<Option<Array>, EngineError> {
+    /// The token `step`'s logits give under `sampling` and `mask`, lazily; takes the step.
+    fn draw(
+        &mut self,
+        step: &Step,
+        sampling: &Sampling,
+        mask: Option<&TokenMask>,
+    ) -> Result<Array, EngineError> {
+        self.ledger.usable()?;
+        let logits = self.current_logits(step)?.clone();
+        if let Some(mask) = mask {
+            mask.check_width(self.info.vocab)?;
+        }
+        self.step = None;
+        if !sampling.is_greedy() {
+            self.draws += 1;
+        }
+        let recent = self.recent_ids(sampling, self.ledger.len() as usize)?;
+        sample::sample(&logits, sampling, mask, recent.as_ref(), || {
+            key_at(sampling.seed, self.draws)
+        })
+        .map_err(backend)?
+        .ok_or(EngineError::EmptyMask)
+    }
+
+    fn read_token(&mut self, token: &Array) -> Result<u32, EngineError> {
+        if self.strikes(FailPoint::SampleReadback) {
+            return Err(injected());
+        }
+        token.item_u32().map_err(backend)
+    }
+
+    /// Records a sampled token with the step pipelined from it (`next`: its logits), if one ran;
+    /// a failure of either restores the recurrent state `before` that step.
+    fn end_sample(
+        &mut self,
+        value: Result<u32, EngineError>,
+        next: Option<Result<Array, EngineError>>,
+        before: Option<RecurrentState>,
+    ) -> Result<u32, EngineError> {
+        match value.and_then(|value| Ok((value, next.transpose()?))) {
+            Ok((token, Some(logits))) => {
+                let id = self.ledger.id();
+                self.ledger.push_pending(Pending {
+                    token,
+                    id,
+                    logits,
+                    before,
+                });
+                self.record(self.ledger.len() - 1, &[token]);
+                self.after_decode_step(1);
+                Ok(token)
+            }
+            Ok((token, None)) => Ok(token),
+            Err(e) => {
+                if let Some(before) = before {
+                    self.seq.set_recurrent(before);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// What a repetition penalty sees of the positions before `end`: the tokens among the last
+    /// [`sample::REPETITION_CONTEXT`] ids, image keys left out, as a `[1, n]` array (`None`
+    /// without a penalty: nothing is built).
+    fn recent_ids(&self, sampling: &Sampling, end: usize) -> Result<Option<Array>, EngineError> {
         if sampling.repetition_penalty == 1.0 {
             return Ok(None);
         }
-        let live = &self.ids[..(self.ledger.len() as usize).min(self.ids.len())];
-        let recent = &live[live.len().saturating_sub(sample::REPETITION_CONTEXT)..];
+        let live = &self.ids[..end.min(self.ids.len())];
+        let recent: Vec<u32> = live[live.len().saturating_sub(sample::REPETITION_CONTEXT)..]
+            .iter()
+            .copied()
+            .filter(|&id| id < self.info.vocab)
+            .collect();
         (!recent.is_empty())
-            .then(|| Array::try_from_u32(recent, &[1, recent.len() as i32]))
+            .then(|| Array::try_from_u32(&recent, &[1, recent.len() as i32]))
             .transpose()
             .map_err(backend)
     }
@@ -1067,7 +1051,7 @@ impl NuvecEngine {
         }
     }
 
-    /// The input of a prefill chunk at `len()` (009): token embeddings, with the rows of images
+    /// The input of a prefill chunk at `len()`: token embeddings, with the rows of images
     /// replaced by their features (media keys are ids at or above the vocabulary).
     fn chunk_input(&self, tokens: &[u32]) -> Result<Array, EngineError> {
         let at = self.ledger.len();
@@ -1117,7 +1101,7 @@ impl NuvecEngine {
         self.part
     }
 
-    /// Attaches (or detaches) the ring to the pool's other parts (026). Decode is not pipelined
+    /// Attaches (or detaches) the ring to the pool's other parts. Decode is not pipelined
     /// while a ring is attached: every step crosses every part.
     pub fn set_pipe(&mut self, pipe: Option<Pipe>) {
         self.pipe = pipe;
@@ -1127,68 +1111,52 @@ impl NuvecEngine {
         self.pipe.as_ref()
     }
 
-    /// Whether `n` positions can be appended now, without appending them (026: a pool's host
+    /// Whether `n` positions can be appended now, without appending them (a pool's host
     /// checks before its stages start receiving).
     pub fn check_append(&self, n: u32) -> Result<(), EngineError> {
         self.ledger.plan_append(n).map(|_| ())
     }
 
-    /// How many positions' worth of state this engine's budget holds.
+    /// How many positions' worth of attention state this engine's budget holds beside the
+    /// position-bound state it reserves.
     pub fn state_tokens(&self) -> u64 {
-        self.ledger.budget.state_capacity_bytes / self.info.kv_bytes_per_token.max(1)
+        (self.ledger.budget.state_capacity_bytes)
+            .saturating_sub(budget::position_bound_reserve(self.info.recurrent_bytes, 1))
+            / self.info.kv_bytes_per_token.max(1)
     }
 
-    /// Lowers the state budget to `tokens` positions' worth (026: a pool's host never plans
+    /// Lowers the state budget to `tokens` positions' worth (a pool's host never plans
     /// state one of its stages cannot hold, so the stages' moves succeed whenever the host's do).
     pub fn cap_state_tokens(&mut self, tokens: u64) {
+        let bytes = tokens
+            .saturating_mul(self.info.kv_bytes_per_token.max(1))
+            .saturating_add(budget::position_bound_reserve(self.info.recurrent_bytes, 1));
         let budget = &mut self.ledger.budget;
-        let bytes = tokens.saturating_mul(self.info.kv_bytes_per_token.max(1));
         budget.state_capacity_bytes = budget.state_capacity_bytes.min(bytes);
         budget.kv_capacity_tokens = budget
             .kv_capacity_tokens
             .min(u32::try_from(tokens).unwrap_or(u32::MAX));
     }
 
-    /// After a position was committed: as mlx-lm, return decode's freed buffers every 256.
     /// Drops a verify's states and closes its trim window: the next state change makes them
     /// stale, and they count against the budget only while it is open (III).
     fn end_verify(&mut self) {
-        if !self.verified.is_empty() || self.ledger.window().is_some() {
-            self.verified.clear();
-            self.ledger.close_window();
-        }
+        self.verified.clear();
+        self.ledger.close_window();
     }
 
-    fn after_decode_step(&self) {
-        if self.ledger.len().is_multiple_of(DECODE_CLEAR_INTERVAL) {
+    /// After `n` decoded positions were committed: as mlx-lm, returns decode's freed buffers
+    /// every [`DECODE_CLEAR_INTERVAL`] positions. On CUDA that is only a look at the cache.
+    fn after_decode_step(&self, n: u32) {
+        if tensor::on_cuda() || self.ledger.len() % DECODE_CLEAR_INTERVAL < n {
             tensor::memory::clear_cache();
         }
     }
 
-    /// Random key for the next draw: from the seed and the draw count, or from the clock.
-    fn key(&mut self, seed: Option<u64>) -> tensor::Result<Array> {
-        self.draws += 1;
-        key_at(seed, self.draws)
-    }
-
-    /// The token ids of positions before `end` that a repetition penalty sees (as
-    /// [`Self::recent_ids`] at that length).
-    fn recent_before(&self, sampling: &Sampling, end: usize) -> Result<Option<Array>, EngineError> {
-        if sampling.repetition_penalty == 1.0 {
-            return Ok(None);
-        }
-        let live = &self.ids[..end.min(self.ids.len())];
-        let recent = &live[live.len().saturating_sub(sample::REPETITION_CONTEXT)..];
-        (!recent.is_empty())
-            .then(|| Array::try_from_u32(recent, &[1, recent.len() as i32]))
-            .transpose()
-            .map_err(backend)
-    }
-
-    /// The verify pass (006): `tokens` through every layer at `len()` as decode steps would run
+    /// The verify pass: `tokens` through every layer at `len()` as decode steps would run
     /// them, row by row exact; returns the logits of every row and the recurrent state after each
     /// position but the last (the last is live).
-    fn run_verify(&mut self, tokens: &[u32]) -> Result<Verified, EngineError> {
+    fn run_verify(&mut self, tokens: &[u32]) -> Result<Verified<Array>, EngineError> {
         let pos = self.text_pos();
         let ids = Array::try_from_u32(tokens, &[1, tokens.len() as i32]).map_err(backend)?;
         tensor::with_row_exact(|| {
@@ -1224,99 +1192,78 @@ impl NuvecEngine {
         })
     }
 
+    /// The verify pass over `fed` and the sample after every row, `row0` (a reused pending
+    /// step's logits) first: each as `sample` draws it at its position, with its repetition
+    /// window and draw.
+    fn sample_rows(
+        &mut self,
+        fed: &[u32],
+        row0: Option<&Array>,
+        start: u32,
+        sampling: &Sampling,
+    ) -> Result<Verified<Vec<u32>>, EngineError> {
+        let (rows, captured, taps) = self.run_verify(fed)?;
+        if self.strikes(FailPoint::SampleReadback) {
+            return Err(injected());
+        }
+        let mut logits: Vec<Array> = row0.cloned().into_iter().collect();
+        for r in 0..fed.len() as i32 {
+            logits.push(Self::row(&rows, r)?);
+        }
+        let mut samples = Vec::with_capacity(logits.len());
+        for (r, row) in logits.iter().enumerate() {
+            let recent = self.recent_ids(sampling, start as usize + r + 1)?;
+            let draw = self.draws + r as u64 + 1;
+            let token = sample::sample(row, sampling, None, recent.as_ref(), || {
+                key_at(sampling.seed, draw)
+            })
+            .map_err(backend)?
+            .ok_or(EngineError::EmptyMask)?;
+            samples.push(tensor::reshape(&token, &[1]).map_err(backend)?);
+        }
+        let samples = tensor::concatenate(&samples.iter().collect::<Vec<_>>(), 0)
+            .and_then(|all| all.to_vec_u32())
+            .map_err(backend)?;
+        Ok((samples, captured, taps))
+    }
+
     fn current_logits(&self, step: &Step) -> Result<&Array, EngineError> {
         match &self.step {
             Some((id, logits)) if *id == step.id() => Ok(logits),
             _ => Err(EngineError::InvalidStep),
         }
     }
-
-    /// The prefill layer loop over `tokens` at `len()`; `Ok(false)` when cancelled. With
-    /// `splits` (chunk-relative), linear layers run their recurrence in segments and the
-    /// recurrent state after each split is pushed to `captured` (per split, in layer order).
-    fn run_chunk(
-        &mut self,
-        tokens: &[u32],
-        cancel: &CancelToken,
-        splits: &[i32],
-        captured: &mut Vec<RecurrentState>,
-    ) -> Result<bool, EngineError> {
-        let mut x = self.chunk_input(tokens)?;
-        let at = self.ledger.len();
-        let runs = self.seq.media.runs(at, tokens.len() as u32);
-        let delta = self.seq.media.delta(at);
-        let mut previous: Option<Array> = None;
-        captured.clear();
-        captured.resize_with(splits.len(), Vec::new);
-        for k in 0..self.seq.layers.len() {
-            let i = self.part.first + k;
-            let layer = &mut self.seq.layers[k];
-            let mut at_splits = Vec::new();
-            let pos = Pos {
-                at: at as i32,
-                delta,
-                runs: &runs,
-            };
-            x = if splits.is_empty() {
-                self.model.layer(i, &x, layer, pos)
-            } else {
-                self.model
-                    .layer_split(i, &x, layer, pos, splits, &mut at_splits)
-            }
-            .map_err(backend)?;
-            let mut outputs = layer.arrays();
-            outputs.push(&x);
-            for r in &at_splits {
-                outputs.extend(r.conv.iter().chain(&r.state));
-            }
-            tensor::async_eval(&outputs).map_err(backend)?;
-            if self.strikes(FailPoint::PrefillLayer(i)) {
-                return Err(injected());
-            }
-            for (states, r) in captured.iter_mut().zip(at_splits) {
-                states.push(r);
-            }
-            // Layer i is queued; wait for layer i − 1, then check for cancellation.
-            if let Some(done) = previous.replace(x.clone()) {
-                done.eval().map_err(backend)?;
-                if cancel.is_cancelled() {
-                    return Ok(false);
-                }
-            }
-        }
-        // A prefill chunk's hidden state goes on to the next part; the last part's is not needed.
-        if let Some(pipe) = self.pipe.as_ref().filter(|p| !p.last()) {
-            x = pipe.send(&x).map_err(backend)?;
-        }
-        x.eval().map_err(backend)?;
-        Ok(true)
-    }
 }
 
-/// Scratch beyond the warm-up peak (FR-017) for sequences up to `depth` positions: the family's
-/// largest chunk term over the chunk schedule up to `depth`, one attention layer at `depth` (the
-/// transient of growth and moves), one recurrent state (rollback copy) and the cache limit.
+/// Scratch beyond the warm-up peak for sequences up to `depth` positions: the family's
+/// largest chunk term over the chunk schedule up to `depth` (with `taps` bytes a position for the
+/// drafter), one attention layer at `depth` (the transient of growth and moves), one recurrent
+/// state (rollback copy) and the cache limit.
 fn analytic_scratch(
-    model: &dyn Model,
+    model: &Model,
     info: &ModelInfo,
     part: Part,
     depth: u32,
     encoder: u64,
+    taps: u64,
 ) -> u64 {
     let depth = depth.min(info.max_position);
     let mut at = 0u32;
-    // Encoding an image (009) runs between chunks: its activations never meet a chunk's.
+    // Encoding an image runs between chunks: its activations never meet a chunk's.
     let mut chunk = encoder;
     while at < depth {
         let len = chunk_len(at);
-        chunk = chunk.max(model.chunk_scratch(len, at));
+        // The taps are concatenated once the chunk is done: twice their size for a moment.
+        chunk = chunk.max(model.chunk_scratch(len, at) + 2 * taps * u64::from(len));
         at = at.saturating_add(len);
     }
+    // The few rows of a decode step or a verify take another path on CUDA.
+    chunk = chunk.max(model.chunk_scratch(tensor::ROW_INDEPENDENT_ROWS as u32, depth));
     let attention = part_kinds(&info.layer_kinds, part)
         .filter(|k| *k == LayerKind::FullAttention)
         .count() as u64;
     let layer = (info.kv_bytes_per_token / attention.max(1)) * u64::from(depth);
-    chunk + layer + info.recurrent_bytes + CACHE_LIMIT
+    chunk + layer + info.recurrent_bytes + cache_limit()
 }
 
 /// The kinds of `part`'s layers.
@@ -1472,7 +1419,7 @@ impl Engine for NuvecEngine {
         };
         self.ledger.advance(1);
         self.record(self.ledger.len() - 1, &[last]);
-        self.after_decode_step();
+        self.after_decode_step(1);
         let id = self.ledger.id();
         self.step = Some((id, logits));
         Ok(Step::new(id))
@@ -1484,23 +1431,7 @@ impl Engine for NuvecEngine {
         sampling: &Sampling,
         mask: Option<&TokenMask>,
     ) -> Result<u32, EngineError> {
-        self.ledger.usable()?;
-        let logits = self.current_logits(&step)?.clone();
-        if let Some(mask) = mask {
-            mask.check_width(self.info.vocab)?;
-        }
-        self.step = None;
-        let mut key = if sampling.is_greedy() {
-            None
-        } else {
-            Some(self.key(sampling.seed).map_err(backend)?)
-        };
-        let recent = self.recent_ids(sampling)?;
-        let token = sample::sample(&logits, sampling, mask, recent.as_ref(), || {
-            key.take().ok_or_else(|| tensor::Error("no key".into()))
-        })
-        .map_err(backend)?
-        .ok_or(EngineError::EmptyMask)?;
+        let token = self.draw(&step, sampling, mask)?;
         // The token goes to the GPU on its own first: encoded together with the next forward it
         // would share a command buffer with that forward's first kernels, and reading it back
         // would wait for those too (≈ 10 % of decode speed on Qwen3.6). mlx-lm gets the same
@@ -1518,32 +1449,8 @@ impl Engine for NuvecEngine {
         } else {
             None
         };
-        let value = if self.strikes(FailPoint::SampleReadback) {
-            Err(injected())
-        } else {
-            token.item_u32().map_err(backend)
-        };
-        match (value, next) {
-            (Ok(value), Some(Ok(logits))) => {
-                let id = self.ledger.id();
-                self.ledger.push_pending(Pending {
-                    token: value,
-                    id,
-                    logits,
-                    before,
-                });
-                self.record(self.ledger.len() - 1, &[value]);
-                self.after_decode_step();
-                Ok(value)
-            }
-            (Ok(value), None) => Ok(value),
-            (Err(e), _) | (_, Some(Err(e))) => {
-                if let Some(before) = before {
-                    self.seq.set_recurrent(before);
-                }
-                Err(e)
-            }
-        }
+        let value = self.read_token(&token);
+        self.end_sample(value, next, before)
     }
 
     fn max_draft(&self) -> u32 {
@@ -1569,6 +1476,7 @@ impl Engine for NuvecEngine {
         draft: &[u32],
         sampling: &Sampling,
     ) -> Result<crate::Verification, EngineError> {
+        self.end_verify();
         self.ledger.usable()?;
         let max = self.max_draft();
         if max > 0 && draft.len() > max as usize {
@@ -1599,7 +1507,6 @@ impl Engine for NuvecEngine {
             }
         };
         let draft = &draft[..n];
-        self.verified.clear();
         // A pending step of `last` already holds row 0 (without growth, which rolls it back).
         let pending = match self.ledger.pending() {
             Some(p) if growth.is_none() && p.token == last => {
@@ -1626,9 +1533,13 @@ impl Engine for NuvecEngine {
         };
         let at_pass = hybrid.then(|| self.seq.recurrent());
         let run_at = self.ledger.len();
-        let (rows, captured, taps) = match self.run_verify(&fed) {
+        // The repetition window of every row reads the ids up to it.
+        self.record(start, &[&[last][..], draft].concat());
+        let row0 = pending.as_ref().map(|(row0, _)| row0);
+        let (samples, captured, taps) = match self.sample_rows(&fed, row0, start, sampling) {
             Ok(pass) => pass,
             Err(e) => {
+                self.ids.truncate(run_at as usize);
                 if let Some(state) = at_pass {
                     self.seq.set_recurrent(state);
                 }
@@ -1638,30 +1549,6 @@ impl Engine for NuvecEngine {
                 return Err(e);
             }
         };
-        // Every row sampled as `sample` samples its position: its repetition window and draw.
-        let mut logits = Vec::with_capacity(draft.len() + 1);
-        if let Some((row0, _)) = &pending {
-            logits.push(row0.clone());
-        }
-        let vocab = rows.dim(-1);
-        for r in 0..fed.len() as i32 {
-            logits.push(tensor::slice(&rows, &[r, 0], &[r + 1, vocab]).map_err(backend)?);
-        }
-        self.record(start, &[&[last][..], draft].concat());
-        let mut samples = Vec::with_capacity(logits.len());
-        for (r, row) in logits.iter().enumerate() {
-            let recent = self.recent_before(sampling, start as usize + r + 1)?;
-            let draw = self.draws + r as u64 + 1;
-            let token = sample::sample(row, sampling, None, recent.as_ref(), || {
-                key_at(sampling.seed, draw)
-            })
-            .map_err(backend)?
-            .ok_or(EngineError::EmptyMask)?;
-            samples.push(tensor::reshape(&token, &[1]).map_err(backend)?);
-        }
-        let samples = tensor::concatenate(&samples.iter().collect::<Vec<_>>(), 0)
-            .and_then(|all| all.to_vec_u32())
-            .map_err(backend)?;
         let kept = draft
             .iter()
             .zip(&samples)
@@ -1701,7 +1588,7 @@ impl Engine for NuvecEngine {
             self.seq.set_recurrent(states[kept + 1].clone());
             self.verified = states;
         }
-        // Pipeline the final sample as `sample` does. With a drafter (030) the next round's
+        // Pipeline the final sample as `sample` does. With a drafter the next round's
         // verify takes it as its first row instead: a pass of its own would cost a whole step
         // per round, and the drafter drafts from the positions before it.
         if self.ledger.has_room() && self.pipe.is_none() && self.drafter.is_none() {
@@ -1725,16 +1612,17 @@ impl Engine for NuvecEngine {
                     });
                     self.record(self.ledger.len() - 1, &[next]);
                 }
-                Err(e) => {
+                // The verified tokens stand; the next call feeds `next` and reports a failure
+                // that lasts.
+                Err(_) => {
                     if let Some(before) = before {
                         self.seq.set_recurrent(before);
                     }
-                    return Err(e);
                 }
             }
         }
         self.ledger.open_window(start);
-        self.after_decode_step();
+        self.after_decode_step(self.ledger.len() - start);
         let mut committed = draft[..kept].to_vec();
         committed.push(next);
         Ok(crate::Verification {
@@ -1754,7 +1642,7 @@ impl Engine for NuvecEngine {
             _ => self.ledger.len(),
         };
         drafter
-            .draft(ctx, self.model.as_ref(), last, at, max as usize)
+            .draft(ctx, &self.model, last, at, max as usize)
             .map_err(backend)
     }
 
@@ -1766,6 +1654,7 @@ impl Engine for NuvecEngine {
     fn trim(&mut self, len: u32) -> Result<(), EngineError> {
         let window = self.ledger.window();
         let cut = self.ledger.trim(len)?;
+        let verified = std::mem::take(&mut self.verified);
         self.ids.truncate(len as usize);
         if let Some(before) = cut.rolled_back.and_then(|p| p.before) {
             self.seq.set_recurrent(before);
@@ -1773,7 +1662,7 @@ impl Engine for NuvecEngine {
         // Inside a verify's window: the state after exactly `len` positions.
         if let Some(state) = window
             .and_then(|start| len.checked_sub(start))
-            .and_then(|i| self.verified.get(i as usize))
+            .and_then(|i| verified.get(i as usize))
         {
             self.seq.set_recurrent(state.clone());
         }
@@ -2091,22 +1980,14 @@ impl Engine for NuvecEngine {
 
     fn forward_lanes(&mut self, rows: &[(usize, u32)]) -> Result<Vec<Step>, (usize, EngineError)> {
         let selected = self.lane;
-        if rows.len() == 1 || self.pipe.is_some() {
-            let mut steps = Vec::with_capacity(rows.len());
-            for (i, &(lane, last)) in rows.iter().enumerate() {
-                self.select_lane(lane);
-                match self.forward(last) {
-                    Ok(step) => steps.push(step),
-                    Err(e) => {
-                        self.select_lane(selected);
-                        return Err((i, e));
-                    }
-                }
-            }
+        if let &[(lane, last)] = rows {
+            self.select_lane(lane);
+            let step = self.forward(last);
             self.select_lane(selected);
-            return Ok(steps);
+            return step.map(|step| vec![step]).map_err(|e| (0, e));
         }
-        // Each row: its pending step when it fed `last`, else growth for one more position.
+        debug_assert!(self.pipe.is_none(), "a pool part runs one lane");
+        // A row its lane's pending step does not hold already: grown for one more position.
         struct Fresh {
             row: usize,
             lane: usize,
@@ -2115,7 +1996,6 @@ impl Engine for NuvecEngine {
             before: Option<RecurrentState>,
             offset: i32,
         }
-        let mut steps: Vec<Option<Step>> = (0..rows.len()).map(|_| None).collect();
         let mut fresh: Vec<Fresh> = Vec::new();
         let undo = |engine: &mut Self, fresh: Vec<Fresh>| {
             for f in fresh {
@@ -2123,29 +2003,29 @@ impl Engine for NuvecEngine {
                 if let Some(before) = f.before {
                     engine.seq.set_recurrent(before);
                 }
+                // A failure poisons the ledger: the next call reports it.
                 let _ = engine.shrink_back(f.capacity);
             }
+            engine.select_lane(selected);
         };
-        for (i, &(lane, last)) in rows.iter().enumerate() {
+        // Everything that can fail comes first and can be undone; pending steps are consumed
+        // after it, so on an error no row has stepped and the caller may retry every row.
+        for (row, &(lane, last)) in rows.iter().enumerate() {
             self.select_lane(lane);
             self.end_verify();
-            let planned = self.ledger.usable().and_then(|()| {
-                if let Some(pending) = self.ledger.reuse_pending(|p| p.token == last) {
-                    self.step = Some((pending.id, pending.logits));
+            let grown = self.ledger.usable().and_then(|()| {
+                if self.ledger.pending().is_some_and(|p| p.token == last) {
                     return Ok(None);
                 }
                 let growth = self.ledger.plan_append(1)?;
                 self.grow(growth).map(Some)
             });
-            match planned {
-                Ok(None) => {
-                    let id = self.step.as_ref().expect("reused").0;
-                    steps[i] = Some(Step::new(id));
-                }
+            match grown {
+                Ok(None) => {}
                 Ok(Some(capacity)) => {
                     self.step = None;
                     fresh.push(Fresh {
-                        row: i,
+                        row,
                         lane,
                         last,
                         capacity,
@@ -2155,57 +2035,62 @@ impl Engine for NuvecEngine {
                 }
                 Err(e) => {
                     undo(self, fresh);
-                    self.select_lane(selected);
-                    return Err((i, e));
+                    return Err((row, e));
                 }
             }
         }
+        let mut logits = Vec::new();
         if !fresh.is_empty() {
             let lanes: Vec<usize> = fresh.iter().map(|f| f.lane).collect();
             let tokens: Vec<u32> = fresh.iter().map(|f| f.last).collect();
             let offsets: Vec<i32> = fresh.iter().map(|f| f.offset).collect();
-            let ids = Array::try_from_u32(&tokens, &[1, tokens.len() as i32]);
-            let fed = ids
+            let fed = Array::try_from_u32(&tokens, &[1, tokens.len() as i32])
                 .map_err(backend)
                 .and_then(|ids| self.feed_lanes(&lanes, &ids, &offsets))
-                .and_then(|logits| {
-                    tensor::async_eval(&[&logits])
-                        .map_err(backend)
-                        .map(|()| logits)
+                .and_then(|all| {
+                    tensor::async_eval(&[&all]).map_err(backend)?;
+                    if self.strikes(FailPoint::Forward) {
+                        return Err(injected());
+                    }
+                    (0..lanes.len() as i32)
+                        .map(|r| Self::row(&all, r))
+                        .collect::<Result<Vec<_>, _>>()
                 });
-            let logits = match fed {
-                Ok(logits) => logits,
+            match fed {
+                Ok(rows) => logits = rows,
                 Err(e) => {
                     let row = fresh[0].row;
                     undo(self, fresh);
-                    self.select_lane(selected);
                     return Err((row, e));
                 }
-            };
-            for (r, f) in fresh.iter().enumerate() {
-                self.select_lane(f.lane);
-                let row = match Self::row(&logits, r as i32) {
-                    Ok(row) => row,
-                    Err(e) => {
-                        self.select_lane(selected);
-                        return Err((f.row, e));
-                    }
-                };
-                self.ledger.advance(1);
-                self.record(self.ledger.len() - 1, &[f.last]);
-                self.after_decode_step();
-                let id = self.ledger.id();
-                self.step = Some((id, row));
-                steps[f.row] = Some(Step::new(id));
             }
         }
+        let mut fed = fresh.into_iter().zip(logits).peekable();
+        let mut steps = Vec::with_capacity(rows.len());
+        for (row, &(lane, last)) in rows.iter().enumerate() {
+            self.select_lane(lane);
+            let (id, logits) = match fed.next_if(|(f, _)| f.row == row) {
+                Some((_, logits)) => {
+                    self.ledger.advance(1);
+                    self.record(self.ledger.len() - 1, &[last]);
+                    self.after_decode_step(1);
+                    (self.ledger.id(), logits)
+                }
+                None => {
+                    let pending = self.ledger.reuse_pending(|_| true).expect("checked above");
+                    (pending.id, pending.logits)
+                }
+            };
+            self.step = Some((id, logits));
+            steps.push(Step::new(id));
+        }
         self.select_lane(selected);
-        Ok(steps.into_iter().map(|s| s.expect("every row")).collect())
+        Ok(steps)
     }
 
     fn sample_lanes(&mut self, picks: Vec<Pick<'_>>) -> Vec<Result<u32, EngineError>> {
         let selected = self.lane;
-        if picks.len() == 1 || self.pipe.is_some() {
+        if picks.len() == 1 {
             let out = picks
                 .into_iter()
                 .map(|p| {
@@ -2220,26 +2105,7 @@ impl Engine for NuvecEngine {
         let mut tokens: Vec<Result<Array, EngineError>> = Vec::with_capacity(picks.len());
         for p in &picks {
             self.select_lane(p.lane);
-            let drawn = (|| {
-                self.ledger.usable()?;
-                let logits = self.current_logits(&p.step)?.clone();
-                if let Some(mask) = p.mask {
-                    mask.check_width(self.info.vocab)?;
-                }
-                self.step = None;
-                let mut key = if p.sampling.is_greedy() {
-                    None
-                } else {
-                    Some(self.key(p.sampling.seed).map_err(backend)?)
-                };
-                let recent = self.recent_ids(p.sampling)?;
-                sample::sample(&logits, p.sampling, p.mask, recent.as_ref(), || {
-                    key.take().ok_or_else(|| tensor::Error("no key".into()))
-                })
-                .map_err(backend)?
-                .ok_or(EngineError::EmptyMask)
-            })();
-            tokens.push(drawn);
+            tokens.push(self.draw(&p.step, p.sampling, p.mask));
         }
         let drawn: Vec<&Array> = tokens.iter().filter_map(|t| t.as_ref().ok()).collect();
         if let Err(e) = tensor::async_eval(&drawn) {
@@ -2272,55 +2138,20 @@ impl Engine for NuvecEngine {
                 .and_then(|next| tensor::async_eval(&[&next]).map_err(backend).map(|()| next));
             Some(batched)
         };
+        let mut fed = fed.into_iter().enumerate().peekable();
         let mut out = Vec::with_capacity(picks.len());
-        for (i, p) in picks.iter().enumerate() {
+        for ((i, p), token) in picks.iter().enumerate().zip(tokens) {
             self.select_lane(p.lane);
-            let slot = fed.iter().position(|&(j, _)| j == i);
-            let value = match &tokens[i] {
-                Ok(token) if self.strikes(FailPoint::SampleReadback) => {
-                    let _ = token;
-                    Err(injected())
+            let value = token.and_then(|token| self.read_token(&token));
+            let (row, before) = match fed.next_if(|&(_, (j, _))| j == i) {
+                Some((r, (_, before))) => {
+                    let next = next.as_ref().expect("fed rows have a step");
+                    let row = next.as_ref().map_err(Clone::clone);
+                    (Some(row.and_then(|n| Self::row(n, r as i32))), before)
                 }
-                Ok(token) => token.item_u32().map_err(backend),
-                Err(e) => Err(e.clone()),
+                None => (None, None),
             };
-            let before = slot.and_then(|s| fed[s].1.clone());
-            match (value, slot, &next) {
-                (Ok(value), Some(r), Some(Ok(logits))) => match Self::row(logits, r as i32) {
-                    Ok(row) => {
-                        let id = self.ledger.id();
-                        self.ledger.push_pending(Pending {
-                            token: value,
-                            id,
-                            logits: row,
-                            before,
-                        });
-                        self.record(self.ledger.len() - 1, &[value]);
-                        self.after_decode_step();
-                        out.push(Ok(value));
-                    }
-                    Err(e) => {
-                        if let Some(before) = before {
-                            self.seq.set_recurrent(before);
-                        }
-                        out.push(Err(e));
-                    }
-                },
-                (Ok(value), None, _) => out.push(Ok(value)),
-                (Ok(_), Some(_), Some(Err(e))) => {
-                    if let Some(before) = before {
-                        self.seq.set_recurrent(before);
-                    }
-                    out.push(Err(e.clone()));
-                }
-                (Err(e), _, _) => {
-                    if let Some(before) = before {
-                        self.seq.set_recurrent(before);
-                    }
-                    out.push(Err(e));
-                }
-                (Ok(_), Some(_), None) => unreachable!("fed rows have a step"),
-            }
+            out.push(self.end_sample(value, row, before));
         }
         self.select_lane(selected);
         out
@@ -2370,15 +2201,16 @@ mod tests {
         // Only the last REPETITION_CONTEXT ids are passed.
         let many: Vec<u32> = (0..30).collect();
         assert!(engine.prefill_chunk(&many, &CancelToken::new()).unwrap());
-        let recent = engine
-            .recent_ids(&penalty)
-            .unwrap()
-            .unwrap()
-            .to_vec_u32()
-            .unwrap();
-        assert_eq!(recent, &many[10..]);
-        assert!(engine.recent_ids(&Sampling::GREEDY).unwrap().is_none());
+        let recent = |e: &NuvecEngine, s: &Sampling| {
+            let ids = e.recent_ids(s, e.ledger.len() as usize).unwrap()?;
+            Some(ids.to_vec_u32().unwrap())
+        };
+        assert_eq!(recent(&engine, &penalty).unwrap(), &many[10..]);
+        assert_eq!(recent(&engine, &Sampling::GREEDY), None);
+        // An image's key is no token: no logit may be penalized for it.
+        *engine.ids.last_mut().unwrap() = 64;
+        assert_eq!(recent(&engine, &penalty).unwrap(), &many[10..29]);
         engine.reset();
-        assert!(engine.ids.is_empty() && engine.recent_ids(&penalty).unwrap().is_none());
+        assert!(engine.ids.is_empty() && recent(&engine, &penalty).is_none());
     }
 }

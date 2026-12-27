@@ -1,4 +1,4 @@
-//! Conformance on the real Qwen3.5 and Qwen3.6 templates (002 T075): the same tool loop through
+//! Conformance on the real Qwen3.5 and Qwen3.6 templates: the same tool loop through
 //! all three APIs, rendered by the families' own templates with Qwen XML calls.
 
 use crate::common::{self, QWEN3_5_TEMPLATE, QWEN3_6_TEMPLATE, Setup};
@@ -32,7 +32,7 @@ async fn real_templates_chat_tool_loop() {
         let server = common::start_with(&[CALL, "Done."], setup(template)).await;
         let tools =
             json!([{"type": "function", "function": {"name": "read", "parameters": schema()}}]);
-        // Thinking off on purpose (the default is on, D063): this checks the tool-call round trip.
+        // Thinking off on purpose (the default is on): this checks the tool-call round trip.
         let body = json!({"messages": [{"role": "user", "content": "open a.rs"}], "tools": tools,
             "reasoning_effort": "none"});
         let reply = server.post("/v1/chat/completions", &body).await;

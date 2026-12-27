@@ -1,4 +1,4 @@
-//! Speculative decoding through the server (006 FR-007, FR-008): a reply that copies its prompt
+//! Speculative decoding through the server: a reply that copies its prompt
 //! is the same with `--speculation auto` and `off`; with `auto` the request's record,
 //! `/mrun/status` and `/metrics` count what was drafted and kept, with `off` nothing is drafted.
 //! The engine is `ScriptedEngine` with a verify (its verify is serial decoding; the GPU verify
@@ -102,7 +102,7 @@ async fn a_copying_reply_is_the_same_and_counted() {
             }
             Speculation::Auto | Speculation::Lookup | Speculation::Dflash => {
                 assert_eq!(totals["mode"], speculation.as_str());
-                // The scripted engine has no drafter (030): prompt lookup drafts.
+                // The scripted engine has no drafter: prompt lookup drafts.
                 assert_eq!(totals["drafter"], "lookup", "{totals}");
                 assert!(metrics.contains("mrun_speculation_drafter{drafter=\"lookup\"} 1"));
                 let drafted = totals["drafted"].as_u64().unwrap();

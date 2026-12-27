@@ -41,10 +41,11 @@ pub fn is_quiet() -> bool {
     QUIET.load(Ordering::Relaxed)
 }
 
-/// Prints an informational message to stderr unless `--quiet`.
+/// Prints an informational message to stderr unless `--quiet`. Does not panic when the terminal
+/// is gone (`eprintln!` does): `cloud up` still has a pod to give back then.
 pub fn info(message: &str) {
     if !is_quiet() {
-        eprintln!("{message}");
+        let _ = writeln!(std::io::stderr(), "{message}");
     }
 }
 
@@ -102,4 +103,18 @@ pub fn which(name: &str) -> Option<PathBuf> {
             }
             meta.is_file()
         })
+}
+
+/// `text` for a terminal: control characters but line breaks and tabs, and the marks that reorder
+/// text, become `\u{fffd}`. For whatever a model, a tool, a page or another machine wrote.
+pub(crate) fn printable(text: &str) -> std::borrow::Cow<'_, str> {
+    let hidden = |c: char| {
+        (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if text.contains(hidden) {
+        text.replace(hidden, "\u{fffd}").into()
+    } else {
+        text.into()
+    }
 }

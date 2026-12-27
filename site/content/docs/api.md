@@ -1,6 +1,6 @@
 +++
 title = "API reference"
-description = "mrun's HTTP endpoints, behaviour, response headers, warnings and error codes."
+description = "mrun's local HTTP API: OpenAI Chat Completions, OpenAI Responses and Anthropic Messages, with headers, warnings and errors."
 weight = 70
 +++
 
@@ -40,7 +40,10 @@ Query strings such as `?beta=true` and `anthropic-beta` headers are accepted on 
   warning when the limit came from the request. Only a prompt that leaves no room at all is
   refused.
 - **Stateless Responses.** `previous_response_id`, `conversation` and item references are refused
-  with 400; nothing is stored.
+  with 400; nothing is stored. The response object, streamed or not, repeats `tools`,
+  `tool_choice`, `parallel_tool_calls` and `metadata`, with the API's defaults for what was not
+  sent; hosted tools mrun cannot run are left out of `tools`. `metadata` holds up to 16 pairs of
+  strings (keys to 64 characters, values to 512); more is refused with 400.
 - **Queueing.** One request runs per lane (`--lanes`, two by default when they fit); up to 16
   others wait (`--queue`). A request with `x-claude-code-request-class` other than `main` (Claude
   Code's titles, summaries and memory recall) starts before waiting main turns. Streaming
@@ -55,9 +58,13 @@ Query strings such as `?beta=true` and `anthropic-beta` headers are accepted on 
   (positive) or multiplied (negative) by it before sampling.
 - **Structured output and forced tool calls.** JSON output formats (`response_format`,
   `text.format`, `output_config.format`) and `tool_choice` set to required (`any`) or a named tool
-  are enforced by masking tokens the grammar does not allow. Tools marked `strict` under
-  `tool_choice: auto` are not enforced (the server logs them). `tool_choice: none` keeps the model
-  from starting a call.
+  are enforced by masking tokens the grammar does not allow; a `json_schema` is enforced whatever its
+  `strict`, and shown to the model. With tools in the request the model may still call one instead of
+  answering in the format. Under `tool_choice: auto`, calls to tools marked `strict` are held to
+  their schema and the text around them stays free. `tool_choice: none` keeps the model from
+  starting a call and leaves the definitions in the prompt, so the cache holds. A schema that cannot
+  be compiled is not enforced (the server logs it). Speculative decoding pauses
+  while a grammar applies.
 - **Invalid tool arguments.** When the model emits arguments that are not a valid JSON object
   (or, for a `strict` tool, do not match its schema), mrun passes them on raw (Chat Completions,
   Responses) or as text (Messages, which has no raw form) and adds a `tool-args-invalid` warning.
@@ -66,13 +73,20 @@ Query strings such as `?beta=true` and `anthropic-beta` headers are accepted on 
   turns it off. Chat Completions also accepts `chat_template_kwargs: {"enable_thinking": false}`
   (or `true`), which wins over `reasoning_effort`; other `chat_template_kwargs` keys are ignored.
   On Anthropic Messages the model thinks only when `thinking` is enabled or adaptive;
-  `budget_tokens` is accepted and not enforced.
+  `budget_tokens` ends the thinking block when it is reached, if it leaves room for an answer below
+  `max_tokens`.
 - **Runaway repetition.** When the last 512 output tokens repeat with a period of 128 tokens or
   less, generation stops with a `repetition-stopped` warning. The check runs every 16 tokens,
   never inside tool-call arguments, and is off with `x-mrun-ignore-eos: on`.
 - **MCP and deferred tools.** Codex namespaces are flattened and restored; `defer_loading` tools
   and `tool_reference` results are handled; server-executed tools (`mcp_servers`, `container`)
   are refused. See [MCP and skills](@/docs/mcp-and-skills.md).
+- **Custom tools.** Responses `custom` tools take free text and stream
+  `response.custom_tool_call_input` events; their `grammar` is shown to the model, not enforced.
+- **Documents and hosted tools.** Text `document` blocks and search results are read as text. A PDF
+  is replaced by a placeholder that tells the model it was left out. Hosted-tool items in the
+  history (web searches and the like) and unknown items are left out and logged, so a session
+  started elsewhere continues.
 - **Unknown fields are ignored.** Fields mrun does not know are accepted and logged by name (never
   by content); fields that need something mrun cannot do are refused with 400, naming the field.
 - **Failures stay local.** A request that fails on its own (for example a grammar that allows no
@@ -132,15 +146,12 @@ the loop guard off, for benchmarks.
 
 ## mrun status
 
-Local status includes `generation` as a decimal string. Keep it as text to preserve
-precision. Discard frozen comparisons on restart or destination change. The identifier
-carries no authorization. `turn_diagnostics` indicates whether timing collection is enabled.
-The [comparison command](@/docs/cli.md#compare-two-recent-turns) uses the bounded
-`finished` array without reading session history.
+`GET /mrun/status` returns everything `mrun ps` shows. `generation` changes when the server restarts;
+it is a decimal string, too large for some JSON number types.
 
-Use `mrun serve --no-turn-diagnostics` to skip per-turn timing and verification bins while retaining ordinary request counts. Capture requires diagnostics. Status reports `prefix_cache` and `turn_diagnostics` as booleans. With diagnostics enabled, the last 20 local requests that started processing carry a `timing` object in `finished`.
-Durations use integer microseconds. Missing observations are null. No text or token
-IDs are collected. Reading status does not enable recording.
+The last 20 requests in `finished` carry a `timing` object, in integer microseconds. A value that was not
+measured is `null`. `mrun serve --no-turn-diagnostics` turns timing off (`turn_diagnostics` is then
+`false`).
 
 | Field | Meaning |
 | --- | --- |
@@ -152,17 +163,11 @@ IDs are collected. Reading status does not enable recording.
 | `total_us` | Submission through the API relay's terminal event |
 | `client_useful_us` | Unavailable on the server. A client must observe the first useful output itself. |
 
-For a turn with speculative decoding, `verification.bins` groups rounds by draft
-`source` (lookup or model), `proposed`, `checked`, `rows` and `accepted`. Each bin has a
-`count`. A reservation can shorten a draft. Reusing an existing first step reduces the
-physical target rows by one. Serial verification reports null rows. Zero accepted drafts
-still count as a round. A stop or disconnect can prevent accepted output reaching the
-client. Compare `generated` with `timing.committed_tokens` to see how much generated output cleared stop matching. Neither count confirms client receipt. The histogram holds up to 128
-distinct bins per request and counts omitted rounds in `verification.dropped`.
+These durations overlap. With speculative decoding, `verification.bins` counts the rounds by draft `source`
+(lookup or model), `proposed`, `checked`, `rows` (`null` when tokens were checked one at a time) and
+`accepted`, up to 128 combinations per request; `verification.dropped` counts the rest.
 
-These durations overlap. A request refused before processing has no finished row.
-
-`GET /mrun/status` returns the model, the memory budget (`budget`, `weights`, `scratch`,
+The status holds the model, the memory budget (`budget`, `weights`, `scratch`,
 `kv_capacity_tokens`, `kv_bytes_per_token`, `binding`: what sets it, `working set`, `physical`,
 `available memory`, `--budget-gib` or `context`), `lanes` (`configured`, `busy`), the running and
 waiting requests (`requests`, each with its `lane`, counted from 0, and `phase`), the queue, the
@@ -228,6 +233,10 @@ change. Remote mode answers `/mrun/sessions` with `"remote": true` and no sessio
 | Body over 64 MiB | 413 `request_too_large` | 413 |
 | Unsupported input | 400 `invalid_request_error` with `param` | 400 `invalid_request_error` |
 | Host or Origin rejected | 403 | 403 |
+
+Errors that a retry cannot fix carry `x-should-retry: false`, which the official SDKs honour. In
+[remote mode](@/docs/cloud.md) a prompt too long for the remote server is reported as above too, so
+agents compact.
 
 ## Security
 

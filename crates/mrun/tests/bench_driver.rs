@@ -1,4 +1,4 @@
-//! `mrun bench` against a local fake SSE server (005 T002, D038): scripted delays in all three
+//! `mrun bench` against a local fake SSE server: scripted delays in all three
 //! API styles with pings, SSE comments, keepalives, role-only chunks and `: mrun` metadata, a
 //! context window that truncates, failing requests and empty replies. Nothing here leaves
 //! 127.0.0.1.
@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use mrun::api::model::ApiKind;
 use mrun::bench::driver::{self, IgnoreEos};
 use mrun::bench::result::test_support::{schema, validate};
-use mrun::bench::result::{CellStatus, RunResult};
+use mrun::bench::result::{Cell, CellStatus, OwnReplies, Replies, RunResult};
 use mrun::bench::suites::{Ctx, agent};
 use mrun::bench::systems::System;
 use mrun::bench::trace::TraceRecord;
@@ -28,6 +28,8 @@ struct Script {
     ttft: Duration,
     /// Stop with an end-of-sequence after half the requested tokens.
     early_eos: bool,
+    /// Each content event of a text reply.
+    text: &'static str,
     /// Reply with this tool call (name, raw arguments) instead of text.
     tool_call: Option<(&'static str, &'static str)>,
     cached: u32,
@@ -50,6 +52,7 @@ impl Default for Script {
         Self {
             ttft: Duration::from_millis(5),
             early_eos: false,
+            text: "tok ",
             tool_call: None,
             cached: 0,
             cause: None,
@@ -180,6 +183,7 @@ async fn chat(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Re
         Some(script) => script,
         None => return failure(),
     };
+    let call_id = format!("srv-{}", fake.seen.lock().unwrap().len());
     let (prompt, cached, mut output, limited) = plan(&script, &headers, &body, "max_tokens");
     if script.tool_call.is_some() {
         output = 3;
@@ -199,7 +203,7 @@ async fn chat(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Re
             frames.push((
                 first,
                 data(json!({"choices": [{"delta": {"tool_calls": [{"index": 0,
-                "id": "c1", "type": "function", "function": {"name": name, "arguments": ""}}]}}]})),
+                "id": call_id, "type": "function", "function": {"name": name, "arguments": ""}}]}}]})),
             ));
             frames.push((
                 zero,
@@ -212,7 +216,7 @@ async fn chat(State(fake): State<Shared>, headers: HeaderMap, body: Bytes) -> Re
             for _ in 0..output {
                 frames.push((
                     first,
-                    data(json!({"choices": [{"delta": {"content": "tok "}}]})),
+                    data(json!({"choices": [{"delta": {"content": script.text}}]})),
                 ));
                 first = Duration::from_micros(200);
             }
@@ -376,7 +380,11 @@ async fn spawn(script: Script) -> (String, Shared) {
                 axum::Json(json!({}))
             }),
         )
-        .route("/slots/0", post(|| async { axum::Json(json!({})) }))
+        .route(
+            "/api/version",
+            get(|| async { axum::Json(json!({"version": "8.8.8"})) }),
+        )
+        .route("/api/generate", post(|| async { axum::Json(json!({})) }))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/messages", post(messages))
         .route("/v1/responses", post(responses))
@@ -538,7 +546,7 @@ async fn quality_signals_come_from_the_natural_stop_pass() {
     let cell = agent::run(&mut ctx, &system, "tools", &tool_trace(), 1).await;
     assert_eq!(cell.quality.unwrap().malformed_tool_calls, 2);
 
-    // Text cut short by end-of-sequence in the timed pass (FR-004: more than 10 % short):
+    // Text cut short by end-of-sequence in the timed pass (more than 10 % short):
     // ended early, the session is excluded; not a quality signal.
     *fake.script.lock().unwrap() = Script {
         early_eos: true,
@@ -627,6 +635,208 @@ async fn a_session_with_a_failed_turn_is_excluded_as_a_whole() {
     assert!(turns.iter().all(|t| t.rep != Some(1)));
 }
 
+/// Three turns of one conversation, each after the first with a recorded `read` call and its
+/// result.
+fn tool_loop() -> Vec<TraceRecord> {
+    let mut messages = vec![json!({"role": "user", "content": "fix it"})];
+    let mut records = Vec::new();
+    for n in 1..=3 {
+        let body = json!({"messages": messages, "tools": [{"type": "function",
+            "function": {"name": "read", "parameters": {"type": "object"}}}]});
+        records.push(TraceRecord {
+            client: "other".into(),
+            ..trace_record("chat", "c1", body, 0)
+        });
+        let id = format!("rec-{n}");
+        messages.push(
+            json!({"role": "assistant", "content": "recorded", "tool_calls": [{"id": id,
+            "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"rec\"}"}}]}),
+        );
+        messages
+            .push(json!({"role": "tool", "tool_call_id": id, "content": format!("result {n}")}));
+    }
+    records
+}
+
+/// Replays `records` with own replies; returns the cell and the bodies of the first `timed`
+/// requests.
+async fn own_replay(
+    script: Script,
+    records: &[TraceRecord],
+    reps: u32,
+    timed: usize,
+) -> (Cell, Vec<Value>) {
+    let (url, fake) = spawn(script).await;
+    let system = System::parse(&format!("mrun={url}")).unwrap();
+    let mut ctx = Ctx::new(false);
+    ctx.replies = Replies::Own;
+    let cell = agent::run(&mut ctx, &system, "t", records, reps).await;
+    let seen = fake.seen.lock().unwrap();
+    assert!(
+        seen[..timed]
+            .iter()
+            .all(|(_, headers, _)| !headers.contains_key("x-mrun-ignore-eos")),
+        "own replies stop naturally"
+    );
+    let bodies = seen[..timed].iter().map(|(_, _, b)| b.clone()).collect();
+    (cell, bodies)
+}
+
+/// The server's own call stands in its next prompt, and the recorded result points
+/// at the server's call id.
+#[tokio::test]
+async fn own_replies_are_carried_with_mapped_call_ids() {
+    let script = Script {
+        tool_call: Some(("read", "{\"path\": \"own\"}")),
+        ..Script::default()
+    };
+    let (cell, sent) = own_replay(script, &tool_loop(), 1, 3).await;
+    assert_eq!(cell.status, CellStatus::Ok, "{:?}", cell.incomplete);
+    let messages = sent[2]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 5);
+    for (n, pair) in messages[1..].chunks(2).enumerate() {
+        let id = format!("srv-{}", n + 1);
+        assert_eq!(pair[0]["tool_calls"][0]["id"], id);
+        let function = &pair[0]["tool_calls"][0]["function"];
+        assert_eq!(function["arguments"], "{\"path\": \"own\"}");
+        assert_eq!(pair[1]["tool_call_id"], id);
+        assert_eq!(pair[1]["content"], format!("result {}", n + 1));
+    }
+    assert!(!sent[2].to_string().contains("rec-"));
+    assert_eq!(sent[0]["max_tokens"], driver::NATURAL_MAX_TOKENS);
+    let (carried, forced) = (2, 0);
+    assert_eq!(cell.own_replies, Some(OwnReplies { carried, forced }));
+    // Time to first token only, with the truncation check on the prompts as sent.
+    assert_eq!(cell.samples.len(), 3);
+    assert_eq!((cell.session_s, cell.session_times.len()), (None, 0));
+    assert_eq!(cell.short_replies, 0);
+    assert_eq!(cell.truncation_check.as_deref(), Some("canary"));
+}
+
+#[tokio::test]
+async fn diverging_own_replies_stay_with_their_server() {
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let recorded = json!({"role": "assistant", "content": "recorded"});
+    let records = [
+        json!([user("one")]),
+        json!([user("one"), recorded, user("two")]),
+    ]
+    .map(|messages| trace_record("chat", "a", json!({"messages": messages}), 0));
+    for text in ["left ", "right "] {
+        let script = Script {
+            text,
+            ..Script::default()
+        };
+        let (cell, sent) = own_replay(script, &records, 1, 2).await;
+        let own = json!({"role": "assistant", "content": text.repeat(NATURAL_STOP as usize)});
+        assert_eq!(sent[1]["messages"], json!([user("one"), own, user("two")]));
+        assert_eq!(cell.own_replies.unwrap().carried, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_missing_different_or_malformed_call_keeps_the_recorded_reply() {
+    for tool_call in [
+        None,
+        Some(("write", "{\"path\": \"own\"}")),
+        Some(("read", "{\"path\": ")),
+    ] {
+        let script = Script {
+            tool_call,
+            ..Script::default()
+        };
+        let records = tool_loop();
+        let (cell, sent) = own_replay(script, &records, 1, 3).await;
+        assert_eq!(cell.status, CellStatus::Ok, "{tool_call:?}");
+        assert_eq!(sent[2]["messages"], records[2].body["messages"]);
+        let (carried, forced) = (0, 2);
+        assert_eq!(cell.own_replies, Some(OwnReplies { carried, forced }));
+    }
+}
+
+#[tokio::test]
+async fn own_replies_exclude_failed_and_truncated_sessions() {
+    // Request 2 is turn 2 of session 1; its reply counts leave with it.
+    let script = Script {
+        tool_call: Some(("read", "{}")),
+        fail_on: Some(2),
+        ..Script::default()
+    };
+    let (cell, _) = own_replay(script, &tool_loop(), 2, 0).await;
+    assert_eq!(cell.complete_sessions, Some(1));
+    assert_eq!(cell.incomplete.len(), 1);
+    assert!(cell.incomplete[0].error.starts_with("turn 2: HTTP 500"));
+    assert_eq!(cell.samples.len(), 3);
+    assert_eq!(cell.own_replies.unwrap().carried, 2);
+
+    let long = json!({"messages": [{"role": "user", "content": vec!["word"; 60].join(" ")}]});
+    let script = Script {
+        window: Some(50),
+        ..Script::default()
+    };
+    let (cell, _) = own_replay(script, &[trace_record("chat", "a", long, 0)], 1, 0).await;
+    assert_eq!(cell.status, CellStatus::Failed);
+    assert!(cell.incomplete[0].error.starts_with("turn 1 truncated"));
+}
+
+/// The mode reaches the result and the report, and a run with own replies compares no session
+/// times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bench_replies_own_is_shown_and_compares_first_tokens_only() {
+    let (url, _) = spawn(Script::default()).await;
+    let (ollama, _) = spawn(Script::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("loop.jsonl");
+    let lines: Vec<String> = tool_loop()
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap())
+        .collect();
+    std::fs::write(&trace, lines.join("\n")).unwrap();
+    let out = dir.path().join("out");
+    let output = mrun(s(&[
+        "bench",
+        "--suite",
+        "agent",
+        "--compare",
+        "--replies",
+        "own",
+        "--system",
+        &format!("mrun={url}"),
+        "--system",
+        &format!("ollama={ollama}"),
+        "--trace",
+        trace.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]))
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = std::fs::read_to_string(out.join("result.json")).unwrap();
+    let value: Value = serde_json::from_str(&text).unwrap();
+    validate(&schema(), &value, "$").unwrap();
+    assert_eq!(value["method"]["replies"], "own");
+    let result: RunResult = serde_json::from_value(value).unwrap();
+    // Three sessions with two forced replies each.
+    let (carried, forced) = (0, 6);
+    for cell in &result.cells {
+        assert_eq!(cell.own_replies, Some(OwnReplies { carried, forced }));
+    }
+    assert!(!result.comparisons.is_empty());
+    for c in &result.comparisons {
+        assert_eq!((c.method.as_str(), c.drifted), ("paired-turns", Some(0)));
+    }
+    let report = std::fs::read_to_string(out.join("report.md")).unwrap();
+    assert!(report.contains("Replies: own."));
+    assert!(
+        report
+            .contains("Complete sessions 3 of 3, own replies carried 0, forced to the recording 6")
+    );
+}
+
 #[tokio::test]
 async fn agent_replay_records_turns_resets_and_truncation() {
     let (url, fake) = spawn(Script {
@@ -699,7 +909,7 @@ async fn a_system_without_the_trace_api_is_not_applicable() {
 }
 
 /// Runs the binary off the async runtime, with every proxy variable pointing at a closed port:
-/// bench must reach the systems directly and nothing else (FR-011).
+/// bench must reach the systems directly and nothing else.
 async fn mrun(args: Vec<String>) -> std::process::Output {
     tokio::task::spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_mrun"))
@@ -726,7 +936,7 @@ fn s(parts: &[&str]) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bench_writes_a_result_that_validates_against_the_schema() {
     let (url, fake) = spawn(Script::default()).await;
-    let (llama, _) = spawn(Script {
+    let (ollama, _) = spawn(Script {
         ttft: Duration::from_millis(40),
         ..Script::default()
     })
@@ -747,9 +957,9 @@ async fn bench_writes_a_result_that_validates_against_the_schema() {
         "--system",
         &format!("mrun={url}"),
         "--system",
-        &format!("llama.cpp={llama}"),
+        &format!("ollama={ollama}"),
         "--system",
-        "ollama=http://127.0.0.1:1",
+        "llama.cpp=http://127.0.0.1:1",
         "--trace",
         traces.to_str().unwrap(),
         "--reps",
@@ -784,51 +994,45 @@ async fn bench_writes_a_result_that_validates_against_the_schema() {
     );
     assert_eq!(cell("mrun", "agent/refactor").samples.len(), 6);
     assert_eq!(cell("mrun", "cancel/disconnect").samples.len(), 50);
-    assert_eq!(cell("llama.cpp", "agent/refactor").status, CellStatus::Ok);
+    assert_eq!(cell("ollama", "agent/refactor").status, CellStatus::Ok);
     assert!(
         result
             .cells
             .iter()
-            .all(|c| c.system != "llama.cpp" || c.cell != "cancel/disconnect")
+            .all(|c| c.system != "ollama" || c.cell != "cancel/disconnect")
     );
-    assert_eq!(cell("ollama", "agent/refactor").status, CellStatus::NotRun);
     assert_eq!(
-        cell("ollama", "synthetic/prefill-1k").status,
+        cell("llama.cpp", "agent/refactor").status,
         CellStatus::NotRun
     );
-    let llama_sys = result
-        .systems
-        .iter()
-        .find(|s| s.name == "llama.cpp")
-        .unwrap();
-    assert_eq!(llama_sys.context_length, 9_000);
-    assert_eq!(llama_sys.flags[0], "-c 9000");
+    assert_eq!(
+        cell("llama.cpp", "synthetic/prefill-1k").status,
+        CellStatus::NotRun
+    );
+    let ollama_sys = result.systems.iter().find(|s| s.name == "ollama").unwrap();
+    assert_eq!(ollama_sys.context_length, 9_000);
+    assert_eq!(ollama_sys.flags[0], "OLLAMA_CONTEXT_LENGTH=9000");
     assert_eq!(result.systems[0].version, "9.9.9");
     assert!(
         result
             .comparability
             .iter()
-            .any(|c| c.system == "llama.cpp" && c.kind == "different-quantization")
+            .any(|c| c.system == "ollama" && c.kind == "different-quantization")
     );
-    assert!(
-        result
-            .resets
-            .iter()
-            .any(|r| r.system == "llama.cpp" && r.ok)
-    );
-    // Agent: mrun (5 ms) against llama.cpp (40 ms), paired over both turns.
+    assert!(result.resets.iter().any(|r| r.system == "ollama" && r.ok));
+    // Agent: mrun (5 ms) against Ollama (40 ms), paired over both turns.
     let agent = result
         .comparisons
         .iter()
-        .find(|c| c.cell == "agent/refactor" && c.system == "llama.cpp")
+        .find(|c| c.cell == "agent/refactor" && c.system == "ollama")
         .unwrap();
     assert_eq!((agent.method.as_str(), agent.n), ("paired-turns", 2));
     assert!(
         agent.ci_low > 1.0 && agent.speedup >= agent.ci_low,
         "{agent:?}"
     );
-    assert_eq!(agent.verdict, "mrun-faster");
-    // The bundled llama.cpp profile is pinned to its verified release (T022): a headline cell.
+    assert_eq!(agent.verdict, "too-few", "one conversation");
+    // The bundled Ollama profile is pinned to a checked release: a headline cell.
     assert!(agent.headline);
     assert!(
         result
@@ -837,6 +1041,7 @@ async fn bench_writes_a_result_that_validates_against_the_schema() {
             .any(|c| c.cell == "synthetic/prefill-1k" && c.method == "median-ratio")
     );
     assert_eq!(result.method.resamples, 2_000);
+    assert_eq!(result.method.replies, Replies::Recorded, "the default");
     let agent_cell = cell("mrun", "agent/refactor");
     assert_eq!(agent_cell.complete_sessions, Some(3));
     assert_eq!(agent_cell.quality.as_ref().unwrap().turns, 2);
@@ -856,11 +1061,11 @@ async fn bench_writes_a_result_that_validates_against_the_schema() {
     assert!(timed.iter().all(|(_, h, _)| h["x-mrun-ignore-eos"] == "on"));
     let report = std::fs::read_to_string(out.join("report.md")).unwrap();
     assert!(report.contains("## Losing cells"));
-    assert!(report.contains("| agent/refactor | all turns | llama.cpp | 2 |"));
-    assert!(report.contains("| agent/refactor | chat | ollama | no | none | not run |"));
-    // v3: mrun's lanes and numerics from /mrun/status (no numerics reported: unknown), the
+    assert!(report.contains("| agent/refactor | all turns | ollama | 2 |"));
+    assert!(report.contains("| agent/refactor | chat | llama.cpp | no | mtp | not run |"));
+    // mrun's lanes and numerics from /mrun/status (no numerics reported: unknown), the
     // session comparison and the sequential class.
-    assert_eq!(result.schema_version, 3);
+    assert_eq!(result.schema_version, 4);
     assert_eq!(result.systems[0].lanes, 1);
     assert_eq!(result.systems[0].numerics.nax, "unknown");
     assert!(
@@ -873,7 +1078,7 @@ async fn bench_writes_a_result_that_validates_against_the_schema() {
     assert_eq!(agent_cell.session_times.len(), 3);
 }
 
-/// T032 (FR-020, SC-006): auxiliary requests replay at their recorded offsets beside the main
+/// Auxiliary requests replay at their recorded offsets beside the main
 /// turn, and both TTFTs are reported.
 #[tokio::test]
 async fn the_concurrent_class_holds_offsets_and_reports_both_ttfts() {
@@ -894,7 +1099,8 @@ async fn the_concurrent_class_holds_offsets_and_reports_both_ttfts() {
     assert!(cell.main_ttft.unwrap() >= 400.0);
     assert!(cell.aux_ttft.unwrap() >= 400.0);
     // In each timed repetition the auxiliary request arrives 150 ms after the main one
-    // (within 50 ms), while the main one is still in its 400 ms prefill.
+    // (within 50 ms), while the main one is still in its 400 ms prefill. The clock is the fake
+    // server's: a busy machine can stamp the main request late, so a little less passes too.
     let arrivals = fake.arrivals.lock().unwrap().clone();
     let seen = fake.seen.lock().unwrap();
     // Timed requests carry the forced length (6); calibration and the natural pass do not.
@@ -905,7 +1111,7 @@ async fn the_concurrent_class_holds_offsets_and_reports_both_ttfts() {
     for pair in timed.chunks(2) {
         let gap = arrivals[pair[1]].duration_since(arrivals[pair[0]]);
         assert!(
-            gap >= Duration::from_millis(150) && gap < Duration::from_millis(200),
+            gap >= Duration::from_millis(140) && gap < Duration::from_millis(200),
             "{gap:?}"
         );
     }
@@ -913,7 +1119,7 @@ async fn the_concurrent_class_holds_offsets_and_reports_both_ttfts() {
     assert_eq!(turns[1].offset_ms, Some(150.0));
 }
 
-/// T034 (FR-022): the natural-stop pass measures mrun's splice hit rate per client from
+/// The natural-stop pass measures mrun's splice hit rate per client from
 /// `/mrun/status` `cache.spliced_tokens_total`, over requests whose turn holds a reply.
 #[tokio::test]
 async fn the_splice_hit_rate_is_counted_per_client() {

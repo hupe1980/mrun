@@ -1,11 +1,12 @@
-//! Chat syntaxes: streaming parsers that split model output into text, reasoning and tool calls
-//! (002 FR-004, FR-032). Each family names one [`SyntaxId`]; [`registry`] maps it to its parser
+//! Chat syntaxes: streaming parsers that split model output into text, reasoning and tool calls.
+//! Each family names one [`SyntaxId`]; [`registry`] maps it to its parser
 //! and template facts.
 
 pub mod hermes;
 pub mod holdback;
 pub mod qwen_xml;
 pub mod registry;
+pub mod schema;
 
 use crate::api::model::{GenEvent, ToolDef};
 pub use holdback::Specials;
@@ -22,11 +23,11 @@ pub struct ParserConfig {
     pub tools: Vec<ToolDef>,
     /// The prompt ends inside an open reasoning block (`<think>` in the generation prompt).
     pub reasoning_open: bool,
-    /// Buffer each call's arguments until it ends (Anthropic, FR-004 fallback); otherwise raw
+    /// Buffer each call's arguments until it ends (Anthropic); otherwise raw
     /// JSON arguments stream as they arrive.
     pub buffer_args: bool,
     /// The vocabulary's added tokens: markers that are added tokens count only where the model
-    /// emitted them as tokens (D032). `None`: markers are recognized by text.
+    /// emitted them as tokens. `None`: markers are recognized by text.
     pub specials: Option<Arc<Specials>>,
 }
 
@@ -112,7 +113,7 @@ impl CallSink {
     }
 
     /// Emits `ToolStart` (once) with the next call index; logs `unenforced tools` for a name the
-    /// request did not declare (the call is still passed through, FR-004).
+    /// request did not declare (the call is still passed through).
     pub fn open(&mut self, next: &mut u32, tools: &[ToolDef], name: &str, out: &mut ParseOut) {
         if self.idx.is_some() {
             return;

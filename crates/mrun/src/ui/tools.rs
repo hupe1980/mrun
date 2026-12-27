@@ -1,4 +1,4 @@
-//! The window's tool routes (028): list the servers of mcp.json, call a tool the user allowed,
+//! The window's tool routes: list the servers of mcp.json, call a tool the user allowed,
 //! allow what a sandbox stopped, import, add mrun's own tools, and choose a folder for them.
 
 use super::host::{Host, error};
@@ -96,8 +96,7 @@ pub struct AddBody {
     reach: Option<String>,
 }
 
-/// A system dialog on this Mac; `None` when cancelled. Keys are typed here, never in the page
-/// (029 FR-007).
+/// A system dialog on this Mac; `None` when cancelled. Keys are typed here, never in the page.
 async fn ask(prompt: &str, hidden: bool) -> Option<String> {
     let script = format!(
         "text returned of (display dialog \"{prompt}\" default answer \"\"{} buttons {{\"Cancel\", \"Add\"}} default button \"Add\" with title \"mrun\")",

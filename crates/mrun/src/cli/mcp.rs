@@ -1,4 +1,4 @@
-//! `mrun mcp` (028): the MCP servers mrun's own chats use (`~/.mrun/mcp.json`), and mrun's own
+//! `mrun mcp`: the MCP servers mrun's own chats use (`~/.mrun/mcp.json`), and mrun's own
 //! tools as MCP servers any client can start.
 
 use crate::errors::{CliError, Code};
@@ -54,7 +54,7 @@ pub struct AddArgs {
     /// any, every site.
     #[arg(long = "origin")]
     pub origins: Vec<String>,
-    /// `browser`: also this Mac and the private network (your dev servers).
+    /// `browser`, `fetch`: also this machine and the private network (your dev servers).
     #[arg(long)]
     pub allow_local: bool,
     /// `browser`: a login the model types without seeing it, `NAME@ORIGIN`; the value in
@@ -100,7 +100,7 @@ pub struct ServeArgs {
     /// any, every site.
     #[arg(long = "origin")]
     pub origins: Vec<String>,
-    /// `browser`: also this Mac and the private network (your dev servers).
+    /// `browser`, `fetch`: also this machine and the private network (your dev servers).
     #[arg(long)]
     pub allow_local: bool,
     /// `browser`: a login the model types without seeing it, `NAME@ORIGIN`; the value in
@@ -178,7 +178,7 @@ pub fn render(list: &Value) -> String {
             Value::Bool(false) if s["kind"] == "http" => String::new(),
             Value::Bool(false) => "  · not sandboxed".into(),
             b => {
-                let dir = tilde(b["workspace"].as_str().unwrap_or("~"));
+                let dir = tilde(b["workspace"].as_str().unwrap_or(""));
                 let mode = if b["write"] == true {
                     "writes"
                 } else {
@@ -252,7 +252,7 @@ fn add(args: &AddArgs) -> Result<(), CliError> {
             .collect();
         let reach = match (sites.is_empty(), args.allow_local) {
             (true, false) => "any site".to_string(),
-            (true, true) => "any site and this Mac's local servers".to_string(),
+            (true, true) => "any site and this machine's local servers".to_string(),
             (false, local) => format!(
                 "{}{}",
                 sites.join(", "),
@@ -287,7 +287,13 @@ fn add(args: &AddArgs) -> Result<(), CliError> {
     let dir = dir
         .canonicalize()
         .map_err(|e| invalid(format!("{}: {e}", dir.display())))?;
-    let entry = config::builtin(&args.kit, Some(&dir)).ok_or_else(|| without(&args.kit))?;
+    let mut entry = config::builtin(&args.kit, Some(&dir)).ok_or_else(|| without(&args.kit))?;
+    if args.kit == "fetch"
+        && args.allow_local
+        && let Some(list) = entry.1["args"].as_array_mut()
+    {
+        list.push("--allow-local".into());
+    }
     let name = entry.0.clone();
     let added = config::add(&home(), vec![entry]).map_err(invalid)?;
     if added.is_empty() {
@@ -301,7 +307,14 @@ fn add(args: &AddArgs) -> Result<(), CliError> {
             tilde(&dir.to_string_lossy())
         ),
         "fetch" => {
-            println!("Added fetch: web pages as text. Each call names its host and asks first.")
+            println!(
+                "Added fetch: {}web pages as text. Each call names its host and asks first.",
+                if args.allow_local {
+                    "public and local "
+                } else {
+                    "public "
+                }
+            )
         }
         _ => println!(
             "Added browser: open, read and use websites; pages run sandboxed (no files, no programs). Each call asks first."
@@ -358,7 +371,16 @@ fn serve_kit(args: &ServeArgs) -> Result<(), CliError> {
         .checked()
         .map_err(invalid)?;
         #[cfg(feature = "browser")]
-        return crate::mcp::browser::serve(&options).map_err(|e| CliError::new(Code::Internal, e));
+        return crate::mcp::browser::serve(&options).map_err(|e| {
+            let refused = e.contains("cannot sandbox");
+            let error = CliError::new(Code::Internal, e);
+            if refused {
+                // The host's limit (a container, a hardened kernel), not a bug in mrun.
+                error.hint("the browser opens pages only in a sandbox, which this computer or container does not allow; run mrun outside the container, or remove the browser tools")
+            } else {
+                error
+            }
+        });
         #[cfg(not(feature = "browser"))]
         let _ = options;
         #[cfg(not(feature = "browser"))]
@@ -369,7 +391,9 @@ fn serve_kit(args: &ServeArgs) -> Result<(), CliError> {
             root.canonicalize()
                 .map_err(|e| invalid(format!("{}: {e}", root.display())))?,
         ),
-        ("fetch", _) => serve::Kit::Fetch,
+        ("fetch", _) => serve::Kit::Fetch {
+            allow_local: args.allow_local,
+        },
         _ => return Err(invalid("workspace needs --root")),
     };
     runtime()?

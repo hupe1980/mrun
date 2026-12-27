@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests of the release tooling (008 SC-007, T036): the archive layout and checksum, and the
+# Tests of the release tooling: the archive layout and checksum, and the
 # Homebrew formula rendered for the one archive.
 # Usage: scripts/release/test.sh
 set -euo pipefail
@@ -7,7 +7,7 @@ cd "$(dirname "$0")/../.."
 
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
-# package.sh with a stand-in binary: the tarball layout of 008's ReleaseArtifact, its checksum,
+# package.sh with a stand-in binary: the tarball's layout, its checksum,
 # and no extended attributes or AppleDouble entries.
 mkdir -p "${work}/target"
 cat > "${work}/target/mrun" <<'STUB'
@@ -17,7 +17,7 @@ STUB
 chmod +x "${work}/target/mrun"
 tarball="$(scripts/release/package.sh 9.9.9 "${work}/target" "${work}/out")"
 [[ "${tarball}" == "${work}/out/mrun-9.9.9-macos-arm64.tar.gz" ]]
-tar -tzf "${tarball}" | sort > "${work}/entries.txt"
+tar -tzf "${tarball}" | LC_ALL=C sort > "${work}/entries.txt"
 diff -u - "${work}/entries.txt" <<'LIST'
 mrun-9.9.9/
 mrun-9.9.9/LICENSE-APACHE

@@ -1,8 +1,8 @@
-//! `mrun bench` (005): reproducible measurements of mrun and other local servers.
+//! `mrun bench`: reproducible measurements of mrun and other local servers.
 //!
 //! Systems run one at a time, mrun first: on a terminal the harness pauses with "Stop X, start
 //! Y, press Enter" between them; without one it goes straight to each system's health check.
-//! Bench talks to the systems under test only (FR-011) and writes `result.json` (schema v3)
+//! Bench talks to the systems under test only and writes `result.json` (schema v4)
 //! and `report.md` to `--out` (default `./mrun-bench/<timestamp>/`).
 //!
 //! The agent suite replays the files or directories supplied with `--trace`. Validity rules
@@ -23,8 +23,8 @@ pub mod trace;
 
 use crate::api::record::rfc3339_now;
 use crate::bench::result::{
-    Cell, CellStatus, Comparability, Comparison, Method, Reps, RunResult, SCHEMA_VERSION,
-    SystemUnderTest, TurnKind,
+    Cell, CellStatus, Comparability, Comparison, Method, Replies, Reps, RunResult, SCHEMA_VERSION,
+    SystemUnderTest, Turn, TurnKind,
 };
 use crate::bench::suites::{Ctx, agent, cancel, not_run, synthetic};
 use crate::bench::systems::{System, lossy_kv};
@@ -33,7 +33,7 @@ use crate::errors::{CliError, Code};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// FR-009 minimums; `--reps` raises, never lowers them.
+/// Minimum repetitions; `--reps` raises, never lowers them.
 pub const MIN_REPS: Reps = Reps {
     synthetic: 5,
     cancel: 50,
@@ -69,6 +69,10 @@ pub struct BenchArgs {
     /// Benchmark several systems one at a time (without --system: every bundled profile).
     #[arg(long)]
     pub compare: bool,
+    /// Whose replies the replayed history holds: the recorded ones, or each server's own (natural
+    /// stop, time to first token only).
+    #[arg(long, value_enum, default_value = "recorded")]
+    pub replies: Replies,
     /// Repetitions (raises the per-suite minimums: synthetic 5, cancel 50, agent 3; the synthetic
     /// maximum-context cell runs once).
     #[arg(long)]
@@ -138,6 +142,7 @@ pub struct Plan {
     pub cancel: bool,
     pub traces: Vec<(String, Vec<TraceRecord>)>,
     pub systems: Vec<System>,
+    pub replies: Replies,
     pub reps: Reps,
     /// Notes for the result's warnings (a skipped suite).
     pub notes: Vec<String>,
@@ -185,6 +190,7 @@ impl Plan {
             cancel: all || args.suite == Suite::Cancel,
             traces,
             systems,
+            replies: args.replies,
             reps: Reps {
                 synthetic: MIN_REPS.synthetic.max(n),
                 cancel: MIN_REPS.cancel.max(n),
@@ -401,6 +407,7 @@ pub async fn execute(plan: &Plan, interactive: bool) -> (RunResult, bool) {
         machine: machine::machine(),
         method: Method {
             replay: "in-order".into(),
+            replies: plan.replies,
             reps: plan.reps.clone(),
             resamples: stats::RESAMPLES,
             seed: stats::SEED,
@@ -415,6 +422,7 @@ pub async fn execute(plan: &Plan, interactive: bool) -> (RunResult, bool) {
         result.warnings.push("Low Power Mode is on".into());
     }
     let mut ctx = Ctx::new(interactive);
+    ctx.replies = plan.replies;
     let explicit = plan
         .systems
         .iter()
@@ -432,7 +440,7 @@ pub async fn execute(plan: &Plan, interactive: bool) -> (RunResult, bool) {
         if interactive {
             let up = system.health(&ctx.client).await.is_ok();
             if i > 0 || !up {
-                // D062: the previous server has exited and its memory is back before the next
+                // The previous server has exited and its memory is back before the next
                 // one starts.
                 if i > 0 {
                     let previous = &plan.systems[i - 1].name;
@@ -493,7 +501,7 @@ pub async fn execute(plan: &Plan, interactive: bool) -> (RunResult, bool) {
             0 => reported.or(mrun_context),
             n => Some(n),
         };
-        // 013 FR-014: a relay to a remote backend is not the local engine; its cells would mix
+        // A relay to a remote backend is not the local engine; its cells would mix
         // a rented GPU into a Mac comparison, so it is left out with a warning.
         if system.is_mrun()
             && let Some(backend) = system.remote_backend(&ctx.client).await
@@ -533,12 +541,12 @@ pub async fn execute(plan: &Plan, interactive: bool) -> (RunResult, bool) {
 }
 
 /// Bytes of the model mrun serves on this machine (its default alias), the yardstick for the
-/// other systems' models (D062).
+/// other systems' models.
 fn mrun_model_bytes() -> u64 {
     crate::hub::aliases::default_alias(crate::hub::device_memory()).loaded_weights()
 }
 
-/// D062: before a local system starts, no known server runs and the available memory holds
+/// Before a local system starts, no known server runs and the available memory holds
 /// its model plus the margin.
 fn before_start(system: &System, mrun_weights: u64) -> Result<(), String> {
     if !preflight::is_local(system) {
@@ -649,17 +657,24 @@ fn finish(result: &mut RunResult, mrun: Option<&SystemUnderTest>) {
     }
     if let Some(mrun) = mrun {
         result.comparisons = comparisons(result, &mrun.name);
+        // Own replies: a pair whose prompts all drifted apart has no comparison; say so.
+        let usable = |c: &&Cell| c.own_replies.is_some() && !c.samples.is_empty();
+        let (ours, others): (Vec<&Cell>, Vec<&Cell>) = result
+            .cells
+            .iter()
+            .filter(usable)
+            .partition(|c| c.system == mrun.name);
+        for c in others {
+            let compared = |x: &Comparison| x.cell == c.cell && x.system == c.system;
+            if ours.iter().any(|o| o.cell == c.cell) && !result.comparisons.iter().any(compared) {
+                result.warnings.push(format!(
+                    "{} on {}: not compared, no prompt is within 10 % of mrun's",
+                    c.cell, c.system
+                ));
+            }
+        }
     }
     result.finished_at = rfc3339_now();
-}
-
-/// `> 1` means mrun is better on a cell measured in `unit`.
-fn speedup(unit: &str, mrun: f64, other: f64) -> f64 {
-    if unit == "tok/s" {
-        mrun / other
-    } else {
-        other / mrun
-    }
 }
 
 /// Four decimals: enough for a ratio, and exact through a JSON round trip.
@@ -667,8 +682,10 @@ fn round4(x: f64) -> f64 {
     (x * 1e4).round() / 1e4
 }
 
-fn verdict(low: f64, high: f64) -> &'static str {
-    if low > 1.0 {
+fn verdict(low: f64, high: f64, enough: bool) -> &'static str {
+    if !enough {
+        "too-few"
+    } else if low > 1.0 {
         "mrun-faster"
     } else if high < 1.0 {
         "mrun-slower"
@@ -677,17 +694,30 @@ fn verdict(low: f64, high: f64) -> &'static str {
     }
 }
 
-/// Per-turn medians of TTFT over a cell's complete sessions, for turns of `kind` (all when
+/// What one paired value measures: its trace, the group that is resampled as a whole (a
+/// conversation, or a repetition for session times) and its number.
+type PairKey = (String, String, u32);
+
+/// Per-turn medians of `value` over the cells' complete sessions, for turns of `kind` (all when
 /// `None`).
-fn turn_medians(cell: &Cell, kind: Option<TurnKind>) -> BTreeMap<u32, f64> {
-    let mut by_turn: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-    for t in cell
-        .turns
-        .iter()
-        .flatten()
-        .filter(|t| kind.is_none_or(|k| t.kind == k))
-    {
-        by_turn.entry(t.n).or_default().push(t.ttft_ms);
+fn turn_medians(
+    cells: &[&Cell],
+    kind: Option<TurnKind>,
+    value: fn(&Turn) -> f64,
+) -> BTreeMap<PairKey, f64> {
+    let mut by_turn: BTreeMap<PairKey, Vec<f64>> = BTreeMap::new();
+    for cell in cells {
+        for t in cell
+            .turns
+            .iter()
+            .flatten()
+            .filter(|t| kind.is_none_or(|k| t.kind == k))
+        {
+            by_turn
+                .entry((cell.cell.clone(), t.conversation.clone(), t.n))
+                .or_default()
+                .push(value(t));
+        }
     }
     by_turn
         .into_iter()
@@ -696,8 +726,11 @@ fn turn_medians(cell: &Cell, kind: Option<TurnKind>) -> BTreeMap<u32, f64> {
 }
 
 /// Session times by repetition.
-fn session_times(cell: &Cell) -> BTreeMap<u32, f64> {
-    cell.session_times.iter().map(|t| (t.rep, t.s)).collect()
+fn session_times(cell: &Cell) -> BTreeMap<PairKey, f64> {
+    cell.session_times
+        .iter()
+        .map(|t| ((cell.cell.clone(), t.rep.to_string(), t.rep), t.s))
+        .collect()
 }
 
 fn kind_name(kind: TurnKind) -> &'static str {
@@ -709,49 +742,103 @@ fn kind_name(kind: TurnKind) -> &'static str {
 }
 
 /// Paired comparisons of mrun's values with each other system's over the keys (turns or
-/// repetitions) every compared system has (FR-006).
-#[allow(clippy::too_many_arguments)]
+/// repetitions) every compared system has. Below `stats::MIN_CLUSTERS` groups the
+/// interval is shown without a verdict.
 fn paired(
-    out: &mut Vec<Comparison>,
-    ours: &Cell,
-    others: &[&Cell],
-    mine: &BTreeMap<u32, f64>,
-    theirs: &[BTreeMap<u32, f64>],
-    scope: Option<&str>,
-    method: &str,
+    base: &Comparison,
+    mine: &BTreeMap<PairKey, f64>,
+    theirs: &[(&str, BTreeMap<PairKey, f64>)],
     headline: &dyn Fn(&str) -> bool,
-) {
-    let common: Vec<u32> = mine
+) -> Vec<Comparison> {
+    let common: Vec<&PairKey> = mine
         .keys()
-        .copied()
-        .filter(|n| theirs.iter().all(|t| t.contains_key(n)))
+        .filter(|n| theirs.iter().all(|(_, t)| t.contains_key(n)))
         .collect();
-    for (other, values) in others.iter().zip(theirs) {
-        let ratios: Vec<f64> = common
-            .iter()
-            .map(|n| speedup(&ours.unit, mine[n], values[n]))
-            .collect();
-        if let Some(i) = stats::paired(&ratios, stats::RESAMPLES, stats::SEED) {
-            out.push(Comparison {
-                cell: ours.cell.clone(),
-                system: other.system.clone(),
-                scope: scope.map(Into::into),
-                method: method.into(),
-                n: ratios.len() as u32,
-                speedup: round4(i.estimate),
-                ci_low: round4(i.low),
-                ci_high: round4(i.high),
-                verdict: verdict(i.low, i.high).into(),
-                headline: headline(&other.system),
-            });
+    let compare = |(system, values): &(&str, BTreeMap<PairKey, f64>)| {
+        let mut clusters: BTreeMap<(&str, &str), Vec<f64>> = BTreeMap::new();
+        for key in &common {
+            clusters
+                .entry((&key.0, &key.1))
+                .or_default()
+                .push(values[*key] / mine[*key]);
         }
-    }
+        let clusters: Vec<Vec<f64>> = clusters.into_values().collect();
+        let i = stats::paired(&clusters, stats::RESAMPLES, stats::SEED)?;
+        Some(Comparison {
+            system: (*system).into(),
+            n: common.len() as u32,
+            speedup: round4(i.estimate),
+            ci_low: round4(i.low),
+            ci_high: round4(i.high),
+            verdict: verdict(i.low, i.high, clusters.len() >= stats::MIN_CLUSTERS).into(),
+            headline: headline(system),
+            ..base.clone()
+        })
+    };
+    theirs.iter().filter_map(compare).collect()
 }
 
-/// mrun against every other system on every cell both measured (D038, FR-006). Agent cells
+/// Turns of `ours` against each system's, overall and per turn kind. With own replies the prompts
+/// differ between systems, so each system is paired on its own and turns whose prompts differ by
+/// more than 10 % (or have no size) are left out and counted.
+fn paired_turns(
+    cell: &str,
+    replies: Replies,
+    ours: &[&Cell],
+    others: &BTreeMap<&str, Vec<&Cell>>,
+    headline: &dyn Fn(&str) -> bool,
+) -> Vec<Comparison> {
+    let scopes = [
+        None,
+        Some(TurnKind::New),
+        Some(TurnKind::Repeated),
+        Some(TurnKind::Branching),
+    ];
+    let compare = |kind| {
+        let ttft = |cells: &[&Cell]| turn_medians(cells, kind, |t| t.ttft_ms);
+        let mine = ttft(ours);
+        let mut theirs: Vec<_> = others
+            .iter()
+            .map(|(system, cells)| (*system, ttft(cells)))
+            .collect();
+        let base = Comparison {
+            cell: cell.into(),
+            scope: kind.map(|k| kind_name(k).into()),
+            method: "paired-turns".into(),
+            ..Comparison::default()
+        };
+        if replies == Replies::Recorded {
+            return paired(&base, &mine, &theirs, headline);
+        }
+        let prompts = |cells: &[&Cell]| turn_medians(cells, kind, |t| f64::from(t.input));
+        let my_prompts = prompts(ours);
+        let mut out = Vec::new();
+        for (system, values) in &mut theirs {
+            values.retain(|key, _| mine.contains_key(key));
+            let common = values.len();
+            let their_prompts = prompts(&others[system]);
+            values.retain(|key, _| {
+                let (a, b) = (my_prompts[key], their_prompts[key]);
+                a > 0.0 && b > 0.0 && (a - b).abs() <= a * 0.1
+            });
+            let base = Comparison {
+                drifted: Some((common - values.len()) as u32),
+                ..base.clone()
+            };
+            let pair = [(*system, std::mem::take(values))];
+            out.extend(paired(&base, &mine, &pair, headline));
+        }
+        out
+    };
+    scopes.into_iter().flat_map(compare).collect()
+}
+
+/// mrun against every other system on every cell both measured. Agent cells
 /// pair turns over the turns every system with a complete session completed, overall and per
-/// turn kind, and pair session times over the repetitions valid for every system; synthetic
-/// cells compare medians. Unverified profiles are compared but never headline.
+/// turn kind, and pair session times over the repetitions valid for every system; with several
+/// traces, the cell `agent` pairs the turns of all of them. Synthetic cells compare medians.
+/// Unverified profiles are compared but never headline. Only agent cells of the run's own replay
+/// mode count: recorded and own replies are never compared or pooled.
 pub fn comparisons(result: &RunResult, mrun: &str) -> Vec<Comparison> {
     let verified = |name: &str| {
         result
@@ -760,7 +847,11 @@ pub fn comparisons(result: &RunResult, mrun: &str) -> Vec<Comparison> {
             .find(|s| s.name == name)
             .is_none_or(|s| s.verified)
     };
-    let usable = |c: &&Cell| c.status == CellStatus::Ok && !c.samples.is_empty();
+    let replies = result.method.replies;
+    let usable = |c: &&Cell| {
+        let same_mode = c.own_replies.is_some() == (replies == Replies::Own);
+        c.status == CellStatus::Ok && !c.samples.is_empty() && (c.turns.is_none() || same_mode)
+    };
     let mut out = Vec::new();
     for ours in result
         .cells
@@ -775,38 +866,23 @@ pub fn comparisons(result: &RunResult, mrun: &str) -> Vec<Comparison> {
             .filter(usable)
             .collect();
         if ours.turns.is_some() {
-            let scopes = [
-                None,
-                Some(TurnKind::New),
-                Some(TurnKind::Repeated),
-                Some(TurnKind::Branching),
-            ];
-            for kind in scopes {
-                let mine = turn_medians(ours, kind);
-                let theirs: Vec<_> = others.iter().map(|c| turn_medians(c, kind)).collect();
-                paired(
-                    &mut out,
-                    ours,
-                    &others,
-                    &mine,
-                    &theirs,
-                    kind.map(kind_name),
-                    "paired-turns",
-                    &verified,
-                );
-            }
-            let mine = session_times(ours);
-            let theirs: Vec<_> = others.iter().map(|c| session_times(c)).collect();
-            paired(
-                &mut out,
-                ours,
-                &others,
-                &mine,
-                &theirs,
-                Some("session"),
-                "paired-sessions",
-                &verified,
-            );
+            let by_system: BTreeMap<&str, Vec<&Cell>> = others
+                .iter()
+                .map(|c| (c.system.as_str(), vec![*c]))
+                .collect();
+            let pairs = paired_turns(&ours.cell, replies, &[ours], &by_system, &verified);
+            out.extend(pairs);
+            let theirs: Vec<_> = others
+                .iter()
+                .map(|c| (c.system.as_str(), session_times(c)))
+                .collect();
+            let base = Comparison {
+                cell: ours.cell.clone(),
+                scope: Some("session".into()),
+                method: "paired-sessions".into(),
+                ..Comparison::default()
+            };
+            out.extend(paired(&base, &session_times(ours), &theirs, &verified));
         } else {
             for other in others {
                 let (num, den) = if ours.unit == "tok/s" {
@@ -821,15 +897,31 @@ pub fn comparisons(result: &RunResult, mrun: &str) -> Vec<Comparison> {
                         scope: None,
                         method: "median-ratio".into(),
                         n: ours.samples.len().min(other.samples.len()) as u32,
+                        drifted: None,
                         speedup: round4(i.estimate),
                         ci_low: round4(i.low),
                         ci_high: round4(i.high),
-                        verdict: verdict(i.low, i.high).into(),
+                        verdict: verdict(i.low, i.high, true).into(),
                         headline: verified(&other.system),
                     });
                 }
             }
         }
+    }
+    let agent: Vec<&Cell> = result
+        .cells
+        .iter()
+        .filter(usable)
+        .filter(|c| c.turns.is_some())
+        .collect();
+    let (ours, others): (Vec<&Cell>, Vec<&Cell>) = agent.iter().partition(|c| c.system == mrun);
+    if ours.len() > 1 {
+        let mut by_system: BTreeMap<&str, Vec<&Cell>> = BTreeMap::new();
+        for cell in others {
+            by_system.entry(&cell.system).or_default().push(cell);
+        }
+        let pairs = paired_turns("agent", replies, &ours, &by_system, &verified);
+        out.extend(pairs);
     }
     out
 }
@@ -996,7 +1088,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::bench::result::{SessionTime, Turn, TurnClass};
+    use crate::bench::result::{OwnReplies, SessionTime, TurnClass};
 
     fn turn(n: u32, kind: TurnKind, rep: u32, ttft_ms: f64) -> Turn {
         Turn {
@@ -1068,7 +1160,7 @@ mod tests {
         let overall = find(None);
         assert_eq!((overall.n, overall.method.as_str()), (2, "paired-turns"));
         assert!((overall.speedup - 2.0).abs() < 0.05, "{overall:?}");
-        assert_eq!(overall.verdict, "mrun-faster");
+        assert_eq!(overall.verdict, "too-few", "one conversation");
         assert_eq!(find(Some("new")).n, 1);
         assert_eq!(find(Some("repeated")).n, 1);
         assert!(
@@ -1093,12 +1185,88 @@ mod tests {
             swapped
                 .comparisons
                 .iter()
-                .all(|c| c.verdict == "mrun-slower")
+                .all(|c| c.verdict == "too-few" && c.ci_high < 1.0)
         );
         let report = report::render(&swapped);
         assert!(
             report.contains("- agent/t (session): other is faster"),
             "{report}"
+        );
+    }
+
+    /// Own replies: prompts more than 10 % apart are not paired, and
+    /// the two modes never meet in a comparison.
+    #[test]
+    fn own_replies_pair_turns_with_similar_prompts_and_never_mix_modes() {
+        let own = |system: &str, prompts: [u32; 3]| {
+            let mut cell = agent(system, 1.0, &[1], false);
+            for (turn, input) in cell.turns.iter_mut().flatten().zip(prompts) {
+                turn.input = input;
+            }
+            cell.session_times.clear();
+            cell.own_replies = Some(OwnReplies::default());
+            cell
+        };
+        let method = Method {
+            replies: Replies::Own,
+            ..Method::default()
+        };
+        let mut result = RunResult {
+            cells: vec![
+                own("mrun", [100, 200, 300]),
+                own("near", [109, 190, 340]),
+                own("far", [200, 400, 0]),
+                agent("recorded", 1.0, &[1], false),
+            ],
+            method,
+            ..RunResult::default()
+        };
+        let mrun = SystemUnderTest {
+            name: "mrun".into(),
+            ..SystemUnderTest::default()
+        };
+        finish(&mut result, Some(&mrun));
+        let overall: Vec<_> = result
+            .comparisons
+            .iter()
+            .filter(|c| c.scope.is_none())
+            .map(|c| (c.system.as_str(), c.n, c.drifted))
+            .collect();
+        assert_eq!(overall, [("near", 2, Some(1))]);
+        assert!(result.comparisons.iter().all(|c| c.system == "near"));
+        assert_eq!(
+            result.warnings,
+            ["agent/t on far: not compared, no prompt is within 10 % of mrun's"]
+        );
+        // The same cells in a recorded run: only the recorded ones may be used.
+        result.method.replies = Replies::Recorded;
+        assert!(comparisons(&result, "mrun").is_empty());
+    }
+
+    #[test]
+    fn several_traces_are_pooled_by_conversation() {
+        let cells = |system: &str, scale: f64| -> Vec<Cell> {
+            (0..stats::MIN_CLUSTERS)
+                .map(|i| Cell {
+                    cell: format!("agent/{i}"),
+                    ..agent(system, scale, &[1, 2, 3], false)
+                })
+                .collect()
+        };
+        let result = RunResult {
+            cells: [cells("mrun", 1.0), cells("other", 2.0)].concat(),
+            ..RunResult::default()
+        };
+        let all = comparisons(&result, "mrun");
+        let pooled = all
+            .iter()
+            .find(|c| c.cell == "agent" && c.scope.is_none())
+            .unwrap();
+        assert_eq!((pooled.n, pooled.verdict.as_str()), (15, "mrun-faster"));
+        assert!(
+            all.iter()
+                .filter(|c| c.cell != "agent")
+                .all(|c| c.verdict == "too-few")
         );
     }
 
@@ -1151,7 +1319,7 @@ mod tests {
                 .map(|c| c.kind.clone())
         };
         assert_eq!(kind("other").as_deref(), Some("different-numerics"));
-        // Same NAX state and GPU, other backend (MLX vs nuvec round differently; 016).
+        // Same NAX state and GPU, other backend (MLX vs nuvec round differently).
         let mut backends = result.clone();
         backends.comparability.clear();
         backends.systems[1].numerics = crate::bench::result::Numerics {

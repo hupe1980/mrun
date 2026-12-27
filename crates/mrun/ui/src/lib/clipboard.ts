@@ -1,5 +1,5 @@
 // Copy that works where the page runs: the async clipboard in the window and on https, a
-// selection copy on plain-http loopback in some browsers (019 Edge Cases).
+// selection copy on plain-http loopback in some browsers (Edge Cases).
 
 export async function copyText(text: string): Promise<boolean> {
   try {

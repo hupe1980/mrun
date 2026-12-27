@@ -1,7 +1,9 @@
 <script lang="ts">
-  // The first run, as one sheet like pairing AirPods (US3 AS1, FR-014): the model that fits
+  // The first run, as one sheet like pairing AirPods (AS1): the model that fits
   // this Mac is already chosen; Continue downloads and starts it; Connect sets up an agent. At
   // most three decisions, and the terminal's commands one click away.
+  import { here } from "../lib/machine";
+  import { modal } from "../lib/modal";
   import { bytes } from "../lib/format";
   import { jobs } from "../lib/jobs.svelte";
   import { live } from "../lib/live.svelte";
@@ -49,8 +51,8 @@
   }
 </script>
 
-<div class="scrim"></div>
-<div class="sheet glass" role="dialog" aria-modal="true" aria-labelledby="first-title">
+<!-- Esc does nothing: the first step is a choice, one of them to choose later. -->
+<dialog class="sheet glass" use:modal={() => {}} aria-labelledby="first-title">
   <div class="mark" aria-hidden="true"><Symbol name="bolt" size={30} weight={1.8} /></div>
 
   {#if step === "connect"}
@@ -62,17 +64,17 @@
       <button class="btn large" onclick={ondone}>Done</button>
     </div>
   {:else}
-    <h1 id="first-title">Set up mrun on this Mac</h1>
+    <h1 id="first-title">Set up mrun on {here}</h1>
     {#if model}
       <div class="pick">
         <div class="model">
           <strong>{name}</strong>
           <span>{bytes(model.size)} · {model.verdict}</span>
-          <small>The largest model that leaves room for long agent sessions on this Mac.</small>
+          <small>The largest model that leaves room for long agent sessions on {here}.</small>
         </div>
       </div>
     {:else}
-      <p>Looking for a model that fits this Mac…</p>
+      <p>Looking for a model that fits {here}…</p>
     {/if}
 
     {#if step === "pulling"}
@@ -96,19 +98,12 @@ mrun serve --detach
 mrun connect claude-code --write</pre>
     {/if}
   {/if}
-  <p class="privacy"><Symbol name="lock" size={12} /> Runs on this Mac. Nothing leaves it except this download.</p>
-</div>
+  <p class="privacy"><Symbol name="lock" size={12} /> Runs on {here}. Nothing leaves it except this download.</p>
+</dialog>
 
 <style>
-  .scrim {
-    position: fixed;
-    inset: 0;
-    z-index: 50;
-    background: rgba(0, 0, 0, 0.22);
-  }
   .sheet {
     position: fixed;
-    z-index: 51;
     left: 50%;
     top: 50%;
     transform: translate(-50%, -50%);

@@ -1,4 +1,4 @@
-// 020: files in the chat, adding a model by name, snippets, export and search.
+// Files in the chat, adding a model by name, snippets, export and search.
 import { describe, expect, it } from "vitest";
 import { content, estimate, fence, MAX_BYTES, readAttachment } from "../src/lib/attach";
 import { exportMarkdown, repoFromInput, searchHit } from "../src/lib/format";
@@ -8,8 +8,8 @@ import golden from "./fixtures/chat.md?raw";
 
 const file = (name: string, body: BlobPart, type = "") => new File([body], name, { type });
 
-describe("files in the chat (US1, FR-003, FR-004)", () => {
-  it("reads text and refuses what it can't send, each with its reason (SC-003)", async () => {
+describe("files in the chat", () => {
+  it("reads text and refuses what it can't send, each with its reason", async () => {
     const ok = await readAttachment(file("parser.rs", "fn main() {}\n"));
     expect(ok).toMatchObject({ ok: true, attachment: { name: "parser.rs", text: "fn main() {}\n", estimated: true } });
     const reasons = await Promise.all([
@@ -38,7 +38,7 @@ describe("files in the chat (US1, FR-003, FR-004)", () => {
   });
 });
 
-describe("adding a model by name (US2, FR-006)", () => {
+describe("adding a model by name", () => {
   it("takes repo ids and Hugging Face links, and nothing else", () => {
     expect(repoFromInput(" mlx-community/Qwen3-8B-4bit ")).toBe("mlx-community/Qwen3-8B-4bit");
     expect(repoFromInput("org/name@abc123")).toBe("org/name@abc123");
@@ -50,7 +50,7 @@ describe("adding a model by name (US2, FR-006)", () => {
   });
 });
 
-describe("your code (US3, FR-007)", () => {
+describe("your code", () => {
   it("fills every snippet with the live port and model", () => {
     for (const a of apis) {
       for (const l of langs) {
@@ -93,8 +93,8 @@ const chat: Chat = {
   ],
 };
 
-describe("export and search (US4, FR-009, FR-010)", () => {
-  it("exports a chat as the golden Markdown (SC-006)", () => {
+describe("export and search", () => {
+  it("exports a chat as the golden Markdown", () => {
     expect(exportMarkdown(chat, fence)).toBe(golden);
   });
 

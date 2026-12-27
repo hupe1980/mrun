@@ -1,4 +1,4 @@
-//! Fixtures shared by the prefix-cache suites (003 T007–T009), included with
+//! Fixtures shared by the prefix-cache suites, included with
 //! `#[path = "fixtures/support.rs"] mod support;`:
 //!
 //! - the real Qwen3-8B chat template (`qwen3-8b/chat_template.jinja`, pinned revision in its
@@ -86,7 +86,7 @@ pub fn qwen3_tokenizer() -> Option<Tokenizer> {
 /// `<|im_end|>` in the Qwen3 vocabulary.
 pub const IM_END: u32 = 151_645;
 
-/// Masks every token but the next one of `script` (003 T009): the engine computes real logits
+/// Masks every token but the next one of `script`: the engine computes real logits
 /// and samples the scripted token through the ordinary decode path. After the script, only
 /// `end` is allowed.
 #[derive(Debug)]
@@ -188,7 +188,7 @@ pub mod tiny {
 }
 
 /// An engine wrapper that records, for every sampled step, the log-probabilities of the whole
-/// vocabulary and the sampled id (the cache-on side of the SC-005 oracle).
+/// vocabulary and the sampled id (the cache-on side of the recomputation oracle).
 pub struct Recorder<E> {
     pub inner: E,
     pub rows: Vec<Vec<f32>>,
@@ -216,9 +216,11 @@ impl<E: mrun_engine::Engine> Recorder<E> {
 /// Log-probabilities of the whole vocabulary at `step`, by token id.
 pub fn logprobs(engine: &mut dyn mrun_engine::Engine, step: &mrun_engine::Step) -> Vec<f32> {
     let vocab = engine.info().vocab as usize;
-    let mut top = engine.top_logprobs(step, vocab).unwrap();
-    top.sort_by_key(|&(id, _)| id);
-    top.into_iter().map(|(_, lp)| lp).collect()
+    let mut row = vec![0.0; vocab];
+    for (id, lp) in engine.top_logprobs(step, vocab).unwrap() {
+        row[id as usize] = lp;
+    }
+    row
 }
 
 impl<E: mrun_engine::Engine> mrun_engine::Engine for Recorder<E> {
@@ -311,7 +313,7 @@ pub struct Served {
     pub script: Option<(Vec<u32>, u32)>,
 }
 
-/// The exactness oracle (003 SC-005, D049, R10): on `fresh` (an empty engine of the same model),
+/// The exactness oracle: on `fresh` (an empty engine of the same model),
 /// replays the recorded forward schedule of the reused positions (chunks as recorded, earlier
 /// replies teacher-forced one token at a time), then the request's own plan
 /// (`chunks::plan(info, prompt)` above `resume`), then decodes teacher-forced; every step's
@@ -351,7 +353,7 @@ pub fn oracle_differences(
     );
     let marks = PrefixStore::checkpoint_marks(fresh, prompt);
     let own = chunks::above(&chunks::plan(fresh.info(), prompt, &marks), served.resume);
-    // The store recorded the request's own chunks as planned (FR-005, FR-015).
+    // The store recorded the request's own chunks as planned.
     if schedule::len(&served.schedule) >= p - 1 {
         let recorded: Vec<u32> = served
             .schedule

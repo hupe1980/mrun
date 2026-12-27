@@ -33,12 +33,18 @@ const status: Status = {
   lanes: { configured: 1, busy: 1 },
 };
 
+const model = (m: Partial<ModelEntry>): ModelEntry => ({
+  name: "qwen3.6", alias: "qwen3.6", repo: "mlx-community/Qwen3.6-35B-A3B-4bit", revision: "abc", size: 20 * gib,
+  pulled: false, fit: "fits", verdict: "Fits with 262144 tokens.", max_context: 262144, recommended: false,
+  preview: false, serving: false, ...m,
+});
+
 // Places fetch on mount; answer with empty listings instead of a real host.
 beforeEach(() => {
   vi.stubGlobal("fetch", async () => new Response("[]", { status: 200, headers: { "content-type": "application/json" } }));
 });
 
-describe("Now (US1)", () => {
+describe("Now", () => {
   it.each(turnCases)("matches terminal timing for $case", async ({ timing, stop, display, total }) => {
     live.status = { ...status, finished: [{ ...status.finished![0]!, timing, stop }] };
     live.reachable = true;
@@ -73,14 +79,14 @@ describe("Now (US1)", () => {
     const text = target.textContent ?? "";
     expect(text).toContain("qwen3.6 is working");
     expect(text).toContain("Reading prompt · 24,000 of 30,000 tokens");
-    // One finished request is not yet a share worth a headline (019 FR-006).
+    // One finished request is not yet a share worth a headline.
     expect(text).not.toContain("92 %");
     expect(text).toContain("168 computed · edited at message 4 (user)");
     expect(target.querySelector("[role=progressbar]")?.getAttribute("aria-valuenow")).toBe("24000");
     expect(await violations()).toEqual([]);
   });
 
-  it("shows the lifetime share once there is history, never as success green (019 FR-006)", () => {
+  it("shows the lifetime share once there is history, never as success green", () => {
     const one = status.finished![0]!;
     live.status = { ...status, finished: [one, { ...one, id: 6 }, { ...one, id: 7 }] };
     const { target } = render(Now, { onAction: () => {} });
@@ -88,7 +94,7 @@ describe("Now (US1)", () => {
     expect(target.textContent).toContain("92 %");
   });
 
-  it("paints only unintended recomputes amber (019 FR-005, SC-003)", () => {
+  it("paints only unintended recomputes amber", () => {
     const one = status.finished![0]!;
     live.status = {
       ...status,
@@ -119,7 +125,7 @@ describe("Now (US1)", () => {
     const text = target.textContent ?? "";
     expect(text).toContain("3.1 tokens per pass, drafted from the prompt");
     expect(text).toContain("3.4 tokens per pass");
-    // The model's DFlash drafter (030) says so.
+    // The model's DFlash drafter says so.
     live.status = {
       ...status,
       finished: [one, { ...one, id: 6 }, { ...one, id: 7 }],
@@ -144,14 +150,8 @@ describe("Now (US1)", () => {
   });
 });
 
-describe("Models (US3)", () => {
-  const model = (m: Partial<ModelEntry>): ModelEntry => ({
-    name: "qwen3.6", alias: "qwen3.6", repo: "mlx-community/Qwen3.6-35B-A3B-4bit", revision: "abc", size: 20 * gib,
-    pulled: false, fit: "fits", verdict: "Fits with 262144 tokens.", max_context: 262144, recommended: false,
-    preview: false, serving: false, ...m,
-  });
-
-  it("shows the CLI's verdicts verbatim and never loads a model that won't fit (SC-005, US3 AS5)", async () => {
+describe("Models", () => {
+  it("shows the CLI's verdicts verbatim and never loads a model that won't fit", async () => {
     live.app = { ui_version: "0.1.0", server: { port: 8484, running: true, started_by: "ui" }, prefs: { keep_chats: null, menu_bar: true, open_at_login: false, server_port: 8484 }, jobs: [] };
     live.models = [
       model({ recommended: true, pulled: true, serving: true }),
@@ -170,7 +170,7 @@ describe("Models (US3)", () => {
     expect(await violations()).toEqual([]);
   });
 
-  it("marks the served model In Use from the server, with one filled button (019 FR-008, FR-009)", () => {
+  it("marks the served model In Use from the server, with one filled button", () => {
     live.app = { ui_version: "0.1.0", server: { port: 8484, running: true, started_by: "ui" }, prefs: { keep_chats: null, menu_bar: true, open_at_login: false, server_port: 8484 }, jobs: [] };
     live.status = { ...status, model: { ...status.model!, id: "qwen3.5" } };
     live.reachable = true;
@@ -209,7 +209,7 @@ describe("Models (US3)", () => {
     select.value = "65536";
     select.dispatchEvent(new Event("change", { bubbles: true }));
     flushSync();
-    // SC-003: the line is the cost model of the `ls --json` row, fixed + tokens × per_token.
+    // The line is the cost model of the `ls --json` row, fixed + tokens × per_token.
     expect(target.querySelector(".context")?.textContent).toContain(`uses ${bytes(memoryAt({ memory }, 65536)!)} of ${bytes(32 * gib)}`);
     [...target.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Use")!.click();
     await settle();
@@ -281,7 +281,7 @@ describe("Models (US3)", () => {
     expect(apply()).toBeDefined();
   });
 
-  it("shows skeleton rows before the first listing (019 FR-017)", async () => {
+  it("shows skeleton rows before the first listing", async () => {
     live.models = null;
     const { target } = render(Models, { onError: () => {} });
     const list = target.querySelector("[aria-busy=true]");
@@ -290,7 +290,7 @@ describe("Models (US3)", () => {
     expect(await violations()).toEqual([]);
   });
 
-  it("opens the row's actions on right-click, keyboard-navigable (019 FR-012)", async () => {
+  it("opens the row's actions on right-click, keyboard-navigable", async () => {
     live.models = [model({ recommended: true, pulled: true })];
     live.status = null;
     const { target } = render(Models, { onError: () => {} });
@@ -305,7 +305,7 @@ describe("Models (US3)", () => {
   });
 });
 
-describe("Agents (019 US4)", () => {
+describe("Agents", () => {
   it("shows the last rows at once and skeletons only before the first listing", () => {
     live.agents = null;
     const first = render(Agents, { onError: () => {} });
@@ -318,7 +318,7 @@ describe("Agents (019 US4)", () => {
   });
 });
 
-describe("Settings (019 FR-013)", () => {
+describe("Settings", () => {
   it("uses switches for every on/off preference", async () => {
     live.app = { ui_version: "0.1.0", server: { port: 8484, running: true, started_by: "ui" }, prefs: { keep_chats: true, menu_bar: true, open_at_login: false, server_port: 8484 }, jobs: [] };
     const { target } = render(Settings, { onclose: () => {} });
@@ -366,6 +366,37 @@ describe("Settings (019 FR-013)", () => {
   });
 });
 
+describe("Sheets", () => {
+  it("Enter never confirms a destructive question, and the focus goes back afterwards", async () => {
+    const { default: Ask } = await import("../src/components/Ask.svelte");
+    const { ask, choose } = await import("../src/lib/ask.svelte");
+    const sheet = render(Ask, {});
+    const before = document.createElement("button");
+    document.body.append(before);
+    before.focus();
+    const label = () => document.activeElement?.textContent?.trim();
+    const enter = () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+
+    const danger = ask("Remove it?", "Remove", { destructive: true });
+    await settle();
+    expect(sheet.target.querySelector("dialog")?.open).toBe(true);
+    expect(label()).toBe("Cancel");
+    enter();
+    await settle();
+    expect(sheet.target.querySelector("dialog")).not.toBeNull();
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(await danger).toBe(false);
+    await settle();
+    expect(document.activeElement).toBe(before);
+
+    const plain = choose("Quit?", ["Quit, Keep Pod", "Stop Pod and Quit"]);
+    await settle();
+    expect(label()).toBe("Stop Pod and Quit");
+    (document.activeElement as HTMLButtonElement).click();
+    expect(await plain).toBe("Stop Pod and Quit");
+  });
+});
+
 describe("Cloud in the window (024)", () => {
   const listing = (key: CloudListing["status"]["key"]): CloudListing => ({
     offers: [
@@ -380,6 +411,7 @@ describe("Cloud in the window (024)", () => {
       : [],
     status: { pods: [], key },
     added: [{ repo: "org/mine", weights_bytes: 30e9 }],
+    limits: { idle_stop: "45m", max_runtime: "6h", volume_dc: null },
   });
   const serve = (value: CloudListing) =>
     vi.stubGlobal("fetch", async (url: string) =>
@@ -427,9 +459,50 @@ describe("Cloud in the window (024)", () => {
     expect(target.querySelector<HTMLInputElement>(".gpu input")?.checked).toBe(true);
     expect(target.textContent).toContain("Cheaper on Community Cloud: $0.69/h");
     expect(target.textContent).toContain("Your prompts and code go to RunPod");
-    expect(target.textContent).toContain("Stops itself after 30 idle minutes");
+    expect(target.textContent).toContain("Stops itself after 45m without a request, at most 6h.");
     expect(target.querySelector(".footer .primary")?.textContent?.trim()).toBe("Start · $0.86/h");
     expect(await violations()).toEqual([]);
+  });
+
+  it("the sheet starts the GPU it showed at the price it showed", async () => {
+    live.cloud = listing("keychain");
+    const app = (live.app = { ui_version: "0.1.0", server: { port: 8484, running: false, started_by: null }, prefs: { keep_chats: null, menu_bar: true, open_at_login: false, server_port: 8484 }, jobs: [] });
+    const sent: any[] = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (String(url).includes("/app/actions")) sent.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify(String(url).includes("/app/actions") ? { job: { id: "1", kind: "cloud-up", target: "", state: "done", progress: null, error: null } } : String(url).includes("/app/state") ? app : String(url).includes("/mrun/status") ? live.status : []), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const { target } = render(CloudSheet, { pick: { repo: "org/mine", weights_bytes: 30e9, need: 40 }, onclose: () => {}, onstarted: () => {} });
+    await settle();
+    // Renting costs money: Enter on a GPU does not start it.
+    target.querySelector(".gpu input")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle();
+    expect(sent.filter((s) => s.kind === "cloud-up")).toEqual([]);
+    target.querySelector<HTMLButtonElement>(".footer .primary")!.click();
+    await settle();
+    expect(sent.at(-1)).toMatchObject({ kind: "cloud-up", target: "org/mine|NVIDIA L40S|secure|0.86" });
+  });
+
+  it("ejecting a rented GPU asks and ends its billing, not only the relay", async () => {
+    const { default: Ask } = await import("../src/components/Ask.svelte");
+    const app = (live.app = { ui_version: "0.1.0", server: { port: 8484, running: true, started_by: "ui" }, prefs: { keep_chats: null, menu_bar: true, open_at_login: false, server_port: 8484 }, jobs: [] });
+    live.reachable = true;
+    live.status = { ...status, budget: null, cache: null, requests: [], finished: [], pod: { id: "p1", gpu: "NVIDIA L40S", cost_per_hr: 0.86, reachable: true } };
+    live.models = [model({ pulled: true, serving: true })];
+    const sent: any[] = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (String(url).includes("/app/actions")) sent.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify(String(url).includes("/app/actions") ? { job: { id: "1", kind: "cloud-down", target: "", state: "done", progress: null, error: null } } : String(url).includes("/app/state") ? app : String(url).includes("/mrun/status") ? live.status : []), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const sheet = render(Ask, {});
+    const { target } = render(Models, { onError: () => {} });
+    [...target.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Eject")!.click();
+    await settle();
+    expect(sheet.target.textContent).toContain("Stop the pod?");
+    [...sheet.target.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Stop Pod")!.click();
+    await settle();
+    expect(sent.map((s) => s.kind)).toEqual(["cloud-down"]);
+    live.status = status;
   });
 
   it("Now shows the pod's cost and when it stops by itself", async () => {
@@ -554,7 +627,7 @@ describe("Pool (026)", () => {
     serve({ this: me, pool: null, joining: { pool: "Ben's pool", host: "Ben's MacBook Pro", code: "482913" }, nearby: [] });
     const { target } = render(Pool, { onError: () => {} });
     await settle(12);
-    const sheet = document.querySelector("[role=dialog]")!;
+    const sheet = document.querySelector("dialog")!;
     expect(sheet.textContent).toContain("Join Ben's pool?");
     expect(sheet.querySelector("#join-code")?.getAttribute("aria-label")).toBe("Code 4 8 2 9 1 3");
     expect(sheet.textContent).toContain("Your prompts are read on Ben's MacBook Pro");
@@ -566,7 +639,7 @@ describe("Pool (026)", () => {
     serve({ this: me, pool: null, joining: { pool: "Ben's pool", host: "Ben's MacBook Pro", code: "482913", unencrypted: true }, nearby: [] });
     render(Pool, { onError: () => {} });
     await settle(12);
-    const sheet = document.querySelector("[role=dialog]")!;
+    const sheet = document.querySelector("dialog")!;
     expect(sheet.textContent).toContain("Ben's pool does not encrypt those numbers between the Macs; prompts and replies stay encrypted.");
     document.body.innerHTML = "";
     serve({ this: me, pool: null, joining: null, nearby: [] });
@@ -589,13 +662,37 @@ describe("Pool (026)", () => {
     });
     render(Pool, { onError: () => {} });
     await settle(12);
-    const sheet = document.querySelector("[role=dialog]")!;
+    const sheet = document.querySelector("dialog")!;
     expect(sheet.textContent).toContain("Dana's MacBook Air wants to join");
     expect(sheet.querySelector("#join-code")?.textContent).toBe("105577");
     const tiles = [...document.querySelectorAll(".tile")].map((t) => t.getAttribute("aria-label"));
     expect(tiles[1]).toContain("Anna's MacBook Pro, Apple M4 Pro");
     expect(tiles[1]).toContain("on battery");
     expect(await violations()).toEqual([]);
+  });
+
+  it("shows an id beside every name, so two Macs or pools of one name differ", async () => {
+    const twin = { ...member, mac_id: "feed000000000000" };
+    serve({
+      this: me, joining: null,
+      pool: { role: "host", name: "Ben's pool", model: null, degraded: null, address: null, plan: null, members: [member, twin], waiting: [] },
+    });
+    render(Pool, { onError: () => {} });
+    await settle(12);
+    const rows = [...document.querySelectorAll(".members li")].map((li) => li.textContent);
+    expect(rows[0]).toContain("ben00000");
+    expect(rows[1]).toContain("anna0000");
+    expect(rows[2]).toContain("feed0000");
+    expect(await violations()).toEqual([]);
+    document.body.innerHTML = "";
+
+    const near = { name: "Ben's pool", host: "Ben's MacBook Pro", members: 1, model: null, addresses: ["10.0.0.2:8485"] };
+    serve({ this: me, pool: null, joining: null, nearby: [{ ...near, host_id: "aaaa000000000000" }, { ...near, host_id: "bbbb000000000000" }] });
+    render(Pool, { onError: () => {} });
+    await settle(12);
+    const pools = [...document.querySelectorAll(".nearby li")].map((li) => li.textContent);
+    expect(pools[0]).toContain("aaaa0000");
+    expect(pools[1]).toContain("bbbb0000");
   });
 
   it("waits for a lost Mac with one way forward: the largest model that fits the rest", async () => {
@@ -678,7 +775,7 @@ describe("Pool (026)", () => {
       ] };
     render(PlanSheet, { plan, members: [member], hostName: me.name, onstart: () => {}, onclose: () => {} });
     flushSync();
-    const sheet = document.querySelector("[role=dialog]")!;
+    const sheet = document.querySelector("dialog")!;
     expect(sheet.textContent).toContain("needs 12.0 GB more");
     expect([...sheet.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Start")?.hasAttribute("disabled")).toBe(true);
     expect(sheet.textContent).toContain("layers 51–94");

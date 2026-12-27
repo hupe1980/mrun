@@ -21,7 +21,7 @@ pub fn render_json(ctx: &Ctx, manifest: &Manifest) -> serde_json::Value {
             "physical": device.physical,
             "recommended_working_set": device.recommended_working_set,
             "available": device.available,
-            "estimated": device.estimated,
+            "estimated": device.estimated(),
             "source": hub::memory_source(device),
         })
     });
@@ -115,7 +115,11 @@ pub fn render(ctx: &Ctx, manifest: &Manifest) -> String {
                 format!(
                     "budget {}{}: weights {} + scratch ~{} -> {}",
                     human_bytes(fit.budget),
-                    if device.estimated { " (estimated)" } else { "" },
+                    if device.estimated() {
+                        " (estimated)"
+                    } else {
+                        ""
+                    },
                     human_bytes(fit.weights),
                     human_bytes(fit.scratch),
                     if fit.fits {
@@ -149,7 +153,7 @@ pub fn run(args: ShowArgs) -> u8 {
     }))
 }
 
-/// `z-lab/Qwen3.5-9B-DFlash, 0.73 GB in memory` or `… not pulled: 'mrun pull qwen3.5'` (030);
+/// `z-lab/Qwen3.5-9B-DFlash, 0.73 GB in memory` or `… not pulled: 'mrun pull qwen3.5'`;
 /// `None` when the model has no drafter.
 fn drafter(ctx: &Ctx, manifest: &hub::Manifest) -> Option<String> {
     let alias = aliases::pinned(&manifest.repo, &manifest.revision)?;
@@ -182,7 +186,7 @@ fn drafter_json(ctx: &Ctx, manifest: &hub::Manifest) -> serde_json::Value {
     })
 }
 
-/// Whether the model reads images (009) and what its tower weighs.
+/// Whether the model reads images and what its tower weighs.
 fn vision(manifest: &hub::Manifest) -> String {
     match aliases::pinned(&manifest.repo, &manifest.revision) {
         Some(alias) if alias.vision > 0 => format!("yes ({})", human_bytes(alias.vision)),
@@ -247,7 +251,7 @@ mod tests {
             &[("config.json", b"{}"), ("model.safetensors", b"w")],
         );
         let note = "qwen3.5 is a preview: below the client gate (Claude Code 27/30, Codex 26/30, \
-                    OpenCode 28/30); larger Macs get qwen3.6";
+                    OpenCode 28/30); with more memory you get qwen3.6";
         let text = render(&ctx, &manifest);
         assert!(text.ends_with(&format!("preview:      {note}\n")), "{text}");
         assert_eq!(render_json(&ctx, &manifest)["preview"], note);

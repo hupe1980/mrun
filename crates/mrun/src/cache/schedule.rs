@@ -1,6 +1,6 @@
-//! Forward schedules (003 FR-015, R10): which forward passes produced a path's state. Decode
+//! Forward schedules: which forward passes produced a path's state. Decode
 //! computes keys and values with width-1 kernels and prefill with chunk-wide ones, which differ
-//! in the last bits, so bit equality with a recomputation (D049, SC-005) needs the same passes.
+//! in the last bits, so bit equality with a recomputation needs the same passes.
 //! The store keeps one schedule per path (the trunk and each branch, from position 0), cut and
 //! moved with the state; the exactness oracle replays it, and a branch is reachable only through
 //! a holder whose schedule of the shared prefix is the branch's own (the prefix it was computed

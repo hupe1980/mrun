@@ -1,4 +1,4 @@
-//! Reply splicing v2 end to end (003 FR-016, D051, SC-003 on `ScriptedEngine`): the real Qwen3
+//! Reply splicing v2 end to end (on `ScriptedEngine`): the real Qwen3
 //! chat template and a BPE tokenizer (sampled ids differ from re-tokenization), the prefix
 //! store holding the reply records, and the generation loop. Tool loops always hit; a new user
 //! message renders earlier turns with the template and reports `diverged` there; a subagent
@@ -22,7 +22,7 @@ use mrun_engine::SyntaxId;
 use serde_json::json;
 use std::sync::PoisonError;
 
-/// The real Qwen3-8B template (T007 fixture, pinned revision in its header).
+/// The real Qwen3-8B template (fixture, pinned revision in its header).
 const QWEN3: &str = include_str!("fixtures/qwen3-8b/chat_template.jinja");
 
 /// One reply the model writes: its parts as the client sees them.

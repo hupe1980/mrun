@@ -1,17 +1,17 @@
-//! Memory budget (D062): what mrun may use and how it splits into weights, scratch and sequence
+//! Memory budget: what mrun may use and how it splits into weights, scratch and sequence
 //! state.
 //!
-//! `budget = min(recommended working set, physical − 2 GiB, available − margin)`, lowered by
+//! `budget = min(recommended working set, physical − guard, available − margin)`, lowered by
 //! `--budget-gib` (it cannot raise it). The working set is the device's figure (a raised system
-//! wired limit raises it too); available is what macOS can hand out without swapping at startup
-//! ([`crate::sysmem::available`]), so memory other processes and VMs hold counts; the margin is
-//! [`margin`]. mrun's own accounting enforces the budget: every allocation of sequence state is
+//! wired limit raises it too); available is what the system can hand out without swapping at
+//! startup ([`crate::sysmem::available`]), or the free memory of a GPU that has its own, so
+//! memory other processes and VMs hold counts; guard and margin are [`DeviceMemory::guard`] and
+//! [`DeviceMemory::margin`]. mrun's own accounting enforces the budget: every allocation of sequence state is
 //! checked against `state_capacity_bytes`. Scratch terms that grow with the position are taken at
 //! the capacity-limited depth, not at the family's maximum position: capacity and scratch are
 //! solved together ([`with_state_capacity`]). Pure arithmetic over [`DeviceMemory`]; the engine
-//! and the hub fill it from nuvec's `device_info` (Metal's `recommendedMaxWorkingSetSize`) and
-//! `vm_stat`; only without a Metal device does the hub estimate the working set
-//! (`DeviceMemory::estimated`).
+//! and the hub fill it from nuvec's device info ([`crate::tensor::device_memory`]); only without a
+//! GPU do they use the system's figures ([`MemorySource::System`]).
 
 pub use crate::engine::Binding;
 use crate::engine::{MemoryBudget, ModelInfo};
@@ -26,41 +26,73 @@ pub const SCRATCH_ESTIMATE: u64 = GIB;
 pub const RESERVED_CHECKPOINTS: u64 = 2;
 /// Memory the budget always leaves to the system, whatever the working set says.
 pub const SYSTEM_GUARD: u64 = 2 * GIB;
-/// Tokens of state the default alias must leave on a machine (D048).
+/// Free memory left on a GPU that has its own: the driver's buffers and what a desktop draws.
+pub const GPU_MARGIN: u64 = GIB / 2;
+/// Tokens of state the default alias must leave on a machine.
 pub const DEFAULT_ALIAS_MIN_TOKENS: u32 = 64 * 1024;
+
+/// Where the memory figures come from, which decides what is left to the system.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemorySource {
+    /// Metal's own figure; the GPU uses the system's memory.
+    Metal,
+    /// An NVIDIA GPU with its own memory.
+    Cuda,
+    /// An NVIDIA GPU that uses the system's memory (arm64: DGX Spark, Jetson).
+    CudaShared,
+    /// No GPU answered: the system's memory, the working set estimated.
+    System,
+}
 
 /// Physical memory, the GPU's recommended working set and the memory available now, in bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceMemory {
+    /// The memory models live in: the system's, or the GPU's own.
     pub physical: u64,
     pub recommended_working_set: u64,
-    /// What macOS can hand out without swapping (free + inactive + purgeable + speculative
-    /// pages, D062); `None` where it is not read (not macOS, or a fixed test device): the budget
-    /// then follows D048.
+    /// What can be used now without swapping; `None` where it is not read (a fixed test
+    /// device): the budget then follows the working set alone.
     pub available: Option<u64>,
-    /// The working set is an estimate, not the Metal device's own figure (no Metal device:
-    /// Linux, or a build without the engine); outputs say so.
-    pub estimated: bool,
+    pub source: MemorySource,
 }
 
 impl DeviceMemory {
-    /// From `/proc/meminfo` text: `MemTotal`; the working set is all of it (no GPU limit).
+    /// From `/proc/meminfo` text: `MemTotal` and `MemAvailable`; the working set is all of it (no
+    /// GPU limit).
     pub fn from_meminfo(text: &str) -> Option<Self> {
-        let kib: u64 = text
-            .lines()
-            .find_map(|line| line.strip_prefix("MemTotal:"))?
-            .trim()
-            .strip_suffix("kB")?
-            .trim()
-            .parse()
-            .ok()?;
-        let physical = kib.checked_mul(1024)?;
+        let bytes = |key: &str| -> Option<u64> {
+            let kib: u64 = text
+                .lines()
+                .find_map(|line| line.strip_prefix(key))?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse()
+                .ok()?;
+            kib.checked_mul(1024)
+        };
+        let physical = bytes("MemTotal:")?;
         Some(Self {
             physical,
             recommended_working_set: physical,
-            available: None,
-            estimated: true,
+            available: bytes("MemAvailable:"),
+            source: MemorySource::System,
         })
+    }
+
+    /// An NVIDIA GPU's memory. `limit`: what the allocator may take; `free`: what no process
+    /// uses; `system`: this machine's memory where the GPU `shares` it, whose available figure
+    /// counts the file cache the driver reports as used.
+    pub fn from_cuda(total: u64, limit: u64, free: u64, shared: Option<Self>) -> Self {
+        Self {
+            physical: total,
+            recommended_working_set: limit.min(total),
+            available: shared.and_then(|system| system.available).or(Some(free)),
+            source: match shared {
+                Some(_) => MemorySource::CudaShared,
+                None => MemorySource::Cuda,
+            },
+        }
     }
 
     /// This machine's memory on Linux.
@@ -90,12 +122,36 @@ impl DeviceMemory {
     /// `available − margin`: what the available memory leaves to mrun; `None` when unknown.
     pub fn available_room(&self) -> Option<u64> {
         self.available
-            .map(|available| available.saturating_sub(margin(self.physical)))
+            .map(|available| available.saturating_sub(self.margin()))
+    }
+
+    /// The working set is an estimate, not a GPU's own figure; outputs say so.
+    pub fn estimated(&self) -> bool {
+        self.source == MemorySource::System
+    }
+
+    /// The memory is the GPU's own: the system and other apps live elsewhere.
+    pub fn dedicated(&self) -> bool {
+        self.source == MemorySource::Cuda
+    }
+
+    /// What the budget leaves of the physical memory; a GPU's own limit already holds some back.
+    pub fn guard(&self) -> u64 {
+        if self.dedicated() { 0 } else { SYSTEM_GUARD }
+    }
+
+    /// What the budget leaves of the available memory.
+    pub fn margin(&self) -> u64 {
+        if self.dedicated() {
+            GPU_MARGIN
+        } else {
+            margin(self.physical)
+        }
     }
 }
 
-/// The share of available memory left to the system and other apps:
-/// `clamp(physical ÷ 8, 2 GiB, 6 GiB)` (D062).
+/// The share of available system memory left to the system and other apps:
+/// `clamp(physical ÷ 8, 2 GiB, 6 GiB)`.
 pub fn margin(physical: u64) -> u64 {
     (physical / 8).clamp(SYSTEM_GUARD, 3 * SYSTEM_GUARD)
 }
@@ -105,7 +161,7 @@ pub fn margin(physical: u64) -> u64 {
 pub struct Overrides {
     /// Lowers the budget to this many bytes (`--budget-gib`); it cannot raise it.
     pub budget: Option<u64>,
-    /// Sets the budget to what this many tokens of context need (`--context`, 027); it cannot
+    /// Sets the budget to what this many tokens of context need (`--context`); it cannot
     /// raise it either.
     pub context: Option<u32>,
 }
@@ -128,11 +184,20 @@ pub enum BudgetError {
     )]
     NoRoom { physical: u64 },
     #[error(
-        "no memory left for mrun: {} are available, less than the {} left to other apps\n  hint: quit other apps or VMs ('mrun doctor' lists the largest)",
+        "no memory left for mrun: {} are available, less than the {} left to other apps\n  hint: {}",
         gib(*.available),
-        gib(*.margin)
+        gib(*.margin),
+        if *.dedicated {
+            "stop other programs that use the GPU ('nvidia-smi' lists them)"
+        } else {
+            "quit other apps or VMs ('mrun doctor' lists the largest)"
+        }
     )]
-    NoneAvailable { available: u64, margin: u64 },
+    NoneAvailable {
+        available: u64,
+        margin: u64,
+        dedicated: bool,
+    },
     #[error(
         "the model does not fit the memory budget of {}: weights {} + scratch {} + position-bound state {} + attention state for {INITIAL_STATE_TOKENS} tokens {} = {}",
         gib(*.budget),
@@ -169,13 +234,13 @@ pub fn gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / GIB as f64)
 }
 
-/// The automatic budget and its binding term: `min(recommended working set, physical −
-/// SYSTEM_GUARD, available − margin)`; ties go to the earlier term.
+/// The automatic budget and its binding term: `min(recommended working set, physical − guard,
+/// available − margin)`; ties go to the earlier term.
 pub fn automatic(device: DeviceMemory) -> (u64, Binding) {
     let mut terms = vec![
         (device.recommended_working_set, Binding::WorkingSet),
         (
-            device.physical.saturating_sub(SYSTEM_GUARD),
+            device.physical.saturating_sub(device.guard()),
             Binding::Physical,
         ),
     ];
@@ -195,7 +260,8 @@ pub fn plan(device: DeviceMemory, overrides: Overrides) -> Result<MemoryBudget, 
         return Err(match (binding, device.available) {
             (Binding::Available, Some(available)) => BudgetError::NoneAvailable {
                 available,
-                margin: margin(device.physical),
+                margin: device.margin(),
+                dedicated: device.dedicated(),
             },
             _ => BudgetError::NoRoom {
                 physical: device.physical,
@@ -223,16 +289,16 @@ pub fn plan(device: DeviceMemory, overrides: Overrides) -> Result<MemoryBudget, 
     })
 }
 
-/// Whether the weights may be wired (D062): only when they fit the available memory less the
-/// margin, measured before the load; without an available figure, as D029.
+/// Whether the weights may be wired: only when they fit the available memory less the
+/// margin, measured before the load; without an available figure, the working set alone.
 pub fn may_wire(device: DeviceMemory, weights: u64) -> bool {
     device.available_room().is_none_or(|room| weights <= room)
 }
 
-/// Position-bound bytes the state capacity holds back: the live state plus
+/// Position-bound bytes the state capacity holds back: every lane's live state plus
 /// [`RESERVED_CHECKPOINTS`] checkpoints.
-pub fn position_bound_reserve(recurrent_bytes: u64) -> u64 {
-    recurrent_bytes * (1 + RESERVED_CHECKPOINTS)
+pub fn position_bound_reserve(recurrent_bytes: u64, lanes: usize) -> u64 {
+    recurrent_bytes.saturating_mul(lanes as u64 + RESERVED_CHECKPOINTS)
 }
 
 /// Pre-load check: the budget must hold the weights, scratch, the position-bound reserve (as
@@ -242,10 +308,13 @@ pub fn check_fits(
     weights: u64,
     scratch: u64,
     info: &ModelInfo,
+    lanes: usize,
 ) -> Result<(), BudgetError> {
-    let initial_state = INITIAL_STATE_TOKENS * info.kv_bytes_per_token;
-    let recurrent = position_bound_reserve(info.recurrent_bytes);
-    let need = weights + scratch + recurrent + initial_state;
+    let initial_state = INITIAL_STATE_TOKENS.saturating_mul(info.kv_bytes_per_token);
+    let recurrent = position_bound_reserve(info.recurrent_bytes, lanes);
+    let need = [weights, scratch, recurrent, initial_state]
+        .into_iter()
+        .fold(0, u64::saturating_add);
     if need > budget.budget {
         return Err(BudgetError::DoesNotFit {
             budget: budget.budget,
@@ -259,7 +328,8 @@ pub fn check_fits(
 }
 
 /// Completes `budget` with the weights and the scratch, which may grow with the depth a sequence
-/// reaches (`scratch(depth)`, non-decreasing): the largest token capacity `c` (at most the
+/// reaches (`scratch(depth)`, non-decreasing), for `lanes` lanes sharing it: the largest
+/// token capacity `c` (at most the
 /// model's maximum position) whose attention state fits beside `scratch(c)`. That is the fixed
 /// point of `c = tokens(budget − weights − scratch(c))`, found by bisection since the fit is
 /// monotone in `c`. The state capacity in bytes is what remains beside `scratch(c)`.
@@ -268,15 +338,16 @@ pub fn with_state_capacity(
     weights: u64,
     scratch: &dyn Fn(u32) -> u64,
     info: &ModelInfo,
+    lanes: usize,
 ) -> Result<MemoryBudget, BudgetError> {
     let initial = (INITIAL_STATE_TOKENS as u32).min(info.max_position);
-    check_fits(&budget, weights, scratch(initial), info)?;
-    let reserve = position_bound_reserve(info.recurrent_bytes);
+    check_fits(&budget, weights, scratch(initial), info, lanes)?;
+    let reserve = position_bound_reserve(info.recurrent_bytes, lanes);
     let fits = |depth: u32| {
         let need = weights
             .saturating_add(scratch(depth))
             .saturating_add(reserve)
-            .saturating_add(u64::from(depth) * info.kv_bytes_per_token);
+            .saturating_add(u64::from(depth).saturating_mul(info.kv_bytes_per_token));
         need <= budget.budget
     };
     // fits(initial) holds by the check above; find the largest depth that fits.
@@ -302,23 +373,7 @@ pub fn with_state_capacity(
     })
 }
 
-/// `budget` with `lanes` lanes (011): every lane beyond the first holds back its live
-/// position-bound state, so the context capacity (the most one request may reserve, and what all
-/// busy lanes share) shrinks by that much attention state.
-pub fn with_lanes(budget: MemoryBudget, lanes: usize, info: &ModelInfo) -> MemoryBudget {
-    if lanes <= 1 || info.recurrent_bytes == 0 {
-        return budget;
-    }
-    let held =
-        position_bound_reserve(info.recurrent_bytes) + (lanes as u64 - 1) * info.recurrent_bytes;
-    let attention = budget.state_capacity_bytes.saturating_sub(held);
-    MemoryBudget {
-        kv_capacity_tokens: budget.kv_capacity_tokens.min(tokens(attention, info)),
-        ..budget
-    }
-}
-
-/// Lowers `budget` to what `context` tokens need (`--context`, 027): the weights, `scratch` at that
+/// Lowers `budget` to what `context` tokens need (`--context`): the weights, `scratch` at that
 /// depth, the position-bound reserve and the attention state, so [`with_state_capacity`] then
 /// gives exactly `context` tokens. Refused when that is more than the budget (naming the largest
 /// context that fits) or outside [`INITIAL_STATE_TOKENS`] to the model's maximum position.
@@ -328,6 +383,7 @@ pub fn for_context(
     weights: u64,
     scratch: &dyn Fn(u32) -> u64,
     info: &ModelInfo,
+    lanes: usize,
 ) -> Result<MemoryBudget, BudgetError> {
     let min = INITIAL_STATE_TOKENS as u32;
     if context < min || context > info.max_position {
@@ -339,10 +395,10 @@ pub fn for_context(
     }
     let needed = weights
         .saturating_add(scratch(context))
-        .saturating_add(position_bound_reserve(info.recurrent_bytes))
+        .saturating_add(position_bound_reserve(info.recurrent_bytes, lanes))
         .saturating_add(u64::from(context) * info.kv_bytes_per_token);
     if needed > budget.budget {
-        let fits = with_state_capacity(budget, weights, scratch, info)
+        let fits = with_state_capacity(budget, weights, scratch, info, lanes)
             .map_or(0, |full| full.kv_capacity_tokens);
         return Err(BudgetError::ContextTooLarge {
             context,
@@ -372,7 +428,7 @@ impl LinearScratch {
     }
 }
 
-/// Token capacity of a model on `device` before loading it: the budget from `overrides` (a
+/// Token capacity of a model on `device` before loading it, with one lane: the budget from `overrides` (a
 /// context sets it, [`for_context`]), the weights and the scratch as [`with_state_capacity`]
 /// solves them. `Err` when it does not fit.
 pub fn capacity_on(
@@ -385,9 +441,9 @@ pub fn capacity_on(
     let scratch = |d| scratch.at(d);
     let mut budget = plan(device, overrides)?;
     if let Some(context) = overrides.context {
-        budget = for_context(budget, context, weights, &scratch, info)?;
+        budget = for_context(budget, context, weights, &scratch, info, 1)?;
     }
-    with_state_capacity(budget, weights, &scratch, info)
+    with_state_capacity(budget, weights, &scratch, info, 1)
 }
 
 fn tokens(bytes: u64, info: &ModelInfo) -> u32 {
@@ -407,7 +463,7 @@ mod tests {
             physical: gib * GIB,
             recommended_working_set: (gib as f64 * working_set * GIB as f64) as u64,
             available: None,
-            estimated: false,
+            source: MemorySource::Metal,
         }
     }
 
@@ -440,7 +496,7 @@ mod tests {
             physical: 48 * GIB,
             recommended_working_set: 40_200_896_512,
             available: None,
-            estimated: false,
+            source: MemorySource::Metal,
         };
         assert_eq!(
             plan(m4_pro, Overrides::default()).unwrap().budget,
@@ -456,7 +512,7 @@ mod tests {
         );
     }
 
-    /// D048 across the device set: the budget is the working set Metal reports (≈ ⅔ of
+    /// Across the device set, the budget is the working set Metal reports (≈ ⅔ of
     /// physical below 36 GB, ≈ ¾ from 36 GB, measured 40.2 GB on the 48 GB M4 Pro), and with a
     /// raised `iogpu.wired_limit_mb` (Metal then reports a larger working set) never more than
     /// `physical − 2 GiB`. No device size is special-cased.
@@ -501,7 +557,7 @@ mod tests {
         assert_eq!(mac(48, 0.78).physical, 48 * GIB);
     }
 
-    /// D048: no RAM-size boundary in the engine's production code (`mrun`'s
+    /// No RAM-size boundary in the engine's production code (`mrun`'s
     /// `no_ram_size_tier_constants_exist` covers the CLI): no `N * GIB` / `N << 30` literal of a
     /// Mac's memory size and no comparison of `physical` with a literal. `testing.rs` (test
     /// support) and unit tests are exempt.
@@ -555,7 +611,7 @@ mod tests {
         );
     }
 
-    /// FR-017: scratch at the capacity-limited depth for the three alias families' shapes (the
+    /// Scratch at the capacity-limited depth for the three alias families' shapes (the
     /// analytic terms: one attention layer per position, and for head dim 256 the unfused scores
     /// `2 × 16 heads × L × (depth + L) × 2 B` over the chunk schedule): the solution is a fixed
     /// point (it fits, one more position does not), monotone in the budget, and equals v2
@@ -593,7 +649,7 @@ mod tests {
             ),
         ];
         for (name, info, weights, scratch) in &families {
-            let reserve = position_bound_reserve(info.recurrent_bytes);
+            let reserve = position_bound_reserve(info.recurrent_bytes, 1);
             let need =
                 |d: u32| weights + scratch(d) + reserve + u64::from(d) * info.kv_bytes_per_token;
             let mut previous = 0;
@@ -638,10 +694,10 @@ mod tests {
         scratch: &dyn Fn(u32) -> u64,
         info: &ModelInfo,
     ) -> Result<MemoryBudget, BudgetError> {
-        with_state_capacity(plan(device, overrides)?, weights, scratch, info)
+        with_state_capacity(plan(device, overrides)?, weights, scratch, info, 1)
     }
 
-    /// D062: each term of `min(working set, physical − 2 GiB, available − margin)` binds in
+    /// Each term of `min(working set, physical − 2 GiB, available − margin)` binds in
     /// its case, the flag only lowers, and the plan reports which term it is.
     #[test]
     fn each_term_of_the_formula_binds_in_its_case() {
@@ -649,7 +705,7 @@ mod tests {
             physical: 48 * GIB,
             recommended_working_set: 40_200_896_512,
             available,
-            estimated: false,
+            source: MemorySource::Metal,
         };
         assert_eq!(margin(48 * GIB), 6 * GIB);
         assert_eq!(margin(16 * GIB), 2 * GIB);
@@ -665,7 +721,7 @@ mod tests {
         let vm = plan(m4_pro(Some(20 * GIB + GIB / 5)), Overrides::default()).unwrap();
         assert_eq!(vm.budget, 14 * GIB + GIB / 5);
         assert_eq!(vm.binding, Binding::Available);
-        // Unknown available memory (not macOS): D048's budget.
+        // Unknown available memory (not macOS): the working set alone.
         let unknown = plan(m4_pro(None), Overrides::default()).unwrap();
         assert_eq!(unknown.binding, Binding::WorkingSet);
         assert_eq!(unknown.available, None);
@@ -719,7 +775,8 @@ mod tests {
             plan(m4_pro(Some(5 * GIB)), Overrides::default()),
             Err(BudgetError::NoneAvailable {
                 available: 5 * GIB,
-                margin: 6 * GIB
+                margin: 6 * GIB,
+                dedicated: false,
             })
         );
         assert_eq!(Binding::Available.to_string(), "available memory");
@@ -734,7 +791,7 @@ mod tests {
             physical: 48 * GIB,
             recommended_working_set: 40 * GIB,
             available,
-            estimated: false,
+            source: MemorySource::Metal,
         };
         assert!(may_wire(device(Some(30 * GIB)), 19 * GIB));
         assert!(may_wire(device(Some(25 * GIB)), 19 * GIB));
@@ -768,9 +825,53 @@ mod tests {
         let device = DeviceMemory::from_meminfo(text).unwrap();
         assert_eq!(device.physical, 16_318_412 * 1024);
         assert_eq!(device.recommended_working_set, device.physical);
+        assert_eq!(device.available, None);
         assert_eq!(DeviceMemory::from_meminfo("MemFree: 1 kB"), None);
+        let text = "MemTotal: 67108864 kB\nMemAvailable: 16777216 kB\n";
+        let busy = DeviceMemory::from_meminfo(text).unwrap();
+        assert!(busy.estimated());
+        let plan = plan(busy, Overrides::default()).unwrap();
+        assert_eq!(plan.budget, 10 * GIB, "16 GiB less the 6 GiB margin");
+        assert_eq!(plan.binding, Binding::Available);
         #[cfg(target_os = "linux")]
-        assert!(DeviceMemory::read_linux().unwrap().physical > 0);
+        {
+            let device = DeviceMemory::read_linux().unwrap();
+            assert!(device.available.unwrap() <= device.physical);
+        }
+    }
+
+    #[test]
+    fn a_gpu_with_its_own_memory_keeps_only_a_small_margin() {
+        let total = 24 * GIB;
+        let limit = total / 20 * 19;
+        let idle = DeviceMemory::from_cuda(total, limit, total - GIB / 4, None);
+        let whole = plan(idle, Overrides::default()).unwrap();
+        assert_eq!((whole.budget, whole.binding), (limit, Binding::WorkingSet));
+        // Another program holds 10 GiB of it.
+        let busy = DeviceMemory::from_cuda(total, limit, 14 * GIB, None);
+        let left = plan(busy, Overrides::default()).unwrap();
+        assert_eq!(left.budget, 14 * GIB - GPU_MARGIN);
+        assert_eq!(left.binding, Binding::Available);
+        let full = DeviceMemory::from_cuda(total, limit, GPU_MARGIN, None);
+        let error = plan(full, Overrides::default()).unwrap_err();
+        assert!(error.to_string().contains("nvidia-smi"), "{error}");
+    }
+
+    #[test]
+    fn a_gpu_that_shares_the_systems_memory_leaves_the_system_its_share() {
+        let total = 128 * GIB;
+        let system = DeviceMemory {
+            physical: total,
+            recommended_working_set: total,
+            available: Some(100 * GIB),
+            source: MemorySource::System,
+        };
+        // The driver counts the file cache as used, the system does not.
+        let device = DeviceMemory::from_cuda(total, total / 20 * 19, 20 * GIB, Some(system));
+        assert_eq!(device.source, MemorySource::CudaShared);
+        assert_eq!(device.guard(), SYSTEM_GUARD);
+        let plan = plan(device, Overrides::default()).unwrap();
+        assert_eq!(plan.budget, 94 * GIB);
     }
 
     #[test]
@@ -784,15 +885,15 @@ mod tests {
         )
         .unwrap();
         let info = model(100 * KIB, 0, 1_000_000);
-        let full = with_state_capacity(budget, 16 * GIB, &fixed(2 * GIB), &info).unwrap();
+        let full = with_state_capacity(budget, 16 * GIB, &fixed(2 * GIB), &info, 1).unwrap();
         assert_eq!(full.state_capacity_bytes, 22 * GIB);
         assert_eq!(full.kv_capacity_tokens, (22 * GIB / (100 * KIB)) as u32);
         let short = model(100 * KIB, 0, 4096);
-        let capped = with_state_capacity(budget, 16 * GIB, &fixed(2 * GIB), &short).unwrap();
+        let capped = with_state_capacity(budget, 16 * GIB, &fixed(2 * GIB), &short, 1).unwrap();
         assert_eq!(capped.kv_capacity_tokens, 4096);
         // Position-bound state for the live sequence and two checkpoints comes off first.
         let hybrid = model(100 * KIB, 256 * MIB, 1_000_000);
-        let held = with_state_capacity(budget, 16 * GIB, &fixed(2 * GIB), &hybrid).unwrap();
+        let held = with_state_capacity(budget, 16 * GIB, &fixed(2 * GIB), &hybrid, 1).unwrap();
         assert_eq!(
             held.kv_capacity_tokens,
             ((22 * GIB - 768 * MIB) / (100 * KIB)) as u32
@@ -816,20 +917,20 @@ mod tests {
             per_position: 16 * KIB,
         };
         let at = |d| scratch.at(d);
-        let lowered = for_context(budget, 65_536, 4 * GIB, &at, &info).unwrap();
+        let lowered = for_context(budget, 65_536, 4 * GIB, &at, &info, 1).unwrap();
         assert_eq!(
             lowered.budget,
             4 * GIB + scratch.at(65_536) + 65_536 * 48 * KIB
         );
         assert_eq!(lowered.binding, Binding::Context);
-        let full = with_state_capacity(lowered, 4 * GIB, &at, &info).unwrap();
+        let full = with_state_capacity(lowered, 4 * GIB, &at, &info, 1).unwrap();
         assert_eq!(
             full.kv_capacity_tokens, 65_536,
             "the capacity is the context"
         );
         // More than fits: refused with the largest that does (147,456, as the fixed point gives).
         assert_eq!(
-            for_context(budget, 200_000, 4 * GIB, &at, &info),
+            for_context(budget, 200_000, 4 * GIB, &at, &info, 1),
             Err(BudgetError::ContextTooLarge {
                 context: 200_000,
                 needed: 4 * GIB + scratch.at(200_000) + 200_000 * 48 * KIB,
@@ -840,7 +941,7 @@ mod tests {
         // Outside 4,096 to the model's maximum.
         for context in [1_000, 300_000] {
             assert_eq!(
-                for_context(budget, context, 4 * GIB, &at, &info),
+                for_context(budget, context, 4 * GIB, &at, &info, 1),
                 Err(BudgetError::ContextOutOfRange {
                     context,
                     min: 4096,
@@ -864,6 +965,22 @@ mod tests {
         assert_eq!(planned.kv_capacity_tokens, 65_536);
     }
 
+    /// `--context` with lanes: every lane's live position-bound state and the lanes'
+    /// scratch are paid for, so the context asked for is the context there is.
+    #[test]
+    fn a_context_is_kept_with_every_lane() {
+        let budget = plan(mac(48, 1.0), Overrides::default()).unwrap();
+        let info = model(48 * KIB, 256 * MIB, 262_144);
+        for lanes in 1..=4 {
+            let scratch = |d: u32| GIB + lanes as u64 * 16 * KIB * u64::from(d);
+            let lowered = for_context(budget, 65_536, 4 * GIB, &scratch, &info, lanes).unwrap();
+            let full = with_state_capacity(lowered, 4 * GIB, &scratch, &info, lanes).unwrap();
+            assert_eq!(full.kv_capacity_tokens, 65_536, "{lanes} lanes");
+            let held = position_bound_reserve(info.recurrent_bytes, lanes);
+            assert_eq!(full.state_capacity_bytes, held + 65_536 * 48 * KIB);
+        }
+    }
+
     #[test]
     fn position_dependent_scratch_is_taken_at_the_capacity_limited_depth() {
         // 10 GiB beside the weights; scratch 1 GiB + 16 KiB per position, state 48 KiB per token.
@@ -880,14 +997,14 @@ mod tests {
             fixed: GIB,
             per_position: 16 * KIB,
         };
-        let fit = with_state_capacity(budget, 4 * GIB, &|d| scratch.at(d), &info).unwrap();
+        let fit = with_state_capacity(budget, 4 * GIB, &|d| scratch.at(d), &info, 1).unwrap();
         // c · 48 KiB + 1 GiB + c · 16 KiB ≤ 10 GiB → c = 9 GiB / 64 KiB.
         assert_eq!(fit.kv_capacity_tokens, 147_456);
         assert_eq!(fit.scratch, scratch.at(147_456));
         assert!(fit.weights + fit.scratch + 147_456 * 48 * KIB <= fit.budget);
         // At the family maximum the scratch alone would leave far less.
         let at_max =
-            with_state_capacity(budget, 4 * GIB, &fixed(scratch.at(262_144)), &info).unwrap();
+            with_state_capacity(budget, 4 * GIB, &fixed(scratch.at(262_144)), &info, 1).unwrap();
         assert!(at_max.kv_capacity_tokens < 120_000);
         // The pure pre-load form gives the same answer.
         let device = mac(48, 1.0);
@@ -909,7 +1026,7 @@ mod tests {
     fn a_model_that_does_not_fit_is_refused_with_every_number() {
         let budget = plan(mac(16, 0.67), Overrides::default()).unwrap();
         let info = model(144 * KIB, 0, 40_960);
-        let error = check_fits(&budget, 12 * GIB, SCRATCH_ESTIMATE, &info).unwrap_err();
+        let error = check_fits(&budget, 12 * GIB, SCRATCH_ESTIMATE, &info, 1).unwrap_err();
         assert_eq!(
             error,
             BudgetError::DoesNotFit {
@@ -926,10 +1043,10 @@ mod tests {
              1.00 GiB + position-bound state 0.00 GiB + attention state for 4096 tokens 0.56 GiB \
              = 13.56 GiB"
         );
-        assert!(check_fits(&budget, 4 * GIB, SCRATCH_ESTIMATE, &info).is_ok());
+        assert!(check_fits(&budget, 4 * GIB, SCRATCH_ESTIMATE, &info, 1).is_ok());
         // The position-bound reserve counts as the capacity holds it back (3×).
         let hybrid = model(0, 3 * GIB, 4096);
-        match check_fits(&budget, 4 * GIB, 0, &hybrid) {
+        match check_fits(&budget, 4 * GIB, 0, &hybrid, 1) {
             Err(BudgetError::DoesNotFit { recurrent, .. }) => assert_eq!(recurrent, 9 * GIB),
             other => panic!("{other:?}"),
         }

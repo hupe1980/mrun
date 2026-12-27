@@ -1,16 +1,15 @@
-//! The prefix cache on `NuvecEngine` with tiny random-weight models on the CPU device (003 T022,
-//! T024–T026, T028):
+//! The prefix cache on `NuvecEngine` with tiny random-weight models on the CPU device:
 //!
-//! - SC-002: with the state capacity set so main fills ≥ 75 % of it, main → subagent → title →
+//! - with the state capacity set so main fills ≥ 75 % of it, main → subagent → title →
 //!   main and main → subagent → subagent → main return to everything main committed, three times
 //!   in a row, main protected throughout;
-//! - SC-006: nuvec's active memory during every move stays within the state before it plus one layer
+//! - nuvec's active memory during every move stays within the state before it plus one layer
 //!   of the moved range, and the accounted state within the capacity;
-//! - SC-004: ≥ 100 requests of the mutation suite;
-//! - SC-007 on the tiny hybrid: an edit of the last user message after ten tool turns resumes at
+//! - ≥ 100 requests of the mutation suite;
+//! - on the tiny hybrid, an edit of the last user message after ten tool turns resumes at
 //!   its start, an identical retry at `P − 1`, and a budget below the protected set keeps the
 //!   anchor and the newest user message;
-//! - SC-008: a pressure event during a request is acted on at the next chunk end and leaves the
+//! - a pressure event during a request is acted on at the next chunk end and leaves the
 //!   request's output bit-identical to a run without it.
 
 #![cfg(feature = "engine")]
@@ -47,7 +46,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 /// move evaluates beside the layer copies.
 const SCALARS: u64 = 64 * 1024;
 
-/// Watches every move (SC-006): nuvec's peak active memory during `detach_tail` and `attach`
+/// Watches every move: nuvec's peak active memory during `detach_tail` and `attach`
 /// against the active memory before it plus one layer of the moved range, and the accounted
 /// state against the capacity after every call.
 struct Moves<E> {
@@ -97,7 +96,7 @@ impl<E: Engine> Moves<E> {
         self.worst = self.worst.max(peak as i64 - bound as i64);
         assert!(
             peak <= bound,
-            "SC-006: a move of {moved} positions peaked at {peak} > {before} + one layer ({one_layer})"
+            "a move of {moved} positions peaked at {peak} > {before} + one layer ({one_layer})"
         );
         // Strictly below a copy of the moved range in every layer.
         let layers = self
@@ -110,7 +109,7 @@ impl<E: Engine> Moves<E> {
         if layers > 1 && moved >= 1024 {
             assert!(
                 peak - before < layers * self.layer_bytes(moved),
-                "SC-006: no whole copy of the moved state"
+                "no whole copy of the moved state"
             );
         }
         self.moves += 1;
@@ -121,7 +120,7 @@ impl<E: Engine> Moves<E> {
     fn accounted(&self) {
         assert!(
             self.inner.allocated() <= self.inner.budget().state_capacity_bytes,
-            "SC-006: accounted state within the capacity"
+            "accounted state within the capacity"
         );
     }
 }
@@ -312,7 +311,7 @@ impl<E: Engine> Server<E> {
     }
 }
 
-/// SC-002 and SC-006 on tiny `qwen3`: main fills ≥ 75 % of the state capacity; subagents and a
+/// On tiny `qwen3`: main fills ≥ 75 % of the state capacity; subagents and a
 /// title request between its turns never cost it a token, three rounds in a row.
 #[test]
 fn main_survives_subagents_and_titles_at_capacity() {
@@ -370,12 +369,12 @@ fn main_survives_subagents_and_titles_at_capacity() {
     }
     assert!(s.engine.moves >= 12, "moves watched: {}", s.engine.moves);
     eprintln!(
-        "SC-006: {} moves, worst margin {} bytes",
+        "{} moves, worst margin {} bytes",
         s.engine.moves, s.engine.worst
     );
 }
 
-/// The mutation suite (SC-004) on tiny `qwen3` with a 4,096-row vocabulary: unique ids for
+/// The mutation suite on tiny `qwen3` with a 4,096-row vocabulary: unique ids for
 /// message starts and edits, ASCII replies forced by a one-token mask.
 #[test]
 fn mutation_suite_on_tiny_qwen3() {
@@ -459,7 +458,7 @@ fn mutation_suite_on_tiny_qwen3() {
     eprintln!("MLX mutation suite: {summary:?}");
 }
 
-/// SC-007 on the tiny hybrid: checkpoint marks serve edits and retries.
+/// On the tiny hybrid, checkpoint marks serve edits and retries.
 #[test]
 fn hybrid_checkpoints_serve_edits_and_retries() {
     let _serial = serial();
@@ -496,7 +495,7 @@ fn hybrid_checkpoints_serve_edits_and_retries() {
     assert_eq!(edit.divergence, Some(at as u32));
 }
 
-/// SC-007's budget part on the tiny hybrid: a checkpoint budget below the protected set keeps
+/// On the tiny hybrid, a checkpoint budget below the protected set keeps
 /// the anchor and the newest user message.
 #[test]
 fn a_small_checkpoint_budget_keeps_the_anchor_and_the_newest_user() {
@@ -560,7 +559,7 @@ impl EventSink for RaiseAt<'_> {
     }
 }
 
-/// SC-008 on tiny `qwen3`: a pressure event during a long prefill sheds branches at the next
+/// On tiny `qwen3`, a pressure event during a long prefill sheds branches at the next
 /// chunk end; the request's output is bit-identical to a run without the event.
 #[test]
 fn pressure_mid_request_leaves_the_output_bit_identical() {

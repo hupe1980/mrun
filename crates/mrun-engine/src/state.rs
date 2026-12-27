@@ -1,4 +1,4 @@
-//! Sequence state of the engine, one [`LayerState`] per layer (D028):
+//! Sequence state of the engine, one [`LayerState`] per layer:
 //!
 //! - `Kv`: an attention layer's K/V buffers `[1, kv_heads, capacity, head_dim]`, allocated
 //!   lazily and resized one layer at a time, so a resize or move never holds more than one extra
@@ -12,7 +12,7 @@
 //!   share the handles instead of copying the buffers.
 //!
 //! After each moved or resized layer the freed buffer is returned to the system (`clear_cache`),
-//! so nuvec's buffer cache does not keep memory the accounting already released (D029).
+//! so nuvec's buffer cache does not keep memory the accounting already released.
 
 use crate::tensor::{self, Array, Dtype};
 
@@ -42,24 +42,6 @@ fn check_layout(heads: i32, width: i32, capacity: u32, dtype: Dtype) -> tensor::
 }
 
 impl LayerKv {
-    /// Reserve logical room for the original and replacement K/V pairs before
-    /// constructing the cache. Callers budget inputs and attention scratch separately.
-    pub fn bounded_f32(heads: u32, width: u32, capacity: u32, limit: u64) -> tensor::Result<Self> {
-        let elements = [heads, width, capacity]
-            .into_iter()
-            .try_fold(1u64, |n, d| n.checked_mul(u64::from(d)));
-        let Some(n @ 1..=2_147_483_647) = elements else {
-            return Err(tensor::Error("invalid float32 cache dimensions".into()));
-        };
-        let bytes = n * 4 * Dtype::Float32.size();
-        if bytes > limit {
-            return Err(tensor::Error(format!(
-                "cache requires {bytes} bytes, limit is {limit}"
-            )));
-        }
-        Self::zeroed(heads, width, capacity, Dtype::Float32)
-    }
-
     /// A layer allocated for `capacity` positions of zeros (timing at depth, calibration).
     pub fn zeroed(
         kv_heads: u32,
@@ -178,7 +160,7 @@ pub struct KvTail {
 #[derive(Debug)]
 pub struct SeqState {
     pub layers: Vec<LayerState>,
-    /// The images of the sequence (009), set by the runtime per request.
+    /// The images of the sequence, set by the runtime per request.
     pub media: Media,
     capacity: u32,
     on_gpu: bool,
@@ -214,7 +196,7 @@ impl SeqState {
         self.capacity
     }
 
-    /// An empty state of the same layout (another lane's, 011).
+    /// An empty state of the same layout (another lane's).
     pub fn fresh(&self) -> Self {
         Self {
             layers: self
@@ -495,7 +477,7 @@ impl SeqState {
     }
 }
 
-/// One image of a sequence (009): its tokens `[start, start + len)` (a merged grid `height` ×
+/// One image of a sequence: its tokens `[start, start + len)` (a merged grid `height` ×
 /// `width`, row-major) and, until they are prefilled, its features `[len, hidden]`.
 #[derive(Debug, Clone)]
 pub struct MediaSpan {
@@ -592,7 +574,7 @@ impl Media {
             .collect()
     }
 
-    /// Drops the features of images whose tokens all lie before `len` (FR-004).
+    /// Drops the features of images whose tokens all lie before `len`.
     pub fn committed(&mut self, len: u32) {
         for s in &mut self.spans {
             if s.end() <= len {

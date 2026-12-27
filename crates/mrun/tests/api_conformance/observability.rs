@@ -1,5 +1,5 @@
-//! 012 (D056): live per-request status, `/metrics`, `/v1/models` while loading, and the
-//! SIGTERM drain (D052).
+//! Live per-request status, `/metrics`, `/v1/models` while loading, and the
+//! SIGTERM drain.
 
 use crate::common::{self, Setup};
 use mrun::api::run::Timing;
@@ -90,7 +90,7 @@ async fn status_lists_queued_and_running_requests() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let started = Instant::now();
     let now = status(&server).await;
-    assert!(started.elapsed() < Duration::from_millis(100), "FR-012");
+    assert!(started.elapsed() < Duration::from_millis(100));
     let requests = now["requests"].as_array().unwrap();
     assert_eq!(requests.len(), 2, "{now}");
     assert_eq!(requests[0]["phase"], "generating");
@@ -274,7 +274,7 @@ async fn shutdown_cancels_queued_and_lets_running_finish() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
-/// What the responses of a session reported (002 FR-022 metadata and usage).
+/// What the responses of a session reported (metadata and usage).
 #[derive(Debug, Default)]
 struct Reported {
     requests: f64,
@@ -387,7 +387,7 @@ async fn run_session(server: &common::Server, reported: &mut Reported) {
 
 #[tokio::test]
 async fn metrics_deltas_equal_reported_usage_session() {
-    // SC-003: 10 requests across the three APIs, the 30-turn session, one rejected and one
+    // 10 requests across the three APIs, the 30-turn session, one rejected and one
     // cancelled request; every counter delta equals what the responses reported.
     let mut replies: Vec<String> = (0..10).map(|i| format!("answer {i}")).collect();
     replies.extend(session_replies());
@@ -486,7 +486,7 @@ async fn metrics_deltas_equal_reported_usage_session() {
 
 #[tokio::test]
 async fn no_content_in_metrics_or_status() {
-    // FR-011, SC-004: neither endpoint carries prompt text, tool names, paths or client ids.
+    // Neither endpoint carries prompt text, tool names, paths or client ids.
     let canary = mrun::bench::canary::line(&mut mrun::bench::suites::Rng::new(7));
     let tool = "zq_private_tool_8472";
     let path = "/Users/alice/secret-project/src/vault.rs";
@@ -539,7 +539,7 @@ async fn no_content_in_metrics_or_status() {
 
 #[tokio::test]
 async fn status_and_metrics_answer_during_prefill() {
-    // FR-012: during a 30K-token prefill (~1.2 s: 20 ms per layer, four layers per 2,048-token
+    // During a 30K-token prefill (~1.2 s: 20 ms per layer, four layers per 2,048-token
     // chunk), 50 polls of each endpoint answer with p95 < 100 ms, and `progress` rises.
     let setup = Setup {
         capacity: 40_000,
@@ -605,7 +605,7 @@ fn text_of(reply: &Value) -> String {
 
 #[tokio::test]
 async fn metrics_count_every_cause_and_unreused() {
-    // SC-006: a session producing each cause, a request with `unreused > 0`, and the ring flag.
+    // A session producing each cause, a request with `unreused > 0`, and the ring flag.
     let mut replies = vec!["first", "other", "again", "edited", "c1", "c2"];
     replies.extend(std::iter::repeat_n("ok", 1_030));
     let setup = Setup {

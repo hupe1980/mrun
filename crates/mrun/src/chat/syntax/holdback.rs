@@ -1,5 +1,5 @@
 //! Hold-back of streamed text that may be the start of a marker split across tokens, and the
-//! special-token gate (D032): a marker that is an added token of the vocabulary counts only
+//! special-token gate: a marker that is an added token of the vocabulary counts only
 //! where the model emitted that token, so the same text in prose stays text. Shared by every
 //! syntax parser; all split points fall on UTF-8 character boundaries.
 
@@ -171,15 +171,6 @@ pub fn partial_suffix(text: &str, markers: &[&str]) -> usize {
         .unwrap_or(0)
 }
 
-/// Earliest occurrence of any marker in `text` as `(byte offset, marker index)`.
-pub fn find_first(text: &str, markers: &[&str]) -> Option<(usize, usize)> {
-    markers
-        .iter()
-        .enumerate()
-        .filter_map(|(i, marker)| text.find(marker).map(|at| (at, i)))
-        .min_by_key(|&(at, i)| (at, usize::MAX - markers[i].len()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,16 +183,6 @@ mod tests {
         hb.push("box>");
         assert_eq!(hb.take_safe(&["<tool_call>"]), "<toolbox>");
         assert!(hb.is_empty());
-    }
-
-    #[test]
-    fn earliest_then_longest_marker_wins() {
-        assert_eq!(
-            find_first("a</think>b<think>", &["<think>", "</think>"]),
-            Some((1, 1))
-        );
-        assert_eq!(find_first("x<|end|>", &["<|e", "<|end|>"]), Some((1, 1)));
-        assert_eq!(find_first("none", &["<x>"]), None);
     }
 
     #[test]

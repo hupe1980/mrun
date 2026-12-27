@@ -1,6 +1,6 @@
-//! Per-file progress for `pull` and `verify` (FR-001, FR-006): on a terminal a bar with bytes,
+//! Per-file progress for `pull` and `verify`: on a terminal a bar with bytes,
 //! rate and ETA redrawn every 200 ms; otherwise one line per file. `pull --json` reports through
-//! [`Report::Json`] instead: one JSON object per line on stdout (018 data model), no bars.
+//! [`Report::Json`] instead: one JSON object per line on stdout (data model), no bars.
 
 use super::human_bytes;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};

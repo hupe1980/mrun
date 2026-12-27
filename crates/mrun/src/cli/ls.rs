@@ -46,7 +46,7 @@ pub struct Row {
     /// `None` when this machine's memory is unknown.
     pub fits: Option<bool>,
     pub max_context: Option<u32>,
-    /// Fit and context rest on an estimated working set (no Metal device answered).
+    /// Fit and context rest on an estimated working set (no GPU answered).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub estimated: bool,
     /// `ready`, `corrupt` or `not pulled`.
@@ -57,20 +57,20 @@ pub struct Row {
     pub fit: Option<FitClass>,
     /// The fit as one sentence ([`download::verdict`], as `pull` says it).
     pub verdict: String,
-    /// The per-machine default ([`hub::default_model`], D048).
+    /// The per-machine default ([`hub::default_model`]).
     pub recommended: bool,
-    /// The model is a preview alias, below the client gate (D061).
+    /// The model is a preview alias, below the client gate.
     pub preview: bool,
     /// The running server serves this model (set by `run`; `false` when none answers).
     pub serving: bool,
     /// The budget behind fit and context is bound by the memory available now: other
-    /// processes hold the rest (D062).
+    /// processes hold the rest.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub limited_by_available: bool,
-    /// A part (026): only layers `[first, end)` (0-based), for pool stages.
+    /// A part: only layers `[first, end)` (0-based), for pool stages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part: Option<[usize; 2]>,
-    /// What a context costs (027): `fixed + tokens × per_token` bytes; `None` when memory is
+    /// What a context costs: `fixed + tokens × per_token` bytes; `None` when memory is
     /// unknown.
     pub memory: Option<hub::Cost>,
     /// The budget those bytes count against.
@@ -78,7 +78,7 @@ pub struct Row {
 }
 
 pub fn rows(ctx: &Ctx) -> Vec<Row> {
-    let estimated = ctx.device.is_some_and(|device| device.estimated);
+    let estimated = ctx.device.is_some_and(|device| device.estimated());
     let limited_by_available = ctx
         .device
         .and_then(|device| budget::plan(device, budget::Overrides::default()).ok())
@@ -193,7 +193,7 @@ fn tokens_word(tokens: u32) -> String {
     }
 }
 
-/// The memory a row needs for `context` tokens, or that it does not fit (027).
+/// The memory a row needs for `context` tokens, or that it does not fit.
 fn at_context(row: &Row, context: u32) -> String {
     match (row.memory, row.max_context) {
         (Some(memory), Some(max)) if context <= max => hub::human_bytes(memory.at(context)),
@@ -275,7 +275,7 @@ pub fn render(rows: &[Row], default: &str, context: Option<u32>) -> String {
         }
     }
     if rows.iter().any(|row| row.estimated) {
-        out.push_str("\nfit is estimated: no Metal device reported its working set\n");
+        out.push_str("\nfit is estimated: no GPU reported its memory\n");
     }
     if rows.iter().all(|row| row.status == "not pulled") {
         out.push_str(&format!("\nno models yet; run 'mrun pull {default}'\n"));
@@ -283,8 +283,8 @@ pub fn render(rows: &[Row], default: &str, context: Option<u32>) -> String {
     out
 }
 
-/// D062: fit counts what other processes hold now; the line says how much is available and
-/// whether that binds. `None` when available memory is not read (not macOS).
+/// Fit counts what other processes hold now; the line says how much is available and
+/// whether that binds. `None` when available memory is not read.
 pub fn memory_note(device: Option<DeviceMemory>) -> Option<String> {
     let device = device?;
     let available = device.available? as f64 / GIB as f64;
@@ -326,6 +326,7 @@ pub fn run(args: LsArgs) -> u8 {
 mod tests {
     use super::*;
     use crate::hub::test_support;
+    use mrun_engine::budget::MemorySource;
     use std::fs;
 
     #[derive(clap::Parser)]
@@ -344,7 +345,7 @@ mod tests {
             physical: 48 * GIB,
             recommended_working_set: 37 * GIB,
             available: None,
-            estimated: false,
+            source: MemorySource::Metal,
         });
         let rows = rows(&ctx);
         let row = rows.iter().find(|r| r.name == "qwen3.6").unwrap();
@@ -389,7 +390,7 @@ mod tests {
             physical: 48 * GIB,
             recommended_working_set: 37 * GIB,
             available,
-            estimated: false,
+            source: MemorySource::Metal,
         };
         assert_eq!(memory_note(None), None);
         assert_eq!(memory_note(Some(device(None))), None);
@@ -447,7 +448,7 @@ mod tests {
                 "qwen3.5 mlx-community/Qwen3.5-9B-4bit qwen3_5 6.0 GB yes 262144 not pulled, preview",
                 "qwen3.6 mlx-community/Qwen3.6-35B-A3B-4bit qwen3_5_moe 20.4 GB yes 262144 not pulled",
                 "",
-                "qwen3.5 is a preview: below the client gate (Claude Code 27/30, Codex 26/30, OpenCode 28/30); larger Macs get qwen3.6",
+                "qwen3.5 is a preview: below the client gate (Claude Code 27/30, Codex 26/30, OpenCode 28/30); with more memory you get qwen3.6",
             ]
         );
         let json = serde_json::to_value(&rows).unwrap();
@@ -486,13 +487,13 @@ mod tests {
         guessed.device = guessed
             .device
             .map(|device| mrun_engine::budget::DeviceMemory {
-                estimated: true,
+                source: MemorySource::System,
                 ..device
             });
         let rows = super::rows(&guessed);
         assert!(rows.iter().all(|row| row.estimated));
         assert_eq!(serde_json::to_value(&rows).unwrap()[0]["estimated"], true);
-        assert!(render(&rows, "qwen3.6", None).contains("\nfit is estimated: no Metal device"));
+        assert!(render(&rows, "qwen3.6", None).contains("\nfit is estimated: no GPU"));
 
         let unknown = Ctx {
             device: None,
@@ -504,7 +505,7 @@ mod tests {
         assert_eq!(rows[0].verdict, "Fit unknown.");
     }
 
-    /// SC-005: on simulated 16/24/32/48 GB Macs the rows' fit, verdict and recommendation are
+    /// On simulated 16/24/32/48 GB Macs the rows' fit, verdict and recommendation are
     /// the CLI's own (`pull`'s fit phrase, `default_model`), one model is recommended and it
     /// leaves the agents' context.
     #[test]
@@ -517,7 +518,7 @@ mod tests {
                 physical: gb * GIB,
                 recommended_working_set: gb * GIB / 100 * 78,
                 available: None,
-                estimated: false,
+                source: MemorySource::Metal,
             };
             let ctx = Ctx {
                 device: Some(device),

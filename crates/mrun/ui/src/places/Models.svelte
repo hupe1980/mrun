@@ -1,7 +1,8 @@
 <script lang="ts">
   // Models, like Xcode's components: mrun's aliases and pulled models, each with the CLI's own
-  // fit verdict for this Mac (FR-011), one marked Best for this Mac, and Pull, Use, Remove. A
-  // model that won't fit cannot be loaded from here (US3 AS5).
+  // fit verdict for this Mac, one marked Best for this Mac, and Pull, Use, Remove. A
+  // model that won't fit cannot be loaded from here (AS5).
+  import { here } from "../lib/machine";
   import { ask } from "../lib/ask.svelte";
   import { onMount } from "svelte";
   import ActionMenu from "../components/ActionMenu.svelte";
@@ -13,6 +14,7 @@
   import { bytes, context, needGb, perHour, repoFromInput } from "../lib/format";
   import { jobs } from "../lib/jobs.svelte";
   import { live } from "../lib/live.svelte";
+  import { stopPod } from "../lib/pod";
   import { contextMenu } from "../lib/native.svelte";
   import { fitsPool, planFor } from "../lib/pool";
   import type { CloudModel, ModelEntry, Offer, Plan, PoolView } from "../lib/types";
@@ -23,7 +25,7 @@
     onpool = () => {},
   }: { onError: (message: string) => void; onstarted?: () => void; onpool?: () => void } = $props();
 
-  // A pool this Mac hosts (026): models too big for this Mac may fit its Macs together.
+  // A pool this Mac hosts: models too big for this Mac may fit its Macs together.
   let poolView = $state<PoolView | null>(null);
   const hosting = $derived(poolView?.pool?.role === "host" && poolView.pool.members.length ? poolView.pool : null);
   const poolMemories = $derived(hosting ? [poolView!.this.memory_bytes, ...hosting.members.filter((m) => m.state !== "lost").map((m) => m.memory_bytes)] : []);
@@ -34,7 +36,7 @@
     onpool();
   }
 
-  // The server's own word on what it serves wins over a listing a moment old (019 FR-008).
+  // The server's own word on what it serves wins over a listing a moment old.
   const served = $derived(live.state === "stopped" ? null : (live.status?.model?.id ?? null));
   const models = $derived(
     (live.models ?? [])
@@ -42,9 +44,8 @@
       .sort((a, b) => Number(b.recommended) - Number(a.recommended) || Number(b.pulled) - Number(a.pulled)),
   );
   const best = $derived(models.find((m) => m.recommended && m.fit !== "wont_fit") ?? models.find((m) => m.fit === "fits"));
-  let confirmRemove = $state<ModelEntry | null>(null);
 
-  // Context per model (027): 0 is Automatic, the most that fits. The model in use starts at the
+  // Context per model: 0 is Automatic, the most that fits. The model in use starts at the
   // context it was served with, when `--context` set its budget.
   let chosen = $state<Record<string, number>>({});
   const servedContext = $derived(live.status?.budget?.binding === "context" ? live.status.budget.kv_capacity_tokens : 0);
@@ -54,6 +55,11 @@
     m.pulled && !m.part && !forPool(m) && m.fit !== "wont_fit" && !!m.memory && contextChoices(m.max_context).length > 0;
 
   async function act(kind: string, m: ModelEntry, on = m.name) {
+    if (kind === "stop" && live.remote) {
+      const error = await stopPod();
+      if (error) onError(error);
+      return;
+    }
     let confirm = false;
     if ((kind === "use" || kind === "stop") && live.app?.server.started_by === "other") {
       confirm =
@@ -70,6 +76,11 @@
     }
   }
 
+  async function remove(m: ModelEntry) {
+    const detail = `This frees ${bytes(m.size)} on ${here}. You can download it again later.`;
+    if (await ask(`Remove ${m.alias ?? m.name}?`, "Remove", { detail, destructive: true })) await act("remove", m);
+  }
+
   function menu(e: MouseEvent | KeyboardEvent, m: ModelEntry) {
     const items = [
       !m.pulled
@@ -82,7 +93,7 @@
       ...(m.pulled && !m.serving ? ["-" as const, { id: "remove", title: "Remove…", destructive: true }] : []),
     ];
     void contextMenu(e, items).then(async (id) => {
-      if (id === "remove") confirmRemove = m;
+      if (id === "remove") await remove(m);
       else if (id === "stop") await act("stop", m);
       else if (id === "use") await act(id, m, target(m));
       else if (id === "pull") await act(id, m);
@@ -93,7 +104,7 @@
     });
   }
 
-  // Add a model by name (020 US2): the CLI's own plan before a byte downloads.
+  // Add a model by name: the CLI's own plan before a byte downloads.
   let addInput = $state("");
   let adding = $state<{ repo: string; plan: Plan | null; error: string | null; busy: boolean } | null>(null);
 
@@ -123,7 +134,7 @@
     }
   }
 
-  // On a rented GPU (024 US1): the catalog and the user's own models, priced live.
+  // On a rented GPU: the catalog and the user's own models, priced live.
   onMount(() => {
     host
       .pool()
@@ -136,7 +147,7 @@
   const cloud = $derived(live.cloud);
   const hasKey = $derived(Boolean(cloud?.status.key));
   const keyWord = $derived(
-    ({ keychain: "Key in Keychain", env: "Key from RUNPOD_API_KEY", dotenv: "Key from ./.env" } as Record<string, string>)[cloud?.status.key ?? ""] ?? "No RunPod key",
+    ({ keychain: "Key in Keychain", env: "Key from RUNPOD_API_KEY" } as Record<string, string>)[cloud?.status.key ?? ""] ?? "No RunPod key",
   );
   const starting = $derived(jobs.active("cloud-up"));
   const startingRepo = $derived(starting?.target.split("|")[0]);
@@ -208,7 +219,7 @@
           <div class="main">
             <div class="name">
               <span>{m.alias ?? m.name}</span>
-              {#if m === best}<span class="tag best">Best for this Mac</span>{/if}
+              {#if m === best}<span class="tag best">Best for {here}</span>{/if}
               {#if m.preview}<span class="tag">Preview</span>{/if}
             </div>
             <div class="sub">{m.alias ? `${m.repo} · ` : ""}{bytes(m.size)}{m.part ? "" : m.pulled ? " · Downloaded" : ""}</div>
@@ -261,7 +272,7 @@
             {:else if m.fit === "wont_fit"}
               {#if best}<button class="btn plain" onclick={() => best && act(best.pulled ? "use" : "pull", best)}>Use {best.alias ?? best.name} Instead</button>{/if}
             {:else}
-              <!-- One filled button per list: the model mrun recommends (019 FR-009). -->
+              <!-- One filled button per list: the model mrun recommends. -->
               <button class="btn" class:primary={m === best} disabled={jobs.running("use", target(m))} onclick={() => act("use", m, target(m))}>
                 {jobs.running("use", target(m)) ? "Switching…" : "Use"}
               </button>
@@ -269,7 +280,7 @@
             <ActionMenu
               kind={m.pulled ? (m.serving ? "stop" : "use") : "pull"}
               target={m.pulled && !m.serving ? target(m) : m.name}
-              items={m.pulled && !m.serving ? [{ label: "Remove…", danger: true, run: () => (confirmRemove = m) }] : []}
+              items={m.pulled && !m.serving ? [{ label: "Remove…", danger: true, run: () => void remove(m) }] : []}
               label="More for {m.name}"
             />
           </div>
@@ -317,7 +328,7 @@
       <h2 id="cloud-title" class="section-title"><Symbol name="cloud" size={14} /> On a rented GPU · RunPod</h2>
       <span class="chip-key" class:ok={hasKey}>{#if hasKey}<Symbol name="check" size={11} weight={2.4} />{/if}{keyWord}</span>
     </div>
-    <p class="page-lede">Models too big for this Mac, on a GPU billed by the second. Your agents keep using the same address.</p>
+    <p class="page-lede">Models too big for {here}, on a GPU billed by the second. Your agents keep using the same address.</p>
     <ul class="list card">
       {#each cloud?.offers ?? [] as o (o.repo)}
         {@render cloudRow(o.repo, `needs ${o.min_vram_gb} GB · ${cheapest(o)}`, o.note, offerPick(o), null)}
@@ -364,20 +375,6 @@
 
 {#if sheet}
   <CloudSheet pick={sheet} onclose={() => (sheet = null)} onstarted={() => ((sheet = null), onstarted())} />
-{/if}
-
-{#if confirmRemove}
-  {@const m = confirmRemove}
-  <div class="scrim" role="presentation" onclick={() => (confirmRemove = null)}></div>
-  <div class="alert glass" role="alertdialog" aria-labelledby="rm-title" aria-describedby="rm-text">
-    <div class="alert-icon" aria-hidden="true"><Symbol name="trash" size={26} /></div>
-    <h2 id="rm-title">Remove {m.alias ?? m.name}?</h2>
-    <p id="rm-text">This frees {bytes(m.size)} on this Mac. You can download it again later.</p>
-    <div class="alert-buttons">
-      <button class="btn" onclick={() => (confirmRemove = null)}>Cancel</button>
-      <button class="btn primary danger-fill" onclick={() => { confirmRemove = null; void act("remove", m); }}>Remove</button>
-    </div>
-  </div>
 {/if}
 
 <style>
@@ -573,49 +570,4 @@
     color: var(--muted);
   }
   /* Not capped like the place's other direct children (App's .scroll rule). */
-  .scrim {
-    position: fixed;
-    inset: 0;
-    max-width: none !important;
-    margin: 0 !important;
-    background: rgba(0, 0, 0, 0.18);
-    z-index: 40;
-  }
-  .alert {
-    position: fixed;
-    z-index: 41;
-    left: 50%;
-    top: 30%;
-    transform: translate(-50%, -30%);
-    width: 300px;
-    padding: var(--s5) var(--s4) var(--s4);
-    border-radius: var(--r-xl);
-    box-shadow: var(--shadow-sheet);
-    text-align: center;
-  }
-  .alert-icon {
-    display: grid;
-    place-items: center;
-    color: var(--failed);
-  }
-  .alert h2 {
-    font: 650 14px/1.3 var(--display);
-    margin: var(--s2) 0 4px;
-  }
-  .alert p {
-    margin: 0 0 var(--s4);
-    color: var(--text-2);
-    font-size: 12px;
-  }
-  .alert-buttons {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: var(--s2);
-  }
-  .alert-buttons .btn {
-    justify-content: center;
-  }
-  .danger-fill {
-    background: var(--failed-fill) !important;
-  }
 </style>

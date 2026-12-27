@@ -1,4 +1,4 @@
-//! `mrun ui`: the window (spec 018, D067). A loopback host serves the embedded page, runs the
+//! `mrun ui`: the window. A loopback host serves the embedded page, runs the
 //! CLI's own commands for every action and proxies status and chat to the server; the native
 //! shell (feature `app`, macOS) shows it in a window with a menu bar item, `--browser` in the
 //! default browser.
@@ -11,7 +11,6 @@ pub mod store;
 mod tools;
 
 use crate::cli::server;
-use std::io::Read;
 
 #[derive(Debug, clap::Args)]
 pub struct UiArgs {
@@ -27,13 +26,6 @@ pub struct UiArgs {
     /// Port of the mrun server the window shows and starts.
     #[arg(long, env = "MRUN_PORT", default_value_t = server::default_port())]
     pub server_port: u16,
-}
-
-/// 32 random bytes as hex, from the OS (no RNG crate).
-fn token() -> std::io::Result<String> {
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// `http://127.0.0.1:<port>/#t=<token>`: the fragment is never sent to any server.
@@ -68,7 +60,7 @@ pub fn run(args: UiArgs) -> u8 {
         }
         return 0;
     }
-    let token = match token() {
+    let token = match crate::remote::random_hex(32) {
         Ok(token) => token,
         Err(e) => {
             eprintln!("error: cannot create the window's key: {e}");
@@ -123,6 +115,7 @@ pub fn run(args: UiArgs) -> u8 {
                 () = crate::cli::serve::terminate() => {}
             }
         });
+        host.jobs.cancel_cloud_start();
         0
     } else {
         run_shell(runtime, serve, host, link, args.background)
@@ -156,7 +149,7 @@ fn run_shell(
 
 /// Asks the running window to come forward (`POST /app/focus`).
 fn focus_running(port: u16, token: &str) {
-    use std::io::Write;
+    use std::io::{Read, Write};
     if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
         let _ = write!(
             stream,

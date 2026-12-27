@@ -1,4 +1,4 @@
-//! Load refusals (SC-010, FR-002): an unknown `model_type`, an unknown wrapped
+//! Load refusals: an unknown `model_type`, an unknown wrapped
 //! `text_config.model_type`, an unsupported quantization mode and unsupported per-path bits are
 //! refused from `config.json` alone (their fixtures hold no `*.safetensors`, so no tensor data
 //! can have been read); an unknown tensor name is refused after only the safetensors headers were
@@ -23,7 +23,7 @@ fn load(dir: &std::path::Path) -> Result<NuvecEngine, NuvecLoadError> {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
                 available: None,
-                estimated: false,
+                source: mrun_engine::budget::MemorySource::Metal,
             }),
             ..LoadOptions::default()
         },
@@ -156,7 +156,7 @@ fn cpu_requires_a_live_budget_before_weight_access() {
             physical: 16 * GIB,
             recommended_working_set: 16 * GIB,
             available: Some(0),
-            estimated: false
+            source: mrun_engine::budget::MemorySource::Metal
         })),
         Err(NuvecLoadError::Budget(BudgetError::NoneAvailable { .. }))
     ));

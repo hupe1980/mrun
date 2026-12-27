@@ -1,4 +1,4 @@
-//! Embeds the build identity shown by `mrun --version` (008 FR-004, 022):
+//! Embeds the build identity shown by `mrun --version`:
 //! `X.Y.Z (<commit7>, <date>) nuvec <v> <os>-<arch>`, without the engine name in builds without
 //! the engine (the Linux agent).
 
@@ -68,7 +68,7 @@ fn main() {
     embed_ui();
 }
 
-/// Embeds the built window (`ui/dist`, spec 018) as `UI_BUNDLE: &[(name, bytes)]` in
+/// Embeds the built window (`ui/dist`) as `UI_BUNDLE: &[(name, bytes)]` in
 /// `OUT_DIR/ui_bundle.rs`. A missing bundle embeds nothing (the host then serves a page saying
 /// so) except in release and CI builds, which fail: a release never ships without its window.
 fn embed_ui() {

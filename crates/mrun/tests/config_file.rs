@@ -1,4 +1,4 @@
-//! The config file through the binary (017): location, `config path/show/schema`, cloud policy
+//! The config file through the binary: location, `config path/show/schema`, cloud policy
 //! from the file, precedence with variables, mistakes, `doctor`, and that mrun never writes the
 //! file. Every run gets its own `MRUN_HOME` and no inherited `MRUN_*` variables.
 
@@ -92,23 +92,21 @@ fn without_a_file_every_setting_is_the_default() {
 
 #[test]
 fn cloud_policy_comes_from_the_file() {
-    // SC-001: the long `cloud up` command of 2026-10-24 as a five-line table.
+    // The long `cloud up` command of 2026-10-24 as a four-line table.
     let home = Home::with_file(
-        "[cloud]\nidle-stop = \"30m\"\nmax-runtime = \"8h\"\nretry = \"1h\"\nany-cloud = true\nmax-price = 2.6\n",
+        "[cloud]\nidle-stop = \"30m\"\nmax-runtime = \"8h\"\ncommunity = true\nmax-price = 2.6\n",
     );
     let shown = home.show(&[]);
     for (key, value, line) in [
         ("cloud.idle-stop", Value::from("30m"), 2),
         ("cloud.max-runtime", Value::from("8h"), 3),
-        ("cloud.retry", Value::from("1h"), 4),
-        ("cloud.any-cloud", Value::from(true), 5),
-        ("cloud.max-price", Value::from(2.6), 6),
+        ("cloud.community", Value::from(true), 4),
+        ("cloud.max-price", Value::from(2.6), 5),
     ] {
         let s = setting(&shown, key);
         assert_eq!(s["value"], value, "{key}");
         assert_eq!(s["source"], format!("file:{line}"), "{key}");
     }
-    assert_eq!(setting(&shown, "cloud.max-price")["needs"], "retry");
     // A confirmation is not a setting: it warns and the prompt stays.
     let yes = Home::with_file("[cloud]\nyes = true\n");
     let out = yes.mrun(&["config", "show", "--json"], &[]);
@@ -145,7 +143,7 @@ fn variables_beat_the_file_and_tables_override_shared_keys() {
 #[test]
 fn shown_settings_read_back_to_the_same_values_and_fit_the_schema() {
     let home = Home::with_file(
-        "model = \"qwen3.6\"\n[cloud]\nidle-stop = \"30m\"\nany-cloud = true\n[run]\ntemperature = 0.2\n",
+        "model = \"qwen3.6\"\n[cloud]\nidle-stop = \"30m\"\ncommunity = true\n[run]\ntemperature = 0.2\n",
     );
     let shown = home.mrun(&["config", "show"], &[]);
     let copy = home.dir.path().join("copy.toml");
@@ -163,7 +161,7 @@ fn shown_settings_read_back_to_the_same_values_and_fit_the_schema() {
             .collect()
     };
     assert_eq!(values(&first), values(&again));
-    // The schema accepts that file and rejects unknown keys (SC-007).
+    // The schema accepts that file and rejects unknown keys.
     let schema: Value =
         serde_json::from_slice(&home.mrun(&["config", "schema"], &[]).stdout).unwrap();
     let doc: toml::Table = toml::from_str(&text(&shown.stdout)).unwrap();
@@ -171,7 +169,7 @@ fn shown_settings_read_back_to_the_same_values_and_fit_the_schema() {
     let wrong: toml::Table = toml::from_str("prot = 1\n[cloud]\nidle_stop = \"1m\"\n").unwrap();
     assert_eq!(valid(&schema, &toml_to_json(&wrong)).len(), 2);
     let typed: toml::Table =
-        toml::from_str("[cloud]\nidle-stop = 30\nany-cloud = \"yes\"\n").unwrap();
+        toml::from_str("[cloud]\nidle-stop = 30\ncommunity = \"yes\"\n").unwrap();
     assert_eq!(valid(&schema, &toml_to_json(&typed)).len(), 2);
 }
 
@@ -290,7 +288,7 @@ fn doctor_reports_the_config_file() {
 fn booleans_can_be_turned_off_on_the_command_line() {
     let home = Home::new();
     let help = text(&home.mrun(&["cloud", "up", "--help"], &[]).stdout);
-    assert!(help.contains("--any-cloud[=<BOOL>]"), "{help}");
+    assert!(help.contains("--community[=<BOOL>]"), "{help}");
     let serve = text(&home.mrun(&["serve", "--help"], &[]).stdout);
     assert!(serve.contains("--no-cache[=<BOOL>]"), "{serve}");
 }

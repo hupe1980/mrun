@@ -1,12 +1,11 @@
-//! Every action of the window is the CLI's own command, run as a child process (018 research
-//! R2): the UI cannot do what the CLI cannot, and "Copy as Command" copies exactly what ran.
+//! Every action of the window is the CLI's own command, run as a child process:
+//! the UI cannot do what the CLI cannot, and "Copy as Command" copies exactly what ran.
 //! One function builds the argv for both ([`steps`]), and jobs follow the children.
 
 use serde::Serialize;
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Notify;
@@ -74,7 +73,7 @@ impl Kind {
         )
     }
 
-    /// The host listing a finished job of this kind makes stale (019 research R9).
+    /// The host listing a finished job of this kind makes stale.
     pub fn listing(self) -> &'static str {
         match self {
             Self::Pull | Self::Remove | Self::Use | Self::Start | Self::Stop => "models",
@@ -97,7 +96,7 @@ impl Kind {
 /// The clients `mrun connect` knows.
 pub const CLIENTS: [&str; 3] = ["claude-code", "codex", "opencode"];
 
-/// The print-only targets of `mrun connect`, shown as Other apps (020 FR-008).
+/// The print-only targets of `mrun connect`, shown as Other apps.
 pub const APPS: [&str; 2] = ["zed", "crush"];
 
 /// A model name or repo id as `pull`, `serve --model` and `rm` take it: never an option, never
@@ -130,14 +129,13 @@ fn mac_id(target: &str) -> Result<String, String> {
         .ok_or_else(|| format!("not a Mac id: {target:?}"))
 }
 
-/// A `cloud-up` target, `<repo>|<gpu id>|<secure|community>` (024 data model): the model, the
-/// GPU as `cloud gpus --json` names it, and whether to rent in Community Cloud.
-fn cloud_target(target: &str) -> Result<(String, String, bool), String> {
+/// A `cloud-up` target, `<repo>|<gpu id>|<secure|community>|<$/h>` (data model): the model,
+/// the GPU as `cloud gpus --json` names it, whether to rent in Community Cloud, and the price the
+/// page showed, which is the most it may cost.
+fn cloud_target(target: &str) -> Result<(&str, &str, bool, &str), String> {
     let refuse = || format!("not a cloud start: {target:?}");
-    let mut parts = target.split('|');
-    let (Some(repo), Some(gpu), Some(cloud), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    let parts: Vec<&str> = target.split('|').collect();
+    let [repo, gpu, cloud, price] = parts[..] else {
         return Err(refuse());
     };
     let gpu_ok = (1..=80).contains(&gpu.len())
@@ -145,13 +143,15 @@ fn cloud_target(target: &str) -> Result<(String, String, bool), String> {
         && gpu
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b));
+    let price_ok = price.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && price.parse::<f64>().is_ok_and(|price| price > 0.0);
     let community = match cloud {
         "secure" => false,
         "community" => true,
         _ => return Err(refuse()),
     };
-    if valid_model(repo) && gpu_ok {
-        Ok((repo.to_string(), gpu.to_string(), community))
+    if valid_model(repo) && gpu_ok && price_ok {
+        Ok((repo, gpu, community, price))
     } else {
         Err(refuse())
     }
@@ -181,7 +181,7 @@ pub fn steps(
             Err(format!("not a client mrun connects: {t:?}"))
         }
     };
-    // `use` and `start` targets may carry a context (027): `model|tokens`.
+    // `use` and `start` targets may carry a context: `model|tokens`.
     let serve = |t: &str| -> Result<Vec<String>, String> {
         let (name, context) = match t.split_once('|') {
             Some((name, tokens))
@@ -232,18 +232,27 @@ pub fn steps(
             "--yes",
             "--json",
         ])],
-        // `cloud up` refuses while a local server holds the port: the start replaces it.
+        // Everything the page showed is a flag, so the config file cannot change it. The local
+        // server serves until the pod is ready.
         Kind::CloudUp => {
-            let (repo, gpu, community) = cloud_target(target)?;
-            let mut up = s(&["cloud", "up", "--model", &repo, "--gpu", &gpu]);
-            if community {
-                up.push("--community".into());
-            }
-            up.extend(s(&["--port", &port, "--yes", "--json"]));
-            vec![s(&["stop", "--port", &port]), up]
+            let (repo, gpu, community, price) = cloud_target(target)?;
+            vec![s(&[
+                "cloud",
+                "up",
+                repo,
+                "--gpu",
+                gpu,
+                &format!("--community={community}"),
+                "--max-price",
+                price,
+                "--port",
+                &port,
+                "--yes",
+                "--json",
+            ])]
         }
         Kind::CloudDown => vec![s(&["cloud", "down", "--port", &port, "--yes"])],
-        // The key goes to the child's stdin, never into argv (024 FR-005).
+        // The key goes to the child's stdin, never into argv.
         Kind::CloudLogin => vec![s(&["cloud", "login"])],
         Kind::CloudLogout => vec![s(&["cloud", "logout"])],
         Kind::PoolStart => match target {
@@ -313,23 +322,14 @@ pub fn steps(
     })
 }
 
-/// What a cancelled job leaves to undo: a cancelled `cloud-up` may have rented a pod.
-pub fn undo(kind: Kind, server_port: u16) -> Option<Vec<String>> {
-    (kind == Kind::CloudUp).then(|| {
-        steps(Kind::CloudDown, "", server_port, None)
-            .unwrap_or_default()
-            .concat()
-    })
-}
-
-/// The Models place's read: every model, marked serving by the window's own server (019 FR-008).
+/// The Models place's read: every model, marked serving by the window's own server.
 pub fn models_argv(server_port: u16) -> Vec<String> {
     ["ls", "--json", "--all", "--port", &server_port.to_string()]
         .map(str::to_string)
         .to_vec()
 }
 
-/// What Add a model shows (020 FR-005): `pull <repo> --dry-run`; the host adds `--json`.
+/// What Add a model shows: `pull <repo> --dry-run`; the host adds `--json`.
 pub fn plan_argv(target: &str) -> Result<Vec<String>, String> {
     if valid_model(target) {
         Ok(["pull", target, "--dry-run"].map(str::to_string).to_vec())
@@ -338,7 +338,7 @@ pub fn plan_argv(target: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// What Add shows in the cloud section (024): `cloud models <repo> --json`.
+/// What Add shows in the cloud section: `cloud models <repo> --json`.
 pub fn cloud_model_argv(target: &str) -> Result<Vec<String>, String> {
     if valid_model(target) {
         Ok(["cloud", "models", target, "--json"]
@@ -355,22 +355,12 @@ pub fn command_line(steps: &[Vec<String>]) -> String {
         .iter()
         .map(|argv| {
             std::iter::once("mrun".to_string())
-                .chain(argv.iter().map(|a| shell_quote(a)))
+                .chain(argv.iter().map(|a| crate::util::shell_quote(a)))
                 .collect::<Vec<_>>()
                 .join(" ")
         })
         .collect::<Vec<_>>()
         .join(" && ")
-}
-
-fn shell_quote(a: &str) -> String {
-    if a.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"._/@:=-".contains(&b))
-    {
-        a.to_string()
-    } else {
-        format!("'{}'", a.replace('\'', r"'\''"))
-    }
 }
 
 /// The `mrun` the window runs: this executable.
@@ -452,8 +442,11 @@ pub struct Job {
     pub error: Option<String>,
     /// The last JSON line the command printed (connect's files, pull's `done`).
     pub output: Option<serde_json::Value>,
+    /// The running child, to interrupt it.
     #[serde(skip)]
-    started: Instant,
+    pid: Option<u32>,
+    #[serde(skip)]
+    cancelled: bool,
 }
 
 /// The window keeps the 20 most recent jobs and runs one per kind and target at a time.
@@ -519,7 +512,8 @@ impl Jobs {
                 progress: None,
                 error: None,
                 output: None,
-                started: Instant::now(),
+                pid: None,
+                cancelled: false,
             };
             jobs.push(job.clone());
             let excess = jobs.len().saturating_sub(KEEP);
@@ -546,9 +540,18 @@ impl Jobs {
         Some(job)
     }
 
-    /// Cancels a running job (kills its child; a pull resumes next time).
+    /// Cancels a running job (kills its child; a pull resumes next time). A `cloud-up` is asked
+    /// to stop instead: it gives back the pod it rented, then its job ends.
     pub fn cancel(&self, id: &str) -> Option<Job> {
-        if let Some(notify) = self
+        let running = {
+            let mut jobs = self.lock();
+            let job = jobs.iter_mut().find(|j| j.id == id)?;
+            job.cancelled = job.state == State::Running;
+            job.cancelled.then_some((job.kind, job.pid))
+        };
+        if let Some((Kind::CloudUp, pid)) = running {
+            pid.map(crate::cli::stop::ask_to_exit);
+        } else if let Some(notify) = self
             .cancels
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -557,6 +560,16 @@ impl Jobs {
             notify.notify_one();
         }
         self.get(id)
+    }
+
+    /// Interrupts a running cloud start before the window goes: its child outlives the window and
+    /// gives the pod back.
+    pub fn cancel_cloud_start(&self) {
+        for job in self.list() {
+            if job.kind == Kind::CloudUp {
+                self.cancel(&job.id);
+            }
+        }
     }
 
     /// Runs the steps and returns how they ended; the caller sets the job's state.
@@ -581,7 +594,8 @@ impl Jobs {
                 })
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .kill_on_drop(true)
+                // Killing a cloud start would leave its pod billing.
+                .kill_on_drop(kind != Kind::CloudUp)
                 .spawn();
             let mut child = match child {
                 Ok(child) => child,
@@ -590,6 +604,15 @@ impl Jobs {
                     return State::Failed;
                 }
             };
+            let mut cancelled = false;
+            self.update(id, |j| {
+                j.pid = child.id();
+                cancelled = j.cancelled;
+            });
+            // Cancelled before there was a child to ask.
+            if let (Kind::CloudUp, true, Some(pid)) = (kind, cancelled, child.id()) {
+                crate::cli::stop::ask_to_exit(pid);
+            }
             if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
                 use tokio::io::AsyncWriteExt;
                 // Dropping the pipe closes it: the child reads to the end.
@@ -625,10 +648,17 @@ impl Jobs {
                 return State::Cancelled;
             };
             let ok = status.is_ok_and(|s| s.success());
-            // `use` and `cloud-up` stop first; nothing to stop is fine.
-            let tolerated = matches!(kind, Kind::Use | Kind::CloudUp) && i < last;
+            // `use` stops first; nothing to stop is fine.
+            let tolerated = kind == Kind::Use && i < last;
             if !ok && !tolerated {
+                let mut state = State::Failed;
                 self.update(id, |j| {
+                    let message = j.output.as_ref().and_then(|o| o["message"].as_str());
+                    if j.cancelled && message == Some("interrupted") {
+                        // As asked, and nothing is left behind; any other end is an error to show.
+                        (state, j.error) = (State::Cancelled, None);
+                        return;
+                    }
                     j.error = Some(
                         match j.output.as_ref().and_then(|o| o["message"].as_str()) {
                             Some(message) => message.to_string(),
@@ -636,7 +666,7 @@ impl Jobs {
                         },
                     );
                 });
-                return State::Failed;
+                return state;
             }
         }
         State::Done
@@ -674,7 +704,6 @@ impl Jobs {
                 }
                 job.output = Some(value);
             }
-            let _ = job.started;
         });
     }
 }
@@ -736,7 +765,7 @@ mod tests {
             line(Kind::Use, "mlx-community/Qwen3-8B-4bit"),
             "mrun stop --port 8484 && mrun serve --detach --model mlx-community/Qwen3-8B-4bit --port 8484"
         );
-        // 027: a context travels as `model|tokens`.
+        // A context travels as `model|tokens`.
         assert_eq!(
             line(Kind::Use, "qwen3.6|65536"),
             "mrun stop --port 8484 && mrun serve --detach --model qwen3.6 --context 65536 --port 8484"
@@ -785,12 +814,15 @@ mod tests {
             "cloud models org/m --json"
         );
         assert_eq!(
-            line(Kind::CloudUp, "Qwen/Qwen3-4B|NVIDIA RTX A5000|community"),
-            "mrun stop --port 8484 && mrun cloud up --model Qwen/Qwen3-4B --gpu 'NVIDIA RTX A5000' --community --port 8484 --yes --json"
+            line(
+                Kind::CloudUp,
+                "Qwen/Qwen3-4B|NVIDIA RTX A5000|community|0.16"
+            ),
+            "mrun cloud up Qwen/Qwen3-4B --gpu 'NVIDIA RTX A5000' --community=true --max-price 0.16 --port 8484 --yes --json"
         );
         assert_eq!(
-            line(Kind::CloudUp, "Qwen/Qwen3-4B|NVIDIA L40S|secure"),
-            "mrun stop --port 8484 && mrun cloud up --model Qwen/Qwen3-4B --gpu 'NVIDIA L40S' --port 8484 --yes --json"
+            line(Kind::CloudUp, "Qwen/Qwen3-4B|NVIDIA L40S|secure|1.09"),
+            "mrun cloud up Qwen/Qwen3-4B --gpu 'NVIDIA L40S' --community=false --max-price 1.09 --port 8484 --yes --json"
         );
         assert_eq!(
             line(Kind::CloudDown, ""),
@@ -798,11 +830,6 @@ mod tests {
         );
         assert_eq!(line(Kind::CloudLogin, "ignored"), "mrun cloud login");
         assert_eq!(line(Kind::CloudLogout, ""), "mrun cloud logout");
-        assert_eq!(
-            undo(Kind::CloudUp, 9000).unwrap().join(" "),
-            "cloud down --port 9000 --yes"
-        );
-        assert_eq!(undo(Kind::Pull, 9000), None);
     }
 
     #[test]
@@ -816,11 +843,14 @@ mod tests {
             "",
             "Qwen/Qwen3-4B",
             "Qwen/Qwen3-4B|L40S",
-            "Qwen/Qwen3-4B|L40S|moon",
+            "Qwen/Qwen3-4B|L40S|secure",
+            "Qwen/Qwen3-4B|L40S|moon|1",
             "Qwen/Qwen3-4B|L40S|secure|x",
-            "--help|L40S|secure",
-            "Qwen/Qwen3-4B|--cpu|secure",
-            "Qwen/Qwen3-4B|L40S;rm|secure",
+            "Qwen/Qwen3-4B|L40S|secure|0",
+            "Qwen/Qwen3-4B|L40S|secure|1|x",
+            "--help|L40S|secure|1",
+            "Qwen/Qwen3-4B|--cpu|secure|1",
+            "Qwen/Qwen3-4B|L40S;rm|secure|1",
         ] {
             assert!(
                 steps(Kind::CloudUp, target, 8484, None).is_err(),
@@ -845,7 +875,8 @@ mod tests {
             progress: None,
             error: None,
             output: None,
-            started: Instant::now(),
+            pid: None,
+            cancelled: false,
         });
         jobs.observe(
             "j1",
@@ -866,12 +897,13 @@ mod tests {
         jobs.lock().push(Job {
             id: "j1".into(),
             kind: Kind::CloudUp,
-            target: "m|g|secure".into(),
+            target: "m|g|secure|1".into(),
             state: State::Running,
             progress: None,
             error: None,
             output: None,
-            started: Instant::now(),
+            pid: None,
+            cancelled: false,
         });
         jobs.observe(
             "j1",
@@ -907,5 +939,54 @@ mod tests {
         let done = jobs.get(&job.id).unwrap();
         assert_eq!(done.output.unwrap()["secret"], "rpa_X");
         assert_eq!(done.target, "");
+    }
+    /// Runs `script` as a cloud start, cancels it once it says it works, and returns the job.
+    #[cfg(unix)]
+    async fn cancelled_cloud_start(script: &str) -> Job {
+        let jobs = Arc::new(Jobs::default());
+        let argv = vec!["-c".to_string(), script.to_string()];
+        let job = jobs
+            .start(
+                "/bin/sh".into(),
+                Kind::CloudUp,
+                "t",
+                vec![argv],
+                None,
+                |_| {},
+            )
+            .unwrap();
+        let until = async |done: &dyn Fn(&Job) -> bool| {
+            for _ in 0..1000 {
+                let now = jobs.get(&job.id).unwrap();
+                if done(&now) {
+                    return now;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("{:?}", jobs.get(&job.id));
+        };
+        until(&|j| j.progress.is_some()).await;
+        jobs.cancel(&job.id);
+        until(&|j| j.state != State::Running).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_cloud_start_gives_its_pod_back_before_the_job_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("terminated");
+        let start = |message: &str| {
+            format!(
+                "trap 'sleep 0.3; touch {}; echo \"{{\\\"event\\\":\\\"error\\\",\\\"message\\\":\\\"{message}\\\"}}\"; exit 1' TERM; echo '{{\"event\":\"step\",\"step\":\"pod\"}}'; while :; do sleep 0.1; done",
+                gone.display()
+            )
+        };
+        let job = cancelled_cloud_start(&start("interrupted")).await;
+        assert_eq!((job.state, job.error), (State::Cancelled, None));
+        assert!(gone.exists(), "it finished its own cleanup");
+        // A cleanup that failed is shown.
+        let job = cancelled_cloud_start(&start("pod p1 still runs and bills")).await;
+        assert_eq!(job.state, State::Failed);
+        assert_eq!(job.error.as_deref(), Some("pod p1 still runs and bills"));
     }
 }

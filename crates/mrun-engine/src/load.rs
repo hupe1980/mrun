@@ -9,6 +9,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::models::LoadError;
+pub(crate) use crate::models::invalid;
 use crate::tensor::{self, Array, Dtype};
 
 /// Bit widths of the affine quantization mrun runs.
@@ -71,11 +72,11 @@ impl Quantization {
             }
             let group_size = v["group_size"]
                 .as_i64()
-                .map(|g| g as i32)
+                .map(|g| i32::try_from(g).unwrap_or(0))
                 .or(base.map(|b| b.group_size));
             let bits = v["bits"]
                 .as_i64()
-                .map(|b| b as i32)
+                .map(|b| i32::try_from(b).unwrap_or(0))
                 .or(base.map(|b| b.bits));
             Ok(match (group_size, bits) {
                 (Some(group_size), Some(bits)) => Some(QParams { group_size, bits }),
@@ -135,17 +136,19 @@ fn infer(path: &str, weight: &Array, scales: &Array, in_dims: i32) -> Result<QPa
             "uint8 scales (mxfp4, nvfp4 or mxfp8) are not supported (only affine)".into(),
         ));
     }
-    let groups = scales.dim(-1);
+    // A scalar holds no groups and no words, which the checks below refuse.
+    let width = |a: &Array| a.shape().last().copied().unwrap_or(0);
+    let groups = width(scales);
     if in_dims <= 0 || groups <= 0 || in_dims % groups != 0 {
         return Err(bad(format!(
             "{groups} scale groups do not divide the input width {in_dims}"
         )));
     }
-    let packed = i64::from(weight.dim(-1)) * 32;
+    let packed = i64::from(width(weight)) * 32;
     if packed % i64::from(in_dims) != 0 {
         return Err(bad(format!(
             "{} packed words do not hold whole {in_dims}-wide rows",
-            weight.dim(-1)
+            width(weight)
         )));
     }
     QParams {
@@ -161,7 +164,7 @@ pub struct Weights {
     tensors: HashMap<String, Array>,
 }
 
-/// Whether no model family reads tensor `name`: the vision tower (until image input, 009), MTP
+/// Whether no model family reads tensor `name`: the vision tower (until image input), MTP
 /// heads and rotary frequency tables (mlx-lm's `sanitize` drops them too). Such tensors are not
 /// loaded at all: nuvec reads unaligned files (every mlx-community checkpoint) at load, so a
 /// tensor dropped after loading would still be read (0.83 GiB on Qwen3.6-35B-A3B).
@@ -174,7 +177,7 @@ pub fn unused_tensor(name: &str) -> bool {
 
 impl Weights {
     /// Loads the tensors of every `*.safetensors` file in `dir` that `keep` accepts: nuvec maps
-    /// aligned files (mrun's store realigns every pulled checkpoint, 022) and reads unaligned ones
+    /// aligned files (mrun's store realigns every pulled checkpoint) and reads unaligned ones
     /// here, in parallel.
     pub fn load(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<Self, LoadError> {
         let mut files: Vec<_> = fs::read_dir(dir)
@@ -389,7 +392,7 @@ pub fn weights_bytes(dir: &Path) -> u64 {
     tensor::weights_footprint(dir, |name| !unused_tensor(name)).unwrap_or_else(|| files_bytes(dir))
 }
 
-/// [`weights_bytes`] of the tensors `keep` accepts (026: one Mac's part of a pool).
+/// [`weights_bytes`] of the tensors `keep` accepts (one Mac's part of a pool).
 pub fn weights_bytes_of(dir: &Path, keep: impl Fn(&str) -> bool) -> u64 {
     tensor::weights_footprint(dir, keep).unwrap_or_else(|| files_bytes(dir))
 }
@@ -407,13 +410,6 @@ fn files_bytes(dir: &Path) -> u64 {
                 .sum()
         })
         .unwrap_or(0)
-}
-
-pub(crate) fn invalid(key: &str, reason: impl Into<String>) -> LoadError {
-    LoadError::InvalidConfig {
-        key: key.to_string(),
-        reason: reason.into(),
-    }
 }
 
 #[cfg(test)]
@@ -487,6 +483,10 @@ mod tests {
         assert!(q.resolve("a", &packed(12), &scales(2), 128).is_err());
         assert!(q.resolve("b", &packed(16), &scales(8), 128).is_err());
         assert!(q.resolve("c", &packed(15), &scales(2), 100).is_err());
+        // Scalars where a matrix belongs are refused, not read past their rank.
+        let scalar = Array::scalar_f32(1.0);
+        assert!(q.resolve("d", &packed(16), &scalar, 128).is_err());
+        assert!(q.resolve("e", &scalar, &scales(2), 128).is_err());
         // Microscaling: uint8 scales.
         let e8 = Array::try_from_u8(&[0; 16 * 4], &[16, 4]).unwrap();
         assert!(q.resolve("d", &packed(16), &e8, 128).is_err());

@@ -93,7 +93,7 @@ fn cached_state_counts_as_available() {
     assert_eq!(finished.stats.generated_tokens, 1);
     assert_eq!(common::started(&events[0]), (CAPACITY - 1, 101, 1));
     // The old checkpoint was evicted (a session otherwise keeps two). The request captured the
-    // generation header and the prompt end − 1 (D068) but memory held one: it dropped its own
+    // generation header and the prompt end − 1 but memory held one: it dropped its own
     // shallowest capture instead of failing.
     let positions: Vec<_> = session.checkpoints().iter().map(|c| c.position).collect();
     assert_eq!(positions, [CAPACITY - 2]);

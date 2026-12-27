@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The chat's tools (028 FR-007): which servers this chat may call, each with its tool count,
+  // The chat's tools: which servers this chat may call, each with its tool count,
   // the prompt tokens its definitions add, and where it runs (sandboxed, not, or a remote host).
   // With none set up yet it offers mrun's own tools and an import, one click each.
   import { onMount } from "svelte";

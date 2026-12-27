@@ -61,9 +61,9 @@ pub struct EngineHandle {
     queue: Arc<QueueGauge>,
     /// The policy's cache statistics after the last command (`None` for `Session`).
     cache: Arc<Mutex<Option<CacheStats>>>,
-    /// Reply records for token splicing, shared with the prefix store (D051).
+    /// Reply records for token splicing, shared with the prefix store.
     ledger: Arc<Mutex<Ledger>>,
-    /// Speculative decoding may run (006, `--speculation`); on by default.
+    /// Speculative decoding may run (`--speculation`); on by default.
     speculation: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -129,6 +129,12 @@ impl Ticket {
             .dequeued
             .get()
             .map(|t| t.duration_since(self.submitted()))
+    }
+
+    /// The worker took the request.
+    fn dequeue(&self) {
+        let _ = self.inner.dequeued.set(Instant::now());
+        self.leave_queue();
     }
 
     fn leave_queue(&self) {
@@ -253,7 +259,7 @@ impl EngineHandle {
         self.speculation.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Finished replies for token splicing (D030).
+    /// Finished replies for token splicing.
     pub fn ledger(&self) -> &Arc<Mutex<Ledger>> {
         &self.ledger
     }
@@ -272,7 +278,7 @@ impl EngineHandle {
         Ok(receiver)
     }
 
-    /// Lanes the engine runs (011).
+    /// Lanes the engine runs.
     pub fn lanes(&self) -> usize {
         self.queue.lanes()
     }
@@ -333,7 +339,7 @@ impl EngineHandle {
 
 /// A request's events: sent without blocking the engine thread. A full channel (the consumer
 /// is not reading) holds the rest here; the scheduler retries and, after the stall timeout,
-/// cancels the request (011: one slow client never stalls the other lanes).
+/// cancels the request (one slow client never stalls the other lanes).
 struct ChannelSink {
     events: Sender<Event>,
     held: std::collections::VecDeque<Event>,
@@ -418,11 +424,6 @@ fn worker<E: Engine>(
     let mut waiting: std::collections::VecDeque<Command> = std::collections::VecDeque::new();
     let mut last_turn: Option<Option<String>> = None;
     let mut lanes: Lanes<'_, Reply> = Lanes::new(engine.lanes(), stall_timeout);
-    let finish = |reply: Reply, done: Finished| {
-        queue.record_service(reply.began.elapsed());
-        // The slot is empty and never waited on; this fails only if the consumer left.
-        let _ = reply.finished.try_send(done);
-    };
     loop {
         // Everything that arrived waits here, so the next request can be chosen in turns.
         while let Ok(command) = inbox.try_recv() {
@@ -431,70 +432,68 @@ fn worker<E: Engine>(
         if !lanes.active() && waiting.is_empty() {
             match inbox.recv_timeout(IDLE_PRESSURE_POLL) {
                 Ok(command) => waiting.push_back(command),
-                Err(flume::RecvTimeoutError::Timeout) => {
-                    // Idle: memory pressure sheds cache here too (critical also drops the live
-                    // state).
-                    if let Some(level) = pressure.take() {
-                        policy.on_pressure(engine, level, true);
-                        *cache.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(policy.stats());
-                    }
-                    continue;
-                }
+                Err(flume::RecvTimeoutError::Timeout) => {}
                 Err(flume::RecvTimeoutError::Disconnected) => break,
             }
         }
-        // Control commands run between requests, before any new one starts.
-        if let Some(at) = waiting
-            .iter()
-            .position(|c| !matches!(c, Command::Generate { .. }))
-        {
-            if lanes.busy() == 0 {
-                match waiting.remove(at).expect("a command") {
-                    Command::Reset => policy.clear(engine),
-                    Command::ClearCache { reply } => {
-                        let _ = reply.try_send(Some(policy.clear_cache(engine)));
+        // Everything that touches the engine or the store runs under one guard.
+        let turned = catch_unwind(AssertUnwindSafe(|| {
+            if !lanes.active() && waiting.is_empty() {
+                // Idle: memory pressure sheds cache here too (critical also drops the live
+                // state).
+                if let Some(level) = pressure.take() {
+                    policy.on_pressure(engine, level, true);
+                }
+                return (Vec::new(), true);
+            }
+            // Control commands run between requests, before any new one starts.
+            let control = |c: &Command| !matches!(c, Command::Generate { .. });
+            if let Some(at) = waiting.iter().position(control) {
+                if lanes.busy() == 0 {
+                    match waiting.remove(at).expect("a command") {
+                        Command::Reset => policy.clear(engine),
+                        Command::ClearCache { reply } => {
+                            let _ = reply.try_send(Some(policy.clear_cache(engine)));
+                        }
+                        Command::Generate { .. } => unreachable!("a control command"),
                     }
-                    Command::Generate { .. } => unreachable!("a control command"),
+                    return (Vec::new(), true);
                 }
-                *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(policy.stats());
-                continue;
+            } else {
+                admit(
+                    engine,
+                    policy,
+                    tokenizer,
+                    &mut waiting,
+                    &mut last_turn,
+                    &mut lanes,
+                    pressure,
+                );
             }
-        } else {
-            admit(
-                engine,
-                policy,
-                tokenizer,
-                &mut waiting,
-                &mut last_turn,
-                &mut lanes,
-                pressure,
-                &finish,
-            );
+            queue.set_busy(lanes.busy());
+            lanes.step(engine, policy, pressure)
+        }));
+        let (ready, moved) = turned.unwrap_or_else(|_| {
+            // A panic left the engine state unknown: drop everything it holds.
+            let failed = lanes.fail_all(&Failure::Backend("internal error; state reset".into()));
+            engine.reset_all();
+            policy.clear(engine);
+            for lane in 0..policy.lanes() {
+                policy.set_busy(lane, false);
+            }
+            (failed, true)
+        });
+        for (reply, done) in ready {
+            // Failed and cancelled requests say nothing about how long one takes.
+            if matches!(
+                done.reason,
+                FinishReason::Stop { .. } | FinishReason::Length | FinishReason::Repetition
+            ) {
+                queue.record_service(reply.began.elapsed());
+            }
+            // The slot is empty and never waited on; this fails only if the consumer left.
+            let _ = reply.finished.try_send(done);
         }
-        queue.set_busy(lanes.busy());
-        if !lanes.active() {
-            continue;
-        }
-        let stepped = catch_unwind(AssertUnwindSafe(|| lanes.step(engine, policy, pressure)));
-        let moved = match stepped {
-            Ok((ready, moved)) => {
-                for (reply, done) in ready {
-                    finish(reply, done);
-                }
-                moved
-            }
-            Err(_) => {
-                // A panic left the engine state unknown: drop everything it holds.
-                let failure = Failure::Backend("internal error; state reset".into());
-                for (reply, done) in lanes.fail_all(&failure) {
-                    finish(reply, done);
-                }
-                engine.reset_all();
-                policy.clear(engine);
-                true
-            }
-        };
         queue.set_busy(lanes.busy());
         *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(policy.stats());
         if !moved {
@@ -507,8 +506,9 @@ fn worker<E: Engine>(
 }
 
 /// Starts waiting requests on free lanes while their reservations fit beside the running ones
-/// (FR-007): side requests first (FR-005), within a class the next member's turn (026 FR-007).
-#[allow(clippy::too_many_arguments)]
+///: side requests first, within a class the next member's turn.
+/// Requests cancelled while waiting end first: they never reach the engine, hold back no other
+/// request and take no member's turn.
 fn admit<'t, E: Engine>(
     engine: &mut E,
     policy: &mut PrefixStore,
@@ -517,8 +517,27 @@ fn admit<'t, E: Engine>(
     last_turn: &mut Option<Option<String>>,
     lanes: &mut Lanes<'t, Reply>,
     pressure: &PressureGauge,
-    finish: &impl Fn(Reply, Finished),
 ) {
+    waiting.retain(|command| {
+        let Command::Generate {
+            request,
+            ticket,
+            finished,
+            ..
+        } = command
+        else {
+            return true;
+        };
+        if request.cancel.is_cancelled() {
+            ticket.dequeue();
+            let _ = finished.try_send(Finished {
+                reason: FinishReason::Cancelled,
+                prefilled: 0,
+                stats: Stats::default(),
+            });
+        }
+        !request.cancel.is_cancelled()
+    });
     let capacity = engine.budget().kv_capacity_tokens;
     loop {
         let free = lanes.free();
@@ -544,26 +563,9 @@ fn admit<'t, E: Engine>(
         else {
             unreachable!("a request");
         };
-        let _ = ticket.inner.dequeued.set(Instant::now());
-        ticket.leave_queue();
+        ticket.dequeue();
         *last_turn = Some(request.turn.clone());
-        if request.cancel.is_cancelled() {
-            // Cancelled or expired while waiting: never reaches the engine.
-            drop(events);
-            finish(
-                Reply {
-                    finished,
-                    began: Instant::now(),
-                },
-                Finished {
-                    reason: FinishReason::Cancelled,
-                    prefilled: 0,
-                    stats: Stats::default(),
-                },
-            );
-            continue;
-        }
-        let lane = policy.best_lane(&request.prompt.tokens, &free);
+        let lane = policy.best_lane(engine, &request.prompt.tokens, &free);
         let sink = Box::new(ChannelSink::new(events));
         let job = Job::new(*request, lane, sink, tokenizer.stream());
         let reply = Reply {
@@ -575,7 +577,7 @@ fn admit<'t, E: Engine>(
 }
 
 /// The request to start next, if any: the oldest side request, else the oldest request of
-/// another member than the one just served (026 FR-007), else the oldest.
+/// another member than the one just served, else the oldest.
 fn next_turn(
     waiting: &std::collections::VecDeque<Command>,
     last: Option<&Option<String>>,
@@ -807,6 +809,68 @@ mod tests {
             assert_eq!(finished.prefilled, 0);
         }
         assert_eq!(resets.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_panic_during_admission_answers_the_request_and_the_worker_survives() {
+        let (handle, tokenizer) = spawn(|| {
+            let mut engine = ScriptedEngine::new(Vec::new(), 100);
+            engine.panic_on_limit = true;
+            engine
+        });
+        for _ in 0..2 {
+            let (events, finished) = handle
+                .generate(request(&tokenizer, "q"))
+                .unwrap()
+                .wait()
+                .unwrap();
+            assert!(events.is_empty());
+            assert!(
+                matches!(&finished.reason, FinishReason::Error(Failure::Backend(_))),
+                "{finished:?}"
+            );
+        }
+        assert!(handle.clear_cache().unwrap().recv().unwrap().is_some());
+        assert_eq!(
+            handle.queue().estimated_wait(),
+            Duration::ZERO,
+            "a failed request is no service time"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_waiting_request_holds_back_no_other() {
+        let script = long_script(&byte_tokenizer());
+        let tokenizer = Arc::new(byte_tokenizer());
+        let handle = EngineHandle::spawn(
+            move || Ok(ScriptedEngine::new(script, 1_000).with_lanes(2)),
+            tokenizer.clone(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        // One lane is busy with a consumer that reads nothing; the other is free.
+        let mut long = request(&tokenizer, "busy");
+        long.max_tokens = 500;
+        let busy = handle.generate(long).unwrap();
+        while busy.ticket.queued() {
+            thread::yield_now();
+        }
+        // This one never fits beside it, and is cancelled while it waits.
+        let mut large = request(&tokenizer, "large");
+        large.max_tokens = 900;
+        let large = handle.generate(large).unwrap();
+        let small = handle.generate(request(&tokenizer, "small")).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        assert!(small.ticket.queued(), "the oldest request goes first");
+        large.ticket.cancel();
+        let (_, finished) = small.wait().unwrap();
+        assert_eq!(finished.reason, FinishReason::Length);
+        assert_eq!(
+            large.finished.recv().unwrap().reason,
+            FinishReason::Cancelled
+        );
+        assert_eq!(handle.queue().busy(), 1, "the first request still runs");
+        drop(busy);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! `mrun rm <model> [--yes]` (FR-003): deletes the model's directory in mrun's store and its
-//! manifest (022: one manifest owns one directory). The Hugging Face cache is never touched.
+//! `mrun rm <model> [--yes]`: deletes the model's directory in mrun's store and its
+//! manifest (one manifest owns one directory). The Hugging Face cache is never touched.
 //! Removing the model the running server serves needs a confirmation of its own.
 
 use crate::cli::server;
@@ -15,6 +15,9 @@ pub struct RmArgs {
     /// Remove without asking.
     #[arg(long, short)]
     pub yes: bool,
+    /// Port of the server that may be serving the model.
+    #[arg(long, env = "MRUN_PORT", default_value_t = server::default_port())]
+    pub port: u16,
 }
 
 /// Deletes the manifest's model directory and the manifest; returns the bytes freed.
@@ -59,7 +62,7 @@ pub fn remove(paths: &Paths, manifest: &Manifest) -> Result<u64, CliError> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
         _ => {}
     }
-    // The alias's DFlash drafter (030) goes with the model.
+    // The alias's DFlash drafter goes with the model.
     let drafted = crate::hub::aliases::pinned(&manifest.repo, &manifest.revision)
         .and_then(|alias| alias.drafter.as_ref())
         .map(|drafter| crate::hub::drafter::dir(paths, drafter))
@@ -95,7 +98,7 @@ pub fn run(args: RmArgs) -> u8 {
     let ctx = Ctx::from_env();
     super::exit((|| {
         let manifest = hub::find_manifest(&ctx.paths, &args.model)?;
-        let port = server::default_port();
+        let port = args.port;
         if served(port, &manifest) {
             eprintln!(
                 "warning: the server on port {port} serves '{}'; it keeps running but cannot load it again",

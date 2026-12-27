@@ -1,21 +1,20 @@
 name: Hardware report
-description: Share mrun results from a Mac other than the M4 Pro 48 GB it is qualified on (D060).
+description: Share mrun results from a Mac or an NVIDIA GPU.
 title: "Hardware report: <chip>, <memory> GB"
 labels: ["hardware-report"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thank you. mrun is qualified on one Mac (M4 Pro, 48 GB); results from M1, M2, M3, M5
-        and 16–24 GB Macs are listed on the benchmarks page with your name. They never block a
-        release. See [CONTRIBUTING.md](../blob/main/CONTRIBUTING.md#hardware-reports).
+        Thank you. mrun is tested on a Mac with M4 Pro and 48 GB and on an NVIDIA L40S. Results from any
+        other chip or GPU help. See [CONTRIBUTING.md](../blob/main/CONTRIBUTING.md#hardware-reports).
   - type: textarea
     id: doctor
     attributes:
       label: mrun doctor --report
       description: |
-        Paste the whole output of `mrun doctor --report`. It names the chip, memory, macOS,
-        numerics, pulled models and calibration; it contains no prompts and shows your home
+        Paste the whole output of `mrun doctor --report`. It names the hardware, system and
+        pulled models; it contains no prompts and shows your home
         directory as `~`.
       placeholder: "### mrun hardware report ..."
     validations:
@@ -34,7 +33,7 @@ body:
       label: mrun bench result (optional)
       description: |
         Attach `result.json` (and `report.md`) written by `mrun bench`, or paste them here.
-        Say whether the Mac was otherwise idle.
+        Say whether the computer was otherwise idle.
       render: json
     validations:
       required: false

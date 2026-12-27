@@ -1,8 +1,8 @@
-//! State primitives are exact (SC-008, US5): after detach/attach, and after checkpoint restore
+//! State primitives are exact: after detach/attach, and after checkpoint restore
 //! (hybrids) or a cut (attention-only) followed by a re-prefill with the same chunk split, the
 //! next-token log-probabilities are bit-identical to the uninterrupted run; and a move never
-//! holds more than one layer beyond what it moves (R13), with no copy at all of the live prefix
-//! when the capacity stays (FR-030).
+//! holds more than one layer beyond what it moves, with no copy at all of the live prefix
+//! when the capacity stays.
 //!
 //! The tiny fixtures run always (CPU and Metal); the real models (`MRUN_TEST_MODELS`) are
 //! `#[ignore]`.
@@ -38,7 +38,7 @@ fn next(engine: &mut NuvecEngine, last: u32) -> Vec<f32> {
     logprobs(engine, &step)
 }
 
-/// The SC-008 checks on `engine` over `tokens` (prefilled with chunk ends `ends`), cut at `at`
+/// The exactness checks on `engine` over `tokens` (prefilled with chunk ends `ends`), cut at `at`
 /// (one of the ends).
 fn assert_exact(engine: &mut NuvecEngine, tokens: &[u32], ends: &[u32], at: u32, what: &str) {
     let (last, body) = tokens.split_last().unwrap();
@@ -128,7 +128,7 @@ fn peak_during<T>(op: impl FnOnce() -> T) -> (T, u64) {
     (out, memory::peak().saturating_sub(start))
 }
 
-/// Peak memory of moves (R13, FR-030) on `engine` with `n` prompt tokens: a detach that shrinks
+/// Peak memory of moves on `engine` with `n` prompt tokens: a detach that shrinks
 /// the live state holds at most the segment plus one layer, one that keeps the capacity holds
 /// only the segment (the live prefix is not copied), and an attach at most one layer.
 fn assert_moves_hold_one_layer(engine: &mut NuvecEngine, n: u32, slack: u64, what: &str) {
@@ -154,7 +154,7 @@ fn assert_moves_hold_one_layer(engine: &mut NuvecEngine, n: u32, slack: u64, wha
         "{what}: attach peaked {peak} above the start, one layer is {layer}"
     );
 
-    // Capacity at the limit, at most align(at): the detach keeps the live buffers (FR-030).
+    // Capacity at the limit, at most align(at): the detach keeps the live buffers.
     engine.reset();
     engine.set_limit(n).unwrap();
     common::prefill_plan(engine, &tokens, None);
@@ -172,7 +172,7 @@ fn assert_moves_hold_one_layer(engine: &mut NuvecEngine, n: u32, slack: u64, wha
 
 #[test]
 fn tiny_moves_hold_at_most_one_extra_layer() {
-    if !tensor::metal_available() {
+    if !tensor::gpu_available() {
         return;
     }
     let _serial = serial();

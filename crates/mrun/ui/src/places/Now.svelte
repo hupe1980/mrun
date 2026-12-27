@@ -1,8 +1,8 @@
 <script lang="ts">
-  // Now: what mrun is doing, at a glance (US1). The headline is a sentence; the budget is one
+  // Now: what mrun is doing, at a glance. The headline is a sentence; the budget is one
   // bar; running work has real progress; every recent request shows how much of its prompt was
   // reused, and why not.
-  import { ask } from "../lib/ask.svelte";
+  import { here } from "../lib/machine";
   import CompareTurns from "../components/CompareTurns.svelte";
   import BudgetBar from "../components/BudgetBar.svelte";
   import Lane from "../components/Lane.svelte";
@@ -11,6 +11,7 @@
   import { bytes, context, draftedBy, keptWords, percent, perHour, perPass, seconds, spend, stopsIn, stopWord, tokens, uptime } from "../lib/format";
   import { jobs } from "../lib/jobs.svelte";
   import { live } from "../lib/live.svelte";
+  import { stopPod } from "../lib/pod";
   import { host } from "../lib/api";
   import { COLORS, hostRing, owner, placeWords, ring, type RingMac } from "../lib/pool";
   import { onDestroy } from "svelte";
@@ -24,24 +25,23 @@
   const speculated = $derived(s?.speculation && s.speculation.mode !== "off" && s.speculation.passes > 0 ? s.speculation : null);
   const elapsed = (us: number | null) => us == null ? "Unavailable" : us > 0 && us < 1000 ? `${us} µs` : `${Math.floor(us / 1000)} ms`;
   const recent = $derived((s?.finished ?? []).slice().reverse().slice(0, 12));
-  // A share means something only with some history (019 FR-006).
+  // A share means something only with some history.
   const lifetime = $derived(
     s?.cache && s.cache.prompt_tokens_total > 0 && (s.finished?.length ?? 0) >= 3
       ? { cached: s.cache.cached_tokens_total, total: s.cache.prompt_tokens_total }
       : null,
   );
-  // The rented GPU (024 US2): what it costs, and when it stops by itself.
+  // The rented GPU: what it costs, and when it stops by itself.
   const pod = $derived(s?.pod ?? null);
   const stopping = $derived(jobs.running("cloud-down", ""));
   const starting = $derived(pod ? undefined : jobs.active("cloud-up"));
   const autoStop = $derived(pod ? stopsIn(pod.idle_s, pod.idle_stop_s) : null);
-  async function stopPod() {
-    if (!(await ask("Stop the pod?", "Stop Pod", { detail: "Billing ends; the model loads again next time.", destructive: true }))) return;
-    const job = await jobs.run("cloud-down", "", true);
-    if (job.state === "failed") onAction("notify", job.error ?? "The pod did not stop.");
+  async function stop() {
+    const error = await stopPod();
+    if (error) onAction("notify", error);
   }
 
-  // The pool (026): the ring compactly, what it serves and, on a member, its place in the queue.
+  // The pool: the ring compactly, what it serves and, on a member, its place in the queue.
   const pool = $derived(s?.pool ?? null);
   const poolHost = $derived(pool?.role === "host" && pool.members.length ? pool : null);
   const poolMember = $derived(pool?.role === "member" ? pool : null);
@@ -86,7 +86,7 @@
       case "loading":
         return { title: `Loading ${s?.model?.id ?? "the model"}`, sub: "Reading the weights into memory. This takes a moment the first time." };
       case "failed":
-        return { title: "The model could not be loaded", sub: "See the log for the reason, or pick a model that fits this Mac." };
+        return { title: "The model could not be loaded", sub: `See the log for the reason, or pick a model that fits ${here}.` };
       default:
         return {
           title: `${s?.model?.id ?? "The model"} is ${srv === "ready" ? "ready" : "working"}`,
@@ -140,7 +140,7 @@
           {/if}
         </div>
       </div>
-      <button class="btn" disabled={stopping} onclick={stopPod}><Symbol name="stop" size={10} /> {stopping ? "Stopping…" : "Stop Pod"}</button>
+      <button class="btn" disabled={stopping} onclick={stop}><Symbol name="stop" size={10} /> {stopping ? "Stopping…" : "Stop Pod"}</button>
     </section>
   {:else if starting}
     <section class="card pod" aria-label="Starting a rented GPU">

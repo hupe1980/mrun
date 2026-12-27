@@ -1,4 +1,4 @@
-//! Machine state for a run (005 FR-006, FR-012, D038), read from macOS command-line tools:
+//! Machine state for a run, read from macOS command-line tools:
 //! `sysctl`, `sw_vers`, `pmset` (power source, Low Power Mode) and `vm_stat`.
 //!
 //! The thermal state is `NSProcessInfo.processInfo.thermalState`, read through the Objective-C

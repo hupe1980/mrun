@@ -1,4 +1,4 @@
-//! The three suites (005 FR-001) and what they share: the HTTP client, cache resets and the
+//! The three suites and what they share: the HTTP client, cache resets and the
 //! random source for nonces and cancellation points.
 
 pub mod agent;
@@ -7,7 +7,7 @@ pub mod synthetic;
 
 use crate::api::model::ApiKind;
 use crate::bench::canary::{self, Canary};
-use crate::bench::result::{Cell, CellStatus, Failure, Reset};
+use crate::bench::result::{Cell, CellStatus, Failure, Replies, Reset};
 use crate::bench::systems::System;
 use std::collections::HashMap;
 
@@ -20,6 +20,8 @@ pub struct Ctx {
     pub rng: Rng,
     /// The run's truncation canary line.
     pub canary: String,
+    /// Whose replies the agent suite's history holds.
+    pub replies: Replies,
     calibrations: HashMap<(String, &'static str), Canary>,
 }
 
@@ -31,6 +33,7 @@ impl Ctx {
             interactive,
             resets: Vec::new(),
             canary: canary::line(&mut rng),
+            replies: Replies::default(),
             rng,
             calibrations: HashMap::new(),
         }

@@ -1,4 +1,4 @@
-//! Tools in mrun's own chats (028): the MCP servers of `~/.mrun/mcp.json`, started on first use
+//! Tools in mrun's own chats: the MCP servers of `~/.mrun/mcp.json`, started on first use
 //! and kept for the process (the window or `mrun run`), each local one in a procage cage. The
 //! server (`mrun serve`) never runs tools; mrun's own tools are `mrun mcp serve`.
 
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 /// The model sees `<server>__<tool>`.
-pub const SEPARATOR: &str = "__";
+const SEPARATOR: &str = "__";
 
 /// A started server: its tools (listed without waiting for a running call) and its client.
 #[derive(Debug)]
@@ -81,7 +81,7 @@ impl Registry {
     /// that stopped it (servers start in parallel).
     pub async fn list(&self, start: bool) -> Value {
         let (servers, errors) = config::load(&self.home);
-        let views = futures_util::future::join_all(servers.iter().map(|s| async move {
+        let mut views = futures_util::future::join_all(servers.iter().map(|s| async move {
             let mut view = s.public();
             let running = self.running.lock().await.get(&s.name).cloned();
             let client = match (running, start) {
@@ -109,6 +109,20 @@ impl Registry {
             view
         }))
         .await;
+        // Server `a` with tool `b__c` and server `a__b` with tool `c` share a name: the first keeps
+        // it, so a call never reaches another server than its card says.
+        let mut taken = std::collections::HashSet::new();
+        for tool in views
+            .iter_mut()
+            .filter_map(|v| v.get_mut("tools")?.as_array_mut())
+            .flatten()
+        {
+            if let Some(name) = tool["qualified"].as_str()
+                && !taken.insert(name.to_string())
+            {
+                tool["qualified"] = Value::Null;
+            }
+        }
         json!({
             "path": config::path(&self.home),
             "servers": views,
@@ -134,9 +148,4 @@ impl Registry {
 pub fn qualified(server: &str, tool: &str) -> Option<String> {
     let name = format!("{server}{SEPARATOR}{tool}");
     (name.len() <= 64).then_some(name)
-}
-
-/// The server and tool of a qualified name.
-pub fn split(name: &str) -> Option<(&str, &str)> {
-    name.split_once(SEPARATOR)
 }

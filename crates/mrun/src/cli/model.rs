@@ -27,10 +27,10 @@ pub struct OpenModel {
     /// Sampling defaults from `generation_config.json` (greedy without one).
     pub defaults: Sampling,
     /// Weight bytes the engine will load (the manifest's figure, else the `*.safetensors`
-    /// sizes) and the fields the budget reads, for the pre-load check (D062).
+    /// sizes) and the fields the budget reads, for the pre-load check.
     pub weights: u64,
     pub info: ModelInfo,
-    /// The alias pinned to this model's repo and commit (its drafter, 030).
+    /// The alias pinned to this model's repo and commit (its drafter).
     pub alias: Option<&'static hub::aliases::Alias>,
 }
 
@@ -46,7 +46,7 @@ impl OpenModel {
     }
 }
 
-/// Budget overrides from `--budget-gib` (bytes; D048: it lowers the budget only) or `--context`
+/// Budget overrides from `--budget-gib` (bytes; it only lowers the budget) or `--context`
 /// (tokens; 027: the budget those need).
 pub fn overrides(budget: Option<u64>, context: Option<u32>) -> Overrides {
     Overrides { budget, context }
@@ -119,7 +119,7 @@ fn open_with(name: &str, stage: bool) -> Result<OpenModel, CliError> {
     let tokenizer =
         Tokenizer::from_file(&dir.join("tokenizer.json")).map_err(|e| model_error(name, e))?;
     let template = ChatTemplate::from_model_dir(&dir).map_err(|e| model_error(name, e))?;
-    // FR-032: the template must render the family's tool-call syntax with added-token markers.
+    // The template must render the family's tool-call syntax with added-token markers.
     let syntax = ChatSyntax::get(family.family.syntax);
     registry::check_loaded(syntax, &template, &tokenizer).map_err(|error| {
         CliError::new(
@@ -193,7 +193,7 @@ fn safetensors_bytes(dir: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// D062: `serve`, `run` and `launch` refuse (E041) before loading weights when other processes
+/// `serve`, `run` and `launch` refuse (E041) before loading weights when other processes
 /// hold the memory the model needs for the default floor of context.
 pub fn preflight(model: &OpenModel, context: Option<u32>) -> Result<(), CliError> {
     let Some(device) = hub::device_memory() else {
@@ -205,7 +205,7 @@ pub fn preflight(model: &OpenModel, context: Option<u32>) -> Result<(), CliError
     hub::check_available(device, &model.name, model.weights, &model.info)
 }
 
-/// Whether to load the vision tower (009) for `--vision` `choice`: `on` and `off` as said;
+/// Whether to load the vision tower for `--vision` `choice`: `on` and `off` as said;
 /// `auto` loads it unless it alone pushes the context below 64K tokens (or below `context`).
 pub fn vision(
     model: &OpenModel,
@@ -233,7 +233,7 @@ pub fn vision(
     }
 }
 
-/// The DFlash drafter to load for `--speculation` `choice` (030): `auto` takes the alias's
+/// The DFlash drafter to load for `--speculation` `choice`: `auto` takes the alias's
 /// pulled drafter when it fits the target and the model still leaves 64K tokens (or `context`)
 /// with it, and says why when it does not; `dflash` requires it (E043); `lookup` and `off` load
 /// none.
@@ -325,7 +325,7 @@ fn fits_target(dir: &std::path::Path, info: &ModelInfo) -> Result<(), String> {
     Ok(())
 }
 
-/// Bytes of `model`'s vision tower (009), 0 without one.
+/// Bytes of `model`'s vision tower, 0 without one.
 pub(super) fn tower_bytes(model: &OpenModel) -> u64 {
     #[cfg(feature = "engine")]
     return mrun_engine::load::weights_bytes_of(
@@ -360,7 +360,7 @@ fn check_context(
         )
         .hint("choose --context within the model's range, or omit it for automatic sizing"));
     }
-    // A shorter context cannot bypass the startup memory floor (D062).
+    // A shorter context cannot bypass the startup memory floor.
     hub::check_available(device, name, weights, info)?;
     let needed = hub::budget_needed(context, weights, info);
     let Ok(plan) = budget::plan(device, Overrides::default()) else {
@@ -442,6 +442,11 @@ pub fn engine_factory(
     };
     move || {
         use mrun_engine::NuvecLoadError;
+        if let Some(Err(_)) = mrun_engine::tensor::cuda() {
+            eprintln!(
+                "note: no usable NVIDIA GPU: {name} runs on the CPU, which is slow; 'mrun doctor' says why"
+            );
+        }
         mrun_engine::NuvecEngine::load(&dir, options).map_err(|error| {
             let code = match &error {
                 NuvecLoadError::Model(LoadError::UnsupportedArchitecture { .. }) => {
@@ -485,7 +490,7 @@ mod tests {
             physical: 48 * GIB,
             recommended_working_set: 37 * GIB,
             available: None,
-            estimated: false,
+            source: mrun_engine::budget::MemorySource::Metal,
         };
         // 18 GiB of weights, 20 KiB per token (qwen3.6's shape), 262,144 positions.
         let info = hub::model_info("qwen3_5_moe", 20 * 1024, 64 << 20, 262_144);

@@ -1,8 +1,8 @@
-// Files in the chat (020 US1): whole text, never RAG, so the exact cache reuses them on every
+// Files in the chat: whole text, never RAG, so the exact cache reuses them on every
 // follow-up. A file becomes a fenced block headed by its name, ahead of the typed text
-// (research R1); refusals say why before anything is sent (research R3).
+//; refusals say why before anything is sent.
 
-import type { Attachment, Message } from "./types";
+import type { Attachment, Message, Picture, ToolCall } from "./types";
 
 export const MAX_BYTES = 2 * 1024 * 1024;
 
@@ -16,14 +16,14 @@ const languages: Record<string, string> = {
   css: "css", scss: "scss", svelte: "svelte", vue: "vue", xml: "xml", diff: "diff", patch: "diff",
 };
 
-/** Image types the server reads (009 FR-001) and the most bytes one may have. */
+/** Image types the server reads and the most bytes one may have. */
 export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const TOKEN_PX = 32;
 const MIN_TOKENS = 64;
 const MAX_TOKENS = 2560;
 
-/** The server's `resize_v1` grid (009 FR-002): tokens of a `width` × `height` image. */
+/** The server's `resize_v1` grid: tokens of a `width` × `height` image. */
 export function imageTokens(width: number, height: number): number {
   const f = TOKEN_PX;
   const round = (v: number) => Math.max(f, Math.round(v / f) * f);
@@ -109,13 +109,41 @@ export function content(message: Pick<Message, "text" | "attachments">): string 
   return [...files, message.text].filter(Boolean).join("\n\n");
 }
 
-/** A user message's content for the Messages API: its images first, then its text (009). */
+/** The most base64 of tools' images one chat keeps (12 MB of images): with a full draft, a request
+ *  stays under the server's 64 MiB. */
+export const MAX_TOOL_IMAGES = 16 * 1024 * 1024;
+
+/** Puts a call's answer on it; an image past what the chat may hold becomes a note, once and for
+ *  good, so the conversation the model read never changes. */
+export function keepResult(messages: Message[], call: ToolCall, text: string, images: Picture[] = []): void {
+  call.images = undefined;
+  let held = messages.flatMap((m) => m.tools ?? []).flatMap((c) => c.images ?? []).reduce((n, i) => n + i.data.length, 0);
+  const kept = images.filter((i) => held + i.data.length <= MAX_TOOL_IMAGES && (held += i.data.length));
+  const left = images.length - kept.length;
+  call.result = left ? [text, `[${counted(left)} not kept: this chat holds 12 MB of tool images]`].filter(Boolean).join("\n") : text;
+  if (kept.length) call.images = kept;
+}
+
+const counted = (n: number) => `${n} ${n === 1 ? "image" : "images"}`;
+
+/** A result's content for the Messages API: its text, then its images, or a note in their place
+ *  when the model reads none. */
+export function resultContent(call: ToolCall, vision: boolean): string | Record<string, unknown>[] {
+  const text = call.result ?? "The call did not run.";
+  if (!call.images?.length) return text;
+  if (!vision) return [text, `[${counted(call.images.length)} not sent: the model reads no images]`].filter(Boolean).join("\n");
+  return [...(text ? [{ type: "text", text }] : []), ...call.images.map(imageBlock)];
+}
+
+const imageBlock = (i: Picture) => ({ type: "image", source: { type: "base64", media_type: i.media, data: i.data } });
+
+/** A user message's content for the Messages API: its images first, then its text. */
 export function blocks(message: Pick<Message, "text" | "attachments">): string | Record<string, unknown>[] {
   const images = (message.attachments ?? []).filter((a) => a.image);
   if (!images.length) return content(message);
   const text = content(message);
   return [
-    ...images.map((a) => ({ type: "image", source: { type: "base64", media_type: a.image!.media, data: a.image!.data } })),
+    ...images.map((a) => imageBlock(a.image!)),
     ...(text ? [{ type: "text", text }] : []),
   ];
 }

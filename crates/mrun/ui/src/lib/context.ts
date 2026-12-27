@@ -1,4 +1,4 @@
-// Context length per model (027): what a context costs, as `mrun ls --context` computes it, and
+// Context length per model: what a context costs, as `mrun ls --context` computes it, and
 // the action target that serves it (`model|tokens`, `serve --context`).
 import type { ModelEntry } from "./types";
 

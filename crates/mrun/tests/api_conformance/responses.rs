@@ -228,7 +228,7 @@ async fn resp_function_call_item_done_parsable_by_codex() {
     assert_eq!(input_tokens(&reply), string_tokens);
     assert!(reply.header("x-mrun-warning").is_none());
 
-    // resp_function_call_output_image_placeholder (FR-020).
+    // resp_function_call_output_image_placeholder.
     let reply = post(
         &server,
         &history(json!([{"type": "input_text", "text": "screenshot:"},
@@ -320,7 +320,7 @@ async fn resp_encrypted_content_roundtrip_restores_think() {
         );
         json!({"input": input, "tools": shell_tool()})
     };
-    // Fresh servers: on the first one the recorded reply would be spliced in (D051) and bring
+    // Fresh servers: on the first one the recorded reply would be spliced in and bring
     // its reasoning back whatever the request carries.
     let fresh = || common::start(&["x"]);
     let with = input_tokens(&post(&fresh().await, &next(Some(replayed))).await);
@@ -505,17 +505,51 @@ async fn resp_web_search_tool_dropped_logged() {
 }
 
 #[tokio::test]
-async fn resp_custom_tool_rejected() {
-    let server = common::start(&[]).await;
+async fn resp_custom_tool_carries_free_text() {
+    // Codex's `apply_patch`: declared, called and answered as `custom`.
+    let call = "<tool_call>\n{\"name\": \"apply_patch\", \"arguments\": {\"input\": \"*** Begin\\n\\\"x\\\"\"}}\n</tool_call>";
+    let server = common::start(&[call, call, "Done."]).await;
     let mut body = user("patch");
-    body["tools"] = json!([{"type": "custom", "name": "apply_patch",
-        "description": "freeform", "format": {"type": "grammar"}}]);
+    body["tools"] = json!([{"type": "custom", "name": "apply_patch", "description": "freeform",
+        "format": {"type": "grammar", "syntax": "lark", "definition": "start: /x/"}}]);
+    body["tool_choice"] = json!({"type": "custom", "name": "apply_patch"});
     let reply = post(&server, &body).await;
-    assert_eq!(reply.status, 400);
-    let error = &reply.json()["error"];
-    assert_eq!(error["type"], "invalid_request_error");
-    assert_eq!(error["param"], "tools[0].type");
-    assert!(error["message"].as_str().unwrap().contains("custom"));
+    assert_eq!(reply.status, 200, "{}", reply.text);
+    let item = reply.json()["output"][0].clone();
+    assert_eq!(item["type"], "custom_tool_call", "{item}");
+    assert_eq!(item["name"], "apply_patch");
+    assert_eq!(item["input"], "*** Begin\n\"x\"");
+
+    body["stream"] = json!(true);
+    let text = post(&server, &body).await.text;
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let of = |kind: &str| {
+        events
+            .iter()
+            .filter(|e| e["type"] == kind)
+            .collect::<Vec<_>>()
+    };
+    assert!(of("response.function_call_arguments.delta").is_empty());
+    assert_eq!(
+        of("response.custom_tool_call_input.delta")[0]["delta"],
+        item["input"]
+    );
+    assert_eq!(
+        of("response.custom_tool_call_input.done")[0]["input"],
+        item["input"]
+    );
+
+    body["stream"] = json!(false);
+    body["tool_choice"] = json!("auto");
+    body["input"] = json!([{"role": "user", "content": "patch"}, item,
+        {"type": "custom_tool_call_output", "call_id": item["call_id"], "output": "ok"}]);
+    let reply = post(&server, &body).await;
+    assert_eq!(reply.status, 200, "{}", reply.text);
+    assert_eq!(reply.json()["output"][0]["content"][0]["text"], "Done.");
 }
 
 #[tokio::test]
@@ -554,7 +588,7 @@ async fn resp_no_limit_defaults_to_remaining_capacity() {
 
 #[tokio::test]
 async fn resp_no_limit_is_capped_at_32k() {
-    // D033: a Responses request without a limit gets min(remaining capacity, 32,768).
+    // A Responses request without a limit gets min(remaining capacity, 32,768).
     let server = common::start_with(
         &["ok"],
         Setup {
@@ -622,7 +656,7 @@ async fn resp_queued_over_idle_timeout_client_survives() {
 
 #[tokio::test]
 async fn resp_codex_fields_tolerated() {
-    // FR-042: the fields Codex sends change nothing.
+    // The fields Codex sends change nothing.
     let server = common::start(&["plain", "plain"]).await;
     let plain = post(&server, &user("hi")).await;
     assert_eq!(plain.status, 200, "{}", plain.text);

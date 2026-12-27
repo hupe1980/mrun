@@ -1,4 +1,4 @@
-//! A pool carries on (026 US4, T024): two Macs as two servers on loopback homes serve a tiny
+//! A pool carries on: two Macs as two servers on loopback homes serve a tiny
 //! real model across the ring (on the CPU). When the member leaves, the host serves the model
 //! again on its own, with the same tokens; when the member is lost and comes back, Rejoin needs
 //! no code and Re-plan serves on both Macs again, with the same tokens.
@@ -281,6 +281,18 @@ async fn the_pool_serves_again_when_a_mac_leaves_or_comes_back() {
         both,
         "the same tokens on two Macs again"
     );
+
+    // Anna leaves while the pool loads its model on both: it is not left on a broken ring.
+    let leave = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        anna.post("/mrun/pool/leave", json!({})).await
+    };
+    let (_, (status, _)) = tokio::join!(ben.post("/mrun/pool/replan", json!({})), leave);
+    assert_eq!(status, 200);
+    ben.serving_on(1).await;
+    assert_eq!(ben.reply(&model).await, both);
+    let health = anna.get("/health").await;
+    assert_eq!(health["status"], "error", "it has no model again: {health}");
 
     // A Mac the pool does not know cannot rejoin.
     let stranger_home = tempfile::tempdir().unwrap();

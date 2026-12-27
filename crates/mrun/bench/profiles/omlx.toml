@@ -1,17 +1,34 @@
-# oMLX, defaults (paged in-memory and SSD prompt cache).
-# Verified 2026-10-17 on the M4 Pro (T022): oMLX 0.7.0 (GitHub release wheel; not on PyPI) serves
-# Chat, Messages and Responses on port 8000. MTP needs MTP tensors (absent from
-# mlx-community/Qwen3.6-35B-A3B-4bit) and DFlash a separate draft checkpoint: speculation none.
+# oMLX with both cache tiers (memory and SSD) and its DFlash drafting.
+# Checked 2026-12-27 against the docs and source of 0.8.9; not run on that release (the last run was
+# 0.7.0, 2026-10-17):
+# https://github.com/jundot/omlx/blob/v0.8.9/README.md
+# https://github.com/jundot/omlx/blob/v0.8.9/omlx/cli.py
+# https://github.com/jundot/omlx/blob/v0.8.9/omlx/model_settings.py
+# - Drafting is a model setting (admin panel, or ~/.omlx/model_settings.json) and off by default.
+#   `dflash_enabled` covers this model and needs `dflash_draft_model`. `mtp_enabled` excludes it and
+#   needs MTP tensors, which mlx-community/Qwen3.6-35B-A3B-4bit lacks. The source loads DFlash and
+#   DFlash2 drafters; the docs name none for this model and do not say which is faster.
+# - The memory tier is off by default. The README sets it to `20%`, which the source of 0.8.9
+#   refuses: give a size.
+# - INT8 prefill, Neural Engine prefill, SpecPrefill and KV compression are off by default. Leave
+#   them off: they change the numbers.
+# - Only Chat Completions reads `ignore_eos`; replies over the other APIs may end early (counted).
+# - The Homebrew and source builds have the fast native kernels only when built with Xcode; the
+#   release's DMG ships them.
 name = "omlx"
-release = "0.7.0"
+release = "0.8.9"
 url = "http://127.0.0.1:8000"
 apis = ["chat", "messages", "responses"]
-health = "/v1/models"
-ignore_eos = "none"
-flags = ["--port 8000", "--paged-ssd-cache-dir <dir>"]
-speculation = "none"
-lanes = 1
-start = "omlx serve --model-dir <dir holding Qwen3.6-35B-A3B-4bit> --port 8000 --paged-ssd-cache-dir <dir> (context length {context}; best exact configuration: paged and SSD prompt cache on, bf16 KV, TurboQuant KV off; MTP/DFlash2 where the model has a drafter)"
+health = "/health"
+version_path = "/api/status"
+version_pointer = "/version"
+ignore_eos = "body"
+flags = ["--port 8000", "--paged-ssd-cache-dir <dir>", "--hot-cache-max-size 8GB", "dflash_enabled=true", "dflash_draft_model=incoai/Qwen3.6-35B-A3B-DFlash2"]
+# Lossless: drafts are verified by the target model.
+speculation = "dflash"
+# Its default number of concurrent requests.
+lanes = 8
+start = "omlx serve --model-dir <dir holding Qwen3.6-35B-A3B-4bit> --port 8000 --paged-ssd-cache-dir <dir> --hot-cache-max-size 8GB, with the model settings dflash_enabled and dflash_draft_model incoai/Qwen3.6-35B-A3B-DFlash2 (context length {context}; best exact configuration: memory and SSD prompt cache on, KV compression off, its DFlash speculation on)"
 manual_reset = "Restart oMLX and clear its SSD cache directory"
 
 [model]

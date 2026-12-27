@@ -1,9 +1,9 @@
-//! `mrun agent`: the process in a RunPod pod (013, D064). It supervises vLLM on the pod's
-//! loopback, requires the per-pod bearer token on every route but `/health` (FR-008), forwards
-//! the three APIs, `count_tokens` and `/v1/models` with keepalives and abort on disconnect
-//! (FR-009), reports its phase on `/mrun/status`, and stops its own pod when idle or past the
-//! maximum runtime (FR-010). vLLM's full output and the agent's own lines go to a log file that
-//! `GET /mrun/logs` serves by offset or follows (FR-015).
+//! `mrun agent`: the process in a RunPod pod. It supervises vLLM on the pod's
+//! loopback, requires the per-pod bearer token on every route but `/health`, forwards
+//! the three APIs, `count_tokens` and `/v1/models` with keepalives and abort on disconnect,
+//! reports its phase on `/mrun/status`, and stops its own pod when idle or past the
+//! maximum runtime. vLLM's full output and the agent's own lines go to a log file that
+//! `GET /mrun/logs` serves by offset or follows.
 //!
 //! It listens on all interfaces because RunPod's proxy reaches it from outside the container;
 //! the token check is the boundary. vLLM itself listens on 127.0.0.1 with a key only the agent
@@ -38,7 +38,7 @@ pub const VLLM_PORT: u16 = 8001;
 /// How long vLLM may take to answer `/v1/models` after start (download plus load).
 pub const LOAD_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 /// Sequences vLLM runs at once by default: one developer's agent with its parallel subagents
-/// (D045 lanes are 2–4), well under a hybrid model's Mamba cache blocks.
+/// (lanes are 2–4), well under a hybrid model's Mamba cache blocks.
 pub const DEFAULT_MAX_NUM_SEQS: u32 = 16;
 /// Restarts of a vLLM that exits after it served (a crash hours in should not end the session).
 pub const MAX_RESTARTS: u32 = 1;
@@ -59,7 +59,7 @@ pub struct AgentArgs {
     #[arg(long, env = "MRUN_MAX_MODEL_LEN", default_value_t = 65_536)]
     pub max_model_len: u32,
     /// Most sequences vLLM runs at once (`--max-num-seqs`). vLLM's default (1024) exceeds the
-    /// Mamba cache blocks of hybrid models on one GPU and fails CUDA graph capture (research R14).
+    /// Mamba cache blocks of hybrid models on one GPU and fails CUDA graph capture.
     #[arg(long, env = "MRUN_MAX_NUM_SEQS", default_value_t = DEFAULT_MAX_NUM_SEQS)]
     pub max_num_seqs: u32,
     /// vLLM tool-call parser.
@@ -84,6 +84,11 @@ pub struct AgentArgs {
     #[arg(long, env = "MRUN_FAILED_STOP", default_value = "5m",
         value_parser = remote::parse_duration)]
     pub failed_stop: Duration,
+    /// Give up on a load that makes no progress for this long (no new weights on disk, nothing new
+    /// in vLLM's log): the host is stuck.
+    #[arg(long, env = "MRUN_LOAD_STALL", default_value = "10m",
+        value_parser = remote::parse_duration)]
+    pub load_stall: Duration,
     /// The pod's price, for the spend estimate in status.
     #[arg(long, env = "MRUN_COST_PER_HR", default_value_t = 0.0)]
     pub cost_per_hr: f64,
@@ -129,6 +134,8 @@ pub struct AgentConfig {
     /// How often the cost timers are checked.
     pub tick: Duration,
     pub load_timeout: Duration,
+    /// Longest load without any progress.
+    pub load_stall: Duration,
     /// The log file (`None`: no file, `/mrun/logs` is empty).
     pub log_path: Option<PathBuf>,
     /// Size at which the log file rotates.
@@ -170,6 +177,7 @@ impl AgentConfig {
             stopper: Stopper::from_env(),
             tick: Duration::from_secs(5),
             load_timeout: LOAD_TIMEOUT,
+            load_stall: args.load_stall,
             log_path: Some(args.log_file),
             log_max_bytes: logfile::MAX_BYTES,
         })
@@ -260,6 +268,10 @@ pub struct Shared {
     pub started: Instant,
     pub requests_total: AtomicU64,
     pub weights_bytes: AtomicU64,
+    /// Counts signs of progress while the model loads.
+    progress: AtomicU64,
+    /// The load was given up because it made no progress.
+    stalled: AtomicBool,
     max_model_len: AtomicU32,
     backend_version: Mutex<Option<String>>,
     /// The stub's counters (stub backend only).
@@ -301,6 +313,8 @@ impl Shared {
             started: now,
             requests_total: AtomicU64::new(0),
             weights_bytes: AtomicU64::new(0),
+            progress: AtomicU64::new(0),
+            stalled: AtomicBool::new(false),
             backend_version: Mutex::new(None),
             stub: Mutex::new(None),
             was_ready: AtomicBool::new(false),
@@ -356,9 +370,6 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner) = Instant::now();
     }
 
-    /// Idle time since the model became ready (or failed) or the last request ended; `None`
-    /// while a request runs or the model is still starting or loading (the maximum runtime
-    /// bounds those).
     /// How long ago the agent failed for good, if it did.
     pub fn failed_for(&self, now: Instant) -> Option<Duration> {
         self.failed_at
@@ -381,6 +392,9 @@ impl Shared {
         })
     }
 
+    /// Idle time since the model became ready (or failed) or the last request ended; `None`
+    /// while a request runs or the model is still starting or loading (the maximum runtime
+    /// bounds those).
     pub fn idle_for(&self, now: Instant) -> Option<Duration> {
         if self.activity.active.load(Ordering::SeqCst) > 0
             || matches!(self.phase(), Phase::Starting | Phase::Loading)
@@ -430,6 +444,9 @@ impl Shared {
             "model": self.config.model,
             "max_model_len": self.max_model_len.load(Ordering::Relaxed),
             "weights_bytes": self.weights_bytes.load(Ordering::Relaxed),
+            "progress": self.progress.load(Ordering::Relaxed),
+            "load_stall_s": self.config.load_stall.as_secs(),
+            "stalled": self.stalled.load(Ordering::Relaxed),
             "log_tail": match &phase { Phase::Failed(tail) => json!(tail), _ => Value::Null },
             "error": self.failure(),
             "uptime_s": uptime,
@@ -670,10 +687,12 @@ enum Ended {
     },
 }
 
-/// Polls vLLM every 2 s until it serves, fails or times out; then watches for its exit.
+/// Polls vLLM every 2 s until it serves, fails, stalls or times out; then watches for its exit.
 async fn supervise(shared: Arc<Shared>, child: vllm::Supervised) -> Ended {
     let start = Instant::now();
     let home = vllm::hf_home();
+    let mut signs = (0, 0);
+    let mut moved = start;
     let mut ready_at: Option<Instant> = None;
     loop {
         if let Some(status) = child.exit_status() {
@@ -695,19 +714,35 @@ async fn supervise(shared: Arc<Shared>, child: vllm::Supervised) -> Ended {
             if let Ok(bytes) = tokio::task::spawn_blocking(move || vllm::dir_size(&dir)).await {
                 shared.weights_bytes.store(bytes, Ordering::Relaxed);
             }
+            let now = (
+                shared.weights_bytes.load(Ordering::Relaxed),
+                child.log.news(),
+            );
+            if now != signs {
+                signs = now;
+                moved = Instant::now();
+                shared.progress.fetch_add(1, Ordering::Relaxed);
+            }
+            let stalled = moved.elapsed() >= shared.config.load_stall;
             if probe_ready(&shared).await {
                 ready_at = Some(Instant::now());
-            } else if start.elapsed() >= shared.config.load_timeout {
+            } else if stalled || start.elapsed() >= shared.config.load_timeout {
+                let line = if stalled {
+                    format!(
+                        "vllm made no progress for {}",
+                        remote::human_duration(shared.config.load_stall.as_secs())
+                    )
+                } else {
+                    format!(
+                        "vllm did not serve within {}",
+                        remote::human_duration(shared.config.load_timeout.as_secs())
+                    )
+                };
+                shared.note(&format!("{line}; killing it"));
                 let mut tail = child.log.tail();
-                tail.push(format!(
-                    "vllm did not serve within {} minutes",
-                    shared.config.load_timeout.as_secs() / 60
-                ));
-                shared.note(&format!(
-                    "vllm did not serve within {} minutes; killing it",
-                    shared.config.load_timeout.as_secs() / 60
-                ));
+                tail.push(line);
                 child.kill();
+                shared.stalled.store(stalled, Ordering::Relaxed);
                 shared.set_phase(Phase::Failed(tail));
                 return Ended::Failed;
             }
@@ -731,7 +766,7 @@ fn router(shared: Arc<Shared>) -> Router {
         .with_state(shared)
 }
 
-/// 401 without the pod token on every route but `/health` (013 FR-008); nothing is forwarded
+/// 401 without the pod token on every route but `/health`; nothing is forwarded
 /// and the idle timer is not reset.
 async fn auth(State(shared): State<Arc<Shared>>, request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
@@ -764,7 +799,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
     axum::Json(shared.status_json()).into_response()
 }
 
-/// `GET /mrun/logs?offset=<bytes>[&follow=1]` (FR-015): the log from `offset` (default 0),
+/// `GET /mrun/logs?offset=<bytes>[&follow=1]`: the log from `offset` (default 0),
 /// at most [`logfile::READ_LIMIT`] bytes; `x-mrun-log-start` is where the bytes start (a
 /// rotated-away offset starts at the oldest byte kept), `x-mrun-log-offset` where the next read
 /// continues, `x-mrun-log-end` the log's end. With `follow=1` the response streams whole lines
@@ -975,14 +1010,12 @@ mod tests {
         agent: AgentArgs,
     }
 
-    #[test]
-    fn max_num_seqs_reaches_the_vllm_command_line() {
-        let parse = |extra: &[&str]| {
-            let mut argv = vec!["agent", "--model", "Qwen/Qwen3-Coder-Next-FP8"];
-            argv.extend_from_slice(extra);
-            Cli::try_parse_from(argv).unwrap().agent
-        };
-        let config = |args: AgentArgs| AgentConfig {
+    /// The configuration `mrun agent --model m <extra>` gets, with a stub and no pod.
+    fn test_config(extra: &[&str]) -> AgentConfig {
+        let mut argv = vec!["agent", "--model", "m"];
+        argv.extend_from_slice(extra);
+        let args = Cli::try_parse_from(argv).unwrap().agent;
+        AgentConfig {
             bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             token: "t".repeat(32),
             model: args.model,
@@ -1002,20 +1035,24 @@ mod tests {
             stopper: Stopper::Exit,
             tick: Duration::from_secs(5),
             load_timeout: LOAD_TIMEOUT,
+            load_stall: args.load_stall,
             log_path: None,
             log_max_bytes: logfile::MAX_BYTES,
-        };
+        }
+    }
+
+    #[test]
+    fn max_num_seqs_reaches_the_vllm_command_line() {
         let value = |args: Vec<String>| {
             let i = args.iter().position(|a| a == "--max-num-seqs").unwrap();
             args[i + 1].clone()
         };
-        let default = config(parse(&[])).vllm_spec("vllm".into(), VLLM_PORT, "k".into());
+        let default = test_config(&[]).vllm_spec("vllm".into(), VLLM_PORT, "k".into());
         // Only when MRUN_MAX_NUM_SEQS is unset in the test environment.
         if std::env::var_os("MRUN_MAX_NUM_SEQS").is_none() {
             assert_eq!(value(default.args()), DEFAULT_MAX_NUM_SEQS.to_string());
         }
-        let set =
-            config(parse(&["--max-num-seqs", "8"])).vllm_spec("vllm".into(), 8001, "k".into());
+        let set = test_config(&["--max-num-seqs", "8"]).vllm_spec("vllm".into(), 8001, "k".into());
         assert_eq!(value(set.args()), "8");
     }
 
@@ -1034,31 +1071,9 @@ mod tests {
     }
 
     fn test_shared(failed_stop: Duration) -> Arc<Shared> {
-        let args = Cli::try_parse_from(["agent", "--model", "m"])
-            .unwrap()
-            .agent;
         Arc::new(Shared::new(AgentConfig {
-            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            token: "t".repeat(32),
-            model: args.model,
-            max_model_len: args.max_model_len,
-            max_num_seqs: args.max_num_seqs,
-            tool_parser: args.tool_parser,
-            reasoning_parser: None,
-            vllm_args: vec![],
-            idle_stop: args.idle_stop,
-            max_runtime: args.max_runtime,
             failed_stop,
-            grace: lifecycle::GRACE,
-            cost_per_hr: 0.0,
-            gpu: None,
-            keepalive: KEEPALIVE,
-            backend: Backend::Stub,
-            stopper: Stopper::Exit,
-            tick: Duration::from_secs(5),
-            load_timeout: LOAD_TIMEOUT,
-            log_path: None,
-            log_max_bytes: logfile::MAX_BYTES,
+            ..test_config(&[])
         }))
     }
 
@@ -1112,6 +1127,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_load_without_progress_is_given_up_before_the_load_timeout() {
+        let shared = Arc::new(Shared::new(test_config(&["--load-stall", "3s"])));
+        let start = Instant::now();
+        run_vllm(shared.clone(), || {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "while :; do echo waiting for memory; sleep 0.2; done"]);
+            vllm::spawn(command, None)
+        })
+        .await;
+        assert!(start.elapsed() < Duration::from_secs(60));
+        let status = shared.status_json();
+        assert_eq!(status["phase"], "failed");
+        assert_eq!(status["stalled"], true);
+        assert!(
+            shared
+                .failure()
+                .unwrap()
+                .contains("made no progress for 3s"),
+            "{status}"
+        );
+    }
+
     #[test]
     fn a_failed_agent_stops_its_pod_after_the_failed_stop_unless_it_is_zero() {
         let now = Instant::now();
@@ -1142,32 +1180,7 @@ mod tests {
 
     #[test]
     fn the_idle_period_starts_when_the_model_is_ready() {
-        let args = Cli::try_parse_from(["agent", "--model", "m", "--idle-stop", "30m"])
-            .unwrap()
-            .agent;
-        let shared = Shared::new(AgentConfig {
-            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            token: "t".repeat(32),
-            model: args.model,
-            max_model_len: args.max_model_len,
-            max_num_seqs: args.max_num_seqs,
-            tool_parser: args.tool_parser,
-            reasoning_parser: args.reasoning_parser,
-            vllm_args: vec![],
-            idle_stop: args.idle_stop,
-            max_runtime: Duration::from_secs(8 * 3600),
-            failed_stop: args.failed_stop,
-            grace: lifecycle::GRACE,
-            cost_per_hr: 0.0,
-            gpu: None,
-            keepalive: KEEPALIVE,
-            backend: Backend::Stub,
-            stopper: Stopper::Exit,
-            tick: Duration::from_secs(5),
-            load_timeout: LOAD_TIMEOUT,
-            log_path: None,
-            log_max_bytes: logfile::MAX_BYTES,
-        });
+        let shared = Shared::new(test_config(&["--idle-stop", "30m", "--max-runtime", "8h"]));
         let later = Instant::now() + Duration::from_secs(40 * 60);
         // 40 minutes of loading is not idle time.
         shared.set_phase(Phase::Loading);

@@ -1,4 +1,4 @@
-//! The agent's full log in the pod (013 FR-015): every line vLLM prints on stdout and stderr and
+//! The agent's full log in the pod: every line vLLM prints on stdout and stderr and
 //! the agent's own lines (prefixed `[agent]`), each with a UTC timestamp, in one file capped at
 //! [`MAX_BYTES`] with one rotation to `<file>.1`. `GET /mrun/logs` reads it by offset.
 //!

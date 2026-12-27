@@ -1,14 +1,15 @@
 [package]
 name = "mrun"
-description = "Local inference server for coding agents on Apple Silicon"
+description = "Run local LLMs for chat and coding agents (Claude Code, Codex, OpenCode) on Apple Silicon and NVIDIA GPUs"
 readme = "../../README.md"
-keywords = ["llm", "inference", "apple-silicon", "metal", "agents"]
+keywords = ["llm", "inference", "apple-silicon", "cuda", "agents"]
 categories = ["command-line-utilities", "science"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
 # Recorded sessions for `mrun bench --trace`, kept in the repository only.
 exclude = ["bench/traces"]
@@ -20,7 +21,6 @@ test-support = []
 # The engine and what needs it (serve, run, doctor's GPU checks). `--no-default-features` builds
 # the rest alone (the Linux agent, fast CI).
 engine = ["mrun-engine/engine"]
-cuda = ["engine", "mrun-engine/cuda"]
 # `mrun ui`'s native window and menu bar item (macOS); without it `mrun ui` opens the browser.
 app = ["dep:tao", "dep:wry", "dep:tray-icon", "dep:muda"]
 # The built-in `browser` tools (pageon, with V8): `mrun mcp serve browser`.
@@ -46,7 +46,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "r
 sha1 = "0.11"
 # The built-in `grep` tool; already in the tree through tokenizers.
 regex = "1.13"
-# Image input (009): decoding and resizing (pageon uses it too).
+# Image input: decoding and resizing (pageon uses it too).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 tempfile.workspace = true
 toml.workspace = true
@@ -61,8 +61,8 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 # procage cages the local MCP servers mrun's chats start (Seatbelt on macOS, Landlock on Linux);
 # pageon is the `browser` feature.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-procage = { version = "=0.7.1", features = ["tokio", "proxy"] }
-pageon = { version = "=0.4.1", optional = true }
+procage = { version = "=0.16.0", features = ["tokio"] }
+pageon = { version = "=0.14.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tao = { version = "0.37.2", optional = true }

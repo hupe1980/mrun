@@ -1,6 +1,6 @@
-//! What the window owns on disk (018 data model): `ui.json` (its preferences), kept chats, the
+//! What the window owns on disk (data model): `ui.json` (its preferences), kept chats, the
 //! login item, and the single-instance record. Nothing here is server configuration, which
-//! stays D066's `config.toml` (never written by mrun).
+//! stays in `config.toml` (never written by mrun).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,15 +13,15 @@ use std::sync::Mutex;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
-    /// `None` until the first chat asks (FR-010).
+    /// `None` until the first chat asks.
     pub keep_chats: Option<bool>,
     pub menu_bar: bool,
     pub open_at_login: bool,
     /// The model the window last served, used by Start.
     pub last_model: Option<String>,
-    /// The window's last frame, written by the shell only (019 FR-010).
+    /// The window's last frame, written by the shell only.
     pub window: Option<Frame>,
-    /// Models the user added to Models' cloud section (024).
+    /// Models the user added to Models' cloud section.
     pub cloud_models: Vec<CloudModel>,
     /// The server process the window started, so a later window still knows it is its own
     /// (Quit ejects it).
@@ -168,7 +168,7 @@ impl Store {
 
     fn write(&self, prefs: &Prefs) -> io::Result<()> {
         fs::create_dir_all(&self.home)?;
-        write_private(
+        crate::util::write_private(
             &self.home.join("ui.json"),
             serde_json::to_string_pretty(prefs)?.as_bytes(),
         )
@@ -210,7 +210,7 @@ impl Store {
             return Ok(false);
         }
         fs::create_dir_all(self.chats_dir())?;
-        write_private(
+        crate::util::write_private(
             &self.chats_dir().join(format!("{id}.json")),
             serde_json::to_string(chat)?.as_bytes(),
         )?;
@@ -246,18 +246,6 @@ fn valid_id(id: &str) -> Option<&str> {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     .then_some(id)
-}
-
-/// Writes `bytes` readable by the user only (chats are the user's words).
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    }
-    fs::rename(tmp, path)
 }
 
 /// `~/Library/LaunchAgents/dev.mrun.ui.plist` (the user's, next to `MRUN_HOME`'s parent in tests).
@@ -316,7 +304,7 @@ pub fn instance_file(home: &Path) -> PathBuf {
 
 pub fn write_instance(home: &Path, instance: &Instance) -> io::Result<()> {
     fs::create_dir_all(home)?;
-    write_private(
+    crate::util::write_private(
         &instance_file(home),
         format!("{} {} {}\n", instance.pid, instance.port, instance.token).as_bytes(),
     )

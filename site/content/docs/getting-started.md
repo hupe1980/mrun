@@ -1,31 +1,39 @@
 +++
 title = "Getting started"
-description = "Install mrun on an Apple Silicon Mac, choose a local model and launch Claude Code, Codex or OpenCode."
+description = "Install mrun on a Mac or on Linux with an NVIDIA GPU, choose a local model and launch Claude Code, Codex or OpenCode."
 weight = 10
 +++
 
 ## Requirements
 
-- A Mac with Apple Silicon (M1 or later) and macOS 15 or newer.
-- 16 GB of memory or more. Each Mac gets the largest alias that leaves at least 64K tokens of
-  context: `qwen3.6` (Qwen3.6-35B-A3B, ≈ 20 GB on disk) where it fits, else `qwen3.5`
-  (Qwen3.5-9B, ≈ 6 GB), a **preview** that gets stuck more often on harder tasks. `mrun ls` shows
-  what each alias gets on your Mac. See [Models](@/docs/models.md#aliases) and
-  [Memory](@/docs/memory.md).
-- Tested on a 48 GB M4 Pro. Smaller memory budgets are simulated with `--budget-gib`. A
-  [hardware report](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#hardware-reports)
-  from another Mac helps.
+- A Mac with Apple Silicon (M1 or later), macOS 15 or newer and 16 GB of memory or more, or
+- Linux with an NVIDIA GPU of the Ampere generation or newer and driver 535 or newer
+  ([NVIDIA GPUs](@/docs/nvidia.md)).
+
+Each computer gets the largest alias that leaves at least 64K tokens of
+context: `qwen3.6` (Qwen3.6-35B-A3B, ≈ 20 GB on disk) where it fits, else `qwen3.5`
+(Qwen3.5-9B, ≈ 6 GB), a **preview** that gets stuck more often on harder tasks. See
+[Models](@/docs/models.md#aliases) and [Memory](@/docs/memory.md).
 
 ## Install
+
+On a Mac:
 
 ```sh
 brew install hupe1980/tap/mrun
 ```
 
-### From source
+On Linux, with [Rust](https://rustup.rs):
 
-Needs Xcode with the Metal toolchain and Rust. On Xcode 26 the Metal toolchain is a separate
-download:
+```sh
+cargo install mrun
+```
+
+`mrun doctor` then names the GPU, or why it is not used.
+
+### From source on a Mac
+
+Needs Rust and Xcode with the Metal toolchain, on Xcode 26 a separate download:
 
 ```sh
 sudo xcode-select -s /Applications/Xcode.app
@@ -33,14 +41,14 @@ xcodebuild -downloadComponent MetalToolchain
 cargo install mrun                  # or from a clone: cargo install --path crates/mrun
 ```
 
-A clean release build takes about 72 s on an M4 Pro. The Metal kernels are compiled into the
+The Metal kernels are compiled into the
 `mrun` binary, which needs no other files. Without the Metal toolchain they are compiled at first
 start instead, and `mrun doctor` warns and names the command above.
 
 ## Download a model
 
 ```sh
-mrun ls               # the aliases, the context each leaves on this Mac and the default
+mrun ls               # the aliases, the context each leaves on this computer and the default
 mrun pull qwen3.6     # or qwen3.5, where qwen3.6 leaves less than 64K tokens
 ```
 
@@ -95,11 +103,8 @@ them with a backup and `--restore` undoes that. See [Clients](@/docs/clients.md)
 mrun doctor
 ```
 
-`doctor` checks the platform, GPU kernels, NAX, the memory budget, Low Power Mode, the port, the
-server, the pulled models and this Mac's default, free disk space, mrun's state directory and each
-installed client, including `env` entries in `~/.claude/settings.json` that would override what
-`launch` sets. It prints a fix for every problem and exits with code 7 when a check fails.
+`doctor` checks the computer, GPU, memory, port, server, models, disk space and each installed
+client. It prints a fix for every problem and exits with code 7 when a check fails.
 
-`mrun doctor --report` prints the same findings with the chip, memory, macOS version, numerics
-class, pulled models and calibration as a Markdown block for an issue. It shows your home
+`mrun doctor --report` prints the findings as a Markdown block for an issue. It shows your home
 directory as `~` and contains no prompts.

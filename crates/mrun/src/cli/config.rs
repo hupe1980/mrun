@@ -1,4 +1,4 @@
-//! `mrun config` (017): where the config file is (`path`), every setting in force with its source
+//! `mrun config`: where the config file is (`path`), every setting in force with its source
 //! (`show`), and a JSON Schema of the file for editors (`schema`). mrun never writes the file.
 
 use serde_json::{Value, json};
@@ -114,13 +114,10 @@ fn comment(setting: &Setting, e: &Effective) -> String {
     if !overridden.is_empty() {
         text.push_str(&format!(" ({})", overridden.join(", ")));
     }
-    if let Some(needs) = setting.needs() {
-        text.push_str(&format!(" (needs {needs})"));
-    }
     text
 }
 
-/// `config show`: valid TOML, each value with its source as a comment (017 FR-007).
+/// `config show`: valid TOML, each value with its source as a comment.
 pub fn show_toml(resolved: &Resolved, env: &dyn Fn(&str) -> Option<String>) -> String {
     let Ok(file) = &resolved.file else {
         return String::new();
@@ -179,7 +176,6 @@ pub fn show_json(resolved: &Resolved, env: &dyn Fn(&str) -> Option<String>) -> S
                     "source": source.to_string(),
                     "value": json_value(s, values),
                 })).collect::<Vec<_>>(),
-                "needs": s.needs(),
             })
         })
         .collect();
@@ -215,7 +211,7 @@ fn property(setting: &Setting) -> Value {
     prop
 }
 
-/// The JSON Schema (draft 2020-12) of the config file (017 FR-014).
+/// The JSON Schema (draft 2020-12) of the config file.
 pub fn schema(settings: &[Setting]) -> Value {
     let mut top = serde_json::Map::new();
     for s in settings.iter().filter(|s| s.table.is_none()) {

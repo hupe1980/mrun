@@ -1,11 +1,12 @@
 +++
 title = "Memory"
-description = "How mrun fits weights, sequence state, cache and scratch into a memory budget fixed at startup."
+description = "How much memory a local model needs, how mrun computes its budget and the context that fits on your computer."
 weight = 50
 +++
 
 The CPU and GPU of a Mac share one pool of memory. mrun fixes a budget at startup and keeps
-weights, sequence state, cache and scratch inside it.
+weights, sequence state, cache and scratch inside it. On Linux the budget comes from the
+[NVIDIA GPU's memory](@/docs/nvidia.md#memory).
 
 ## The budget
 
@@ -76,9 +77,6 @@ A VM's guest memory belongs to one host process (`com.apple.Virtualization.Virtu
 Apple's framework, Docker Desktop and UTM; `qemu-system-…`). Stop the VM or lower its memory before
 serving a large model. Available memory is read once; restart mrun to use memory freed later.
 
-`mrun bench` and the client-gate script check the same before each server: no other inference
-server may run, and available memory must hold the next model plus the margin.
-
 ## Smaller Macs
 
 Smaller Macs are simulated by setting `--budget-gib` to their working set, which reproduces fit,
@@ -91,10 +89,7 @@ the default model and admission:
 | 32 GB | ≈ 21.3 GiB | `qwen3.5` | — |
 | 48 GB (M4 Pro, measured) | 37.4 GiB | `qwen3.6` | 262,144 tokens |
 
-Simulation does not show a slower GPU, M5 Neural Accelerator speed or real memory pressure.
-`mrun doctor --report` prints what a
-[hardware report](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#hardware-reports)
-needs.
+Simulation does not show the speed of another chip or real memory pressure.
 
 ## Admission
 
@@ -139,7 +134,7 @@ same choice per model with the memory it uses.
 ## Under pressure
 
 mrun polls macOS's memory-pressure level once a second and acts before a conversation switch,
-between prompt chunks, every 64 generated tokens and, while idle, within a second. At *warning*
-it drops at least half of the cached branch memory; at *critical* it drops all branches and every
-checkpoint except the one the live conversation would resume from. A running request keeps its
+between prompt chunks, between generated tokens and, while idle, within a second. At *warning* it
+frees at least half of the cached branch memory; at *critical* it drops all branches, idle lanes'
+conversations and every checkpoint except the last one of each running conversation. A running request keeps its
 live state; an idle server drops that too. The model is never unloaded.

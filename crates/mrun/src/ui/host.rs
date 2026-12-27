@@ -1,7 +1,7 @@
 //! The UI host's HTTP surface (contracts/ui-host.md): the embedded page, `/app/*` actions and
 //! state, and a proxy to the server for status and chat, all on one loopback origin.
 //!
-//! Security (research R5): Host and Origin must be this host's own loopback address (DNS
+//! Security: Host and Origin must be this host's own loopback address (DNS
 //! rebinding and other pages are refused), and everything but the page's files needs the
 //! per-start token, which reaches the page only in the URL fragment.
 
@@ -11,7 +11,7 @@ use super::tools;
 use crate::api::is_loopback_host;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -44,17 +44,17 @@ pub struct Host {
     pub quit: tokio::sync::watch::Sender<bool>,
     /// The `mrun` actions run (this executable; tests put a fake here).
     pub cli: Arc<std::path::PathBuf>,
-    /// Where Save as Markdown writes (020 FR-009): `~/Downloads`; tests use a temp dir.
+    /// Where Save as Markdown writes: `~/Downloads`; tests use a temp dir.
     pub downloads: Arc<std::path::PathBuf>,
     /// Whether a saved export is shown in Finder (`open -R`); tests turn it off.
     pub reveal: bool,
-    /// The tool servers the window's chats use (028), started on first use, stopped with it.
+    /// The tool servers the window's chats use, started on first use, stopped with it.
     pub mcp: Arc<crate::mcp::Registry>,
     listings: Arc<Listings>,
     client: reqwest::Client,
 }
 
-/// The last good Models and Agents listings, in memory only (019 research R9).
+/// The last good Models and Agents listings, in memory only.
 #[derive(Debug, Default)]
 struct Listings {
     entries: Mutex<HashMap<&'static str, Listing>>,
@@ -156,7 +156,7 @@ const PROXIED: [&str; 7] = [
     "/v1/models",
 ];
 
-/// The client class the window's own requests carry (025: its chats are labelled "Chat").
+/// The client class the window's own requests carry (its chats are labelled "Chat").
 const USER_AGENT: &str = concat!("mrun-ui/", env!("CARGO_PKG_VERSION"));
 
 pub fn router(host: Host) -> Router {
@@ -179,7 +179,11 @@ pub fn router(host: Host) -> Router {
         .route("/app/chats", get(chats).delete(delete_chats))
         .route(
             "/app/chats/{id}",
-            get(chat).put(save_chat).delete(delete_chat),
+            // A kept chat holds its images: as large as a request may be.
+            get(chat)
+                .put(save_chat)
+                .delete(delete_chat)
+                .layer(DefaultBodyLimit::max(crate::api::MAX_BODY_BYTES)),
         )
         .route("/app/prefs", axum::routing::put(prefs))
         .route("/app/open", post(open))
@@ -316,7 +320,7 @@ async fn asset(uri: Uri) -> Response {
 }
 
 /// Forwards a request to the server unchanged and streams its answer back; the page closing
-/// the stream closes the upstream connection, which is how Stop reaches the server (D052).
+/// the stream closes the upstream connection, which is how Stop reaches the server.
 async fn proxy(
     State(host): State<Host>,
     method: Method,
@@ -502,7 +506,7 @@ impl Read {
     }
 }
 
-/// Stale-while-revalidate (019 FR-016): a cached listing answers at once, marked
+/// Stale-while-revalidate: a cached listing answers at once, marked
 /// `x-mrun-stale: 1`, while one background run refreshes it; `?fresh=1`, and a first read,
 /// wait for a run. Only successful runs are kept.
 async fn listing(host: Host, read: Read, q: &HashMap<String, String>) -> Response {
@@ -619,25 +623,39 @@ async fn cloud_model(
     read_json(&host, &argv).await
 }
 
-/// The cloud section (024 data model: CloudListing): the catalog, RunPod's GPUs (none without
+/// The cloud section (data model: CloudListing): the catalog, RunPod's GPUs (none without
 /// a key), the pods and the key's source, and the models the user added.
 async fn cloud_listing(host: &Host) -> Value {
     let port = host.server_port.to_string();
     let status_argv = ["cloud", "status", "--json", "--port", &port];
-    let (offers, gpus, status) = tokio::join!(
+    let (offers, gpus, status, config) = tokio::join!(
         fetch_json(host, &["cloud", "models", "--json"]),
         fetch_json(host, &["cloud", "gpus", "--json"]),
         fetch_json(host, &status_argv),
+        fetch_json(host, &["config", "show", "--json"]),
     );
+    // What `cloud up` will use: the built-in values, or the config file's.
+    let config = config.unwrap_or_default();
+    let setting = |key: &str| {
+        config["settings"]
+            .as_array()
+            .and_then(|all| all.iter().find(|s| s["key"] == key))
+            .map_or(Value::Null, |s| s["value"].clone())
+    };
     json!({
         "offers": offers.unwrap_or_else(|_| json!([])),
         "gpus": gpus.unwrap_or_else(|_| json!([])),
         "status": status.unwrap_or_else(|e| json!({"pods": [], "key": null, "error": e})),
         "added": host.store.prefs().cloud_models,
+        "limits": {
+            "idle_stop": setting("cloud.idle-stop"),
+            "max_runtime": setting("cloud.max-runtime"),
+            "volume_dc": setting("cloud.volume-dc"),
+        },
     })
 }
 
-/// Other apps (020 FR-008): `connect --json` of the print-only targets, with their blocks.
+/// Other apps: `connect --json` of the print-only targets, with their blocks.
 async fn apps(State(host): State<Host>) -> Response {
     axum::Json(connect_states(&host, &actions::APPS).await).into_response()
 }
@@ -670,7 +688,7 @@ struct ActionBody {
     target: String,
     #[serde(default)]
     confirm: bool,
-    /// `cloud-login`'s key, written to the command's stdin (024 FR-005).
+    /// `cloud-login`'s key, written to the command's stdin.
     #[serde(default)]
     secret: Option<String>,
 }
@@ -758,23 +776,12 @@ async fn job(State(host): State<Host>, Path(id): Path<String>) -> Response {
 
 async fn cancel_job(State(host): State<Host>, Path(id): Path<String>) -> Response {
     match host.jobs.cancel(&id) {
-        Some(job) => {
-            // A cancelled cloud start may have rented a pod: end its billing.
-            if let Some(argv) = actions::undo(job.kind, host.server_port) {
-                let host = host.clone();
-                tokio::spawn(async move {
-                    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-                    let _ = actions::read(&host.cli, &argv).await;
-                    host.listings.invalidate("cloud");
-                });
-            }
-            axum::Json(job).into_response()
-        }
+        Some(job) => axum::Json(job).into_response(),
         None => error(StatusCode::NOT_FOUND, "no such job"),
     }
 }
 
-/// Add a model's plan (020 FR-006): `pull <repo> --dry-run --json`'s `plan` event, or its
+/// Add a model's plan: `pull <repo> --dry-run --json`'s `plan` event, or its
 /// `error` event with 422.
 async fn plan(State(host): State<Host>, Query(q): Query<HashMap<String, String>>) -> Response {
     let target = q.get("model").map_or("", String::as_str);
@@ -935,7 +942,7 @@ async fn open(axum::Json(body): axum::Json<OpenBody>) -> Response {
     }
 }
 
-/// The largest export Save as Markdown writes (020 research R7).
+/// The largest export Save as Markdown writes.
 const EXPORT_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, serde::Deserialize)]
@@ -944,7 +951,7 @@ struct ExportBody {
     text: String,
 }
 
-/// Save as Markdown (020 FR-009): writes `<downloads>/<name>.md`, or `<name> 2.md` and so on
+/// Save as Markdown: writes `<downloads>/<name>.md`, or `<name> 2.md` and so on
 /// when taken, and shows it in Finder. The page names the file, never its directory.
 async fn export(State(host): State<Host>, body: Body) -> Response {
     // JSON escapes can double the text's size; the text itself is checked below.
@@ -1033,8 +1040,10 @@ fn server_pid(port: u16) -> Option<u32> {
 
 impl Host {
     /// Quitting stops the server this window started (`mrun stop`): its model leaves memory with
-    /// the app. A server started elsewhere keeps serving its clients.
+    /// the app. A server started elsewhere keeps serving its clients. A cloud start still running
+    /// gives its pod back.
     pub fn stop_own_server(&self) {
+        self.jobs.cancel_cloud_start();
         let ours = *self
             .started
             .lock()

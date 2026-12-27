@@ -1,4 +1,4 @@
-//! `chunk_len` calibration on Metal (FR-007, D050; T068, T077): the warm-up's time bound is
+//! `chunk_len` calibration on Metal: the warm-up's time bound is
 //! stored per (device, family, quantization, numerics class, identity) and reused, so two starts
 //! produce the same chunk plan; a stored entry is used as is (never recomputed); the CPU is not
 //! calibrated; the bound never changes during the process.
@@ -25,7 +25,7 @@ fn load(path: &std::path::Path, cpu: bool) -> NuvecEngine {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
                 available: None,
-                estimated: false,
+                source: mrun_engine::budget::MemorySource::Metal,
             }),
             ..LoadOptions::default()
         },
@@ -35,7 +35,7 @@ fn load(path: &std::path::Path, cpu: bool) -> NuvecEngine {
 
 #[test]
 fn two_starts_produce_the_same_chunk_plan() {
-    if !tensor::metal_available() {
+    if !tensor::gpu_available() {
         return;
     }
     std::thread::spawn(|| {
@@ -43,7 +43,7 @@ fn two_starts_produce_the_same_chunk_plan() {
         let path = dir.path().join("calibration.toml");
         let first = load(&path, false);
         let plan = first.info().time_len.clone();
-        assert!(!plan.is_unbounded(), "Metal engines are calibrated");
+        assert!(!plan.is_unbounded(), "GPU engines are calibrated");
         // A tiny model is fast: the memory bound stands at every depth.
         for depth in [0, 1000, 4000] {
             assert_eq!(first.info().chunk_len(depth), mrun_engine::chunk_len(depth));
@@ -96,15 +96,20 @@ fn numerics_never_claim_nax_without_the_kernels() {
         // A build for macOS 15.0 (or an older SDK) has no NAX kernels.
         assert!(!numerics.nax, "{numerics}");
     }
-    // The class carries NAX exactly when the backend runs its kernels (016 FR-016).
+    // The class carries NAX exactly when the backend runs its kernels.
     let status = tensor::nax_status();
     assert_eq!(
         numerics.nax,
         status.starts_with("on"),
         "{numerics}: {status}"
     );
-    if tensor::metal_available() {
-        assert!(numerics.gpu_arch.starts_with("applegpu"), "{numerics}");
+    if tensor::gpu_available() {
+        let gpu = if cfg!(target_os = "macos") {
+            "applegpu"
+        } else {
+            "cuda-sm"
+        };
+        assert!(numerics.gpu_arch.starts_with(gpu), "{numerics}");
     } else {
         assert_eq!(numerics.gpu_arch, "cpu");
     }

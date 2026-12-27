@@ -1,6 +1,6 @@
-// "Your code" (020 FR-007): the three APIs in curl, Python and TypeScript, filled from the live
+// "Your code": the three APIs in curl, Python and TypeScript, filled from the live
 // port and model. mrun listens on loopback only and ignores API keys; the SDKs just need one.
-// `tests/ui_snippets.rs` checks that every path below is a route the server serves (SC-005).
+// `tests/ui_snippets.rs` checks that every path below is a route the server serves.
 
 export type Api = "messages" | "chat" | "responses";
 export type Lang = "curl" | "python" | "typescript";

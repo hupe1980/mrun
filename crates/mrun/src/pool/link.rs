@@ -1,4 +1,4 @@
-//! The link to another Mac of the pool (026 R6): its kind (Thunderbolt, Ethernet, Wi-Fi,
+//! The link to another Mac of the pool: its kind (Thunderbolt, Ethernet, Wi-Fi,
 //! loopback) from the interface the route to it uses, and its delay and throughput measured over
 //! the pinned pool connection.
 
@@ -101,7 +101,14 @@ fn quantile(values: &mut [f64], q: f64) -> f64 {
 
 /// Measures the link to the pool server at `address` over `client`: 20 heartbeats and a 4 MB
 /// transfer.
-pub async fn measure(client: &reqwest::Client, address: &str, kind: Kind) -> Result<Link, String> {
+pub async fn measure(client: &reqwest::Client, address: &str) -> Result<Link, String> {
+    let ip = address
+        .parse::<std::net::SocketAddr>()
+        .map_err(|e| e.to_string())?
+        .ip();
+    let kind = tokio::task::spawn_blocking(move || kind(ip))
+        .await
+        .map_err(|e| e.to_string())?;
     let url = format!("https://{address}/pool/v1/heartbeat");
     let mut rtts = Vec::with_capacity(20);
     for _ in 0..21 {
@@ -111,6 +118,7 @@ pub async fn measure(client: &reqwest::Client, address: &str, kind: Kind) -> Res
             .timeout(Duration::from_secs(5))
             .send()
             .await
+            .and_then(reqwest::Response::error_for_status)
             .map_err(|e| e.to_string())?;
         rtts.push(start.elapsed().as_secs_f64() * 1e3);
     }
@@ -123,6 +131,7 @@ pub async fn measure(client: &reqwest::Client, address: &str, kind: Kind) -> Res
         .timeout(Duration::from_secs(60))
         .send()
         .await
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|e| e.to_string())?;
     let secs = start.elapsed().as_secs_f64().max(1e-6);
     Ok(Link {

@@ -1,4 +1,4 @@
-//! DFlash drafters pulled with their alias (030): pinned files under
+//! DFlash drafters pulled with their alias: pinned files under
 //! `models/<org--name>/<commit>/`, verified against their blob ids, safetensors realigned for
 //! mapping. No manifest: a drafter is part of its alias, not a model of its own, so `mrun ls`
 //! never lists it.

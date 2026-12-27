@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/mrun"
-title = "mrun — Local AI for chat and coding agents on Apple Silicon"
-description = "Chat with local models in the Mac app or terminal. Connect Claude Code, Codex and OpenCode to the same model on Apple Silicon with mrun."
+title = "mrun — Local AI for chat and coding agents on Mac and Linux"
+description = "Run local AI models on Apple Silicon or an NVIDIA GPU under Linux. Chat, or connect Claude Code, Codex and OpenCode to a model on your computer."
 default_language = "en"
 compile_sass = true
 minify_html = true
@@ -30,4 +30,25 @@ index_format = "elasticlunr_json"
 [extra]
 repo = "https://github.com/hupe1980/mrun"
 # The released minor version on the landing page; the release check compares it with Cargo.toml.
-release = "0.10"
+release = "0.11"
+
+# Questions answered on the landing page and in its structured data.
+[[extra.faq]]
+q = "What is mrun?"
+a = "mrun is a free, open-source program that runs AI models on your own computer, for chat and for coding agents. It is one binary with a server, a terminal chat and a window."
+
+[[extra.faq]]
+q = "Can I use Claude Code, Codex or OpenCode with a local model?"
+a = "Yes. mrun launch claude-code starts Claude Code with a model on your computer, for that session only. The same works for codex and opencode."
+
+[[extra.faq]]
+q = "Which computers does it run on?"
+a = "Macs with Apple Silicon, macOS 15 or later and at least 16 GB of memory, and Linux with an NVIDIA GPU of the Ampere generation or newer. The CUDA toolkit is not needed."
+
+[[extra.faq]]
+q = "Which models can it run?"
+a = "Qwen3.6-35B-A3B and Qwen3.5-9B by name, and other Qwen3 models in MLX format from Hugging Face. mrun ls shows how much context each gets on your computer."
+
+[[extra.faq]]
+q = "Does my code leave my computer?"
+a = "Not for local inference, which works offline after the download. Running a model across your Macs or on a rented GPU is opt-in."

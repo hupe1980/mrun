@@ -1,27 +1,35 @@
-# Inco Splash (github.com/incoai/splash, Apache-2.0), Qwen3.6 and Qwen3.8 only. Its default INT8
-# KV is cell `splash` (labeled lossy KV); variant `splash-bf16` is the exact-KV cell. Its flags
-# could not be checked against a release: the profile is unverified, its cells are reported but
-# kept out of the headline summary.
+# Inco Splash (Apache-2.0; an M3 or later and macOS 26.4). `splash` is its exact configuration;
+# the variant `splash-int8` is its default, which rounds KV and cached states to INT8 (labeled lossy
+# KV) and, on an M5 or later, activations too.
+# Checked 2026-12-27 against the docs of 1.9.2; never run here:
+# https://github.com/incoai/splash/blob/1.9.2/docs/server.md
+# https://github.com/incoai/splash/blob/1.9.2/docs/api.md
+# - The Neural Engine split is INT8 under every other setting, hence `--disable-ane`.
+# - The matching DFlash2 draft loads by itself. With the default `--verify-rows auto` the docs say
+#   that greedy outputs can vary from run to run.
+# - The SSD cache is dropped at a restart unless `--persistent-cache` is given.
+# - The docs name no HTTP field with the version: check `release` by hand.
 name = "splash"
-release = "unpinned"
-verified = false
+release = "1.9.2"
 url = "http://127.0.0.1:8000"
-apis = ["chat"]
-health = "/v1/models"
-ignore_eos = "none"
-flags = []
+apis = ["chat", "messages", "responses"]
+health = "/ready"
+ignore_eos = "body"
+flags = ["--max-context {context}", "--kv-format bf16", "--cached-states exact", "--activations bf16", "--disable-ane", "--idle-release off"]
+# Drafts are verified by the target model.
 speculation = "dflash"
-lanes = 1
-start = "splash serve --model mlx-community/Qwen3.6-35B-A3B-4bit (best exact configuration: DFlash2 and its caches on; default INT8 KV, labeled lossy)"
-manual_reset = "Restart Splash with its persistent and SSD caches off or cleared"
+# Its default number of concurrent requests.
+lanes = 4
+start = "splash serve --model mlx-community/Qwen3.6-35B-A3B-4bit --max-context {context} --kv-format bf16 --cached-states exact --activations bf16 --disable-ane --idle-release off (best exact configuration: DFlash2 and its memory and SSD caches on)"
+manual_reset = "Restart Splash (without --persistent-cache)"
 
 [model]
 name = "mlx-community/Qwen3.6-35B-A3B-4bit"
 format = "mlx"
 bits_per_weight = 4.5
-kv_format = "int8"
-
-[variants.splash-bf16]
-flags = ["--kv-format bf16", "idle release off"]
-start = "splash serve --model mlx-community/Qwen3.6-35B-A3B-4bit --kv-format bf16 (idle release off)"
 kv_format = "bf16"
+
+[variants.splash-int8]
+flags = ["--max-context {context}", "--idle-release off"]
+start = "splash serve --model mlx-community/Qwen3.6-35B-A3B-4bit --max-context {context} --idle-release off (its default precision: INT8 KV and cached states, labeled lossy)"
+kv_format = "int8"

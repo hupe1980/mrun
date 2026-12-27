@@ -1,4 +1,4 @@
-//! `mrun pool` (026 contracts/cli.md): host a pool, find pools nearby, join one with the code
+//! `mrun pool` (contracts/cli.md): host a pool, find pools nearby, join one with the code
 //! both Macs show, admit, leave and remove. Every command talks to the local server.
 
 use crate::cli::server;
@@ -67,7 +67,7 @@ pub struct StartArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct JoinArgs {
-    /// The pool: its name, its host's name, or `address:port`.
+    /// The pool: its name, its host's name or id, or `address:port`.
     pub pool: String,
     #[command(flatten)]
     pub common: CommonArgs,
@@ -166,7 +166,19 @@ fn print(common: &CommonArgs, value: &Value, text: impl FnOnce(&Value) -> String
     }
 }
 
+/// The ring and its numerics are proven between Macs only. The window runs these commands.
+fn macs_only(os: &str) -> Result<(), CliError> {
+    if os == "macos" {
+        return Ok(());
+    }
+    Err(
+        CliError::new(Code::PoolRefused, "a pool is made of Macs; this is not one")
+            .hint("'mrun serve' runs models on this machine alone"),
+    )
+}
+
 fn start(args: &StartArgs) -> Result<(), CliError> {
+    macs_only(std::env::consts::OS)?;
     let body = call(
         args.common.port,
         "POST",
@@ -189,6 +201,49 @@ fn gib(bytes: &Value) -> String {
     format!("{} GB", bytes.as_u64().unwrap_or(0) >> 30)
 }
 
+/// The start of a Mac's id, shown beside every name: names repeat and can be made to look alike.
+fn short(id: &Value) -> &str {
+    id.as_str().and_then(|id| id.get(..SHORT_ID)).unwrap_or("")
+}
+
+const SHORT_ID: usize = 8;
+
+/// The one Mac of `all` that `wanted` means: its whole id (under `id`), else the start of an id
+/// as [`short`] shows it or one of `names`. Two that match are refused, never picked from.
+fn pick(all: &[Value], wanted: &str, id: &str, names: &[&str]) -> Result<Option<Value>, CliError> {
+    if let Some(exact) = all.iter().find(|m| m[id] == wanted) {
+        return Ok(Some(exact.clone()));
+    }
+    let lower = wanted.to_lowercase();
+    let mut found: Vec<&Value> = Vec::new();
+    for mac in all {
+        let named = names
+            .iter()
+            .filter_map(|n| mac[*n].as_str())
+            .any(|n| n.to_lowercase() == lower);
+        let by_id =
+            lower.len() >= SHORT_ID && mac[id].as_str().is_some_and(|i| i.starts_with(&lower));
+        if (named || by_id) && !found.iter().any(|f| f[id] == mac[id]) {
+            found.push(mac);
+        }
+    }
+    if found.len() > 1 {
+        let ids: Vec<String> = found
+            .iter()
+            .map(|m| {
+                let text = |key: &str| m[key].as_str().unwrap_or("?").to_string();
+                format!("{} ({})", text(id), text("name"))
+            })
+            .collect();
+        return Err(CliError::new(
+            Code::InvalidArguments,
+            format!("\"{wanted}\" matches several: {}", ids.join(", ")),
+        )
+        .hint("use the id; ids do not repeat"));
+    }
+    Ok(found.first().map(|m| (*m).clone()))
+}
+
 /// `mrun pool ls` as text (contracts/cli.md).
 pub fn render(body: &Value) -> String {
     let mut out = String::new();
@@ -200,8 +255,9 @@ pub fn render(body: &Value) -> String {
                 pool["name"].as_str().unwrap_or("?")
             ));
             out.push_str(&format!(
-                "  1  {:<22} {:<16} host\n",
+                "  1  {:<22} {:<8}  {:<16} host\n",
                 body["this"]["name"].as_str().unwrap_or("This Mac"),
+                short(&body["this"]["mac_id"]),
                 format!(
                     "{} {}",
                     chip(&body["this"]["chip"]),
@@ -210,26 +266,28 @@ pub fn render(body: &Value) -> String {
             ));
             for (i, m) in pool["members"].as_array().into_iter().flatten().enumerate() {
                 out.push_str(&format!(
-                    "  {}  {:<22} {:<16} {}\n",
+                    "  {}  {:<22} {:<8}  {:<16} {}\n",
                     i + 2,
                     m["name"].as_str().unwrap_or("?"),
+                    short(&m["mac_id"]),
                     format!("{} {}", chip(&m["chip"]), gib(&m["memory_bytes"])),
                     m["power"].as_str().unwrap_or(""),
                 ));
             }
             for w in pool["waiting"].as_array().into_iter().flatten() {
                 out.push_str(&format!(
-                    "  waiting to join: {} · code {} · mrun pool admit \"{}\"\n",
+                    "  waiting to join: {} · code {} · mrun pool admit {}\n",
                     w["name"].as_str().unwrap_or("?"),
                     crate::pool::join::spaced(w["code"].as_str().unwrap_or("")),
-                    w["name"].as_str().unwrap_or("?"),
+                    short(&w["mac_id"]),
                 ));
             }
         }
         Some("member") => out.push_str(&format!(
-            "{} (hosted by {})\n",
+            "{} (hosted by {}, {})\n",
             pool["name"].as_str().unwrap_or("?"),
             pool["host"]["name"].as_str().unwrap_or("?"),
+            short(&pool["host"]["mac_id"]),
         )),
         _ => out.push_str("This Mac is in no pool.\n"),
     }
@@ -238,8 +296,9 @@ pub fn render(body: &Value) -> String {
         out.push_str("Nearby\n");
         for p in nearby {
             out.push_str(&format!(
-                "  {:<22} {} {}  {}\n",
+                "  {:<22} {:<8}  {} {}  {}\n",
                 p["name"].as_str().unwrap_or("?"),
+                short(&p["host_id"]),
                 p["members"].as_u64().unwrap_or(1),
                 if p["members"] == 1 { "Mac " } else { "Macs" },
                 p["model"].as_str().unwrap_or(""),
@@ -269,16 +328,8 @@ fn resolve(port: u16, pool: &str) -> Result<String, CliError> {
         return Ok(pool.to_string());
     }
     let body = call(port, "GET", "/mrun/pool?browse=true", None, SHORT)?;
-    let wanted = pool.to_lowercase();
-    body["nearby"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|p| {
-            [&p["name"], &p["host"], &p["host_id"]]
-                .iter()
-                .any(|v| v.as_str().is_some_and(|s| s.to_lowercase() == wanted))
-        })
+    let nearby = body["nearby"].as_array().cloned().unwrap_or_default();
+    pick(&nearby, pool, "host_id", &["name", "host"])?
         .and_then(|p| p["addresses"][0].as_str().map(str::to_string))
         .ok_or_else(|| {
             CliError::new(
@@ -290,6 +341,7 @@ fn resolve(port: u16, pool: &str) -> Result<String, CliError> {
 }
 
 fn join(args: &JoinArgs) -> Result<(), CliError> {
+    macs_only(std::env::consts::OS)?;
     let port = args.common.port;
     let address = resolve(port, &args.pool)?;
     let asked = call(
@@ -362,20 +414,12 @@ fn waiting(port: u16, mac: Option<&str>) -> Result<Value, CliError> {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let found: Vec<&Value> = match mac {
-        Some(mac) => all
-            .iter()
-            .filter(|w| {
-                w["mac_id"] == mac
-                    || w["name"]
-                        .as_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(mac))
-            })
-            .collect(),
-        None => all.iter().collect(),
+    let found = match mac {
+        Some(mac) => pick(&all, mac, "mac_id", &["name"])?.into_iter().collect(),
+        None => all,
     };
     match found.as_slice() {
-        [one] => Ok((*one).clone()),
+        [one] => Ok(one.clone()),
         [] => Err(CliError::new(
             Code::PoolRefused,
             "no Mac is waiting to join",
@@ -391,11 +435,11 @@ fn admit(args: &AdmitArgs) -> Result<(), CliError> {
     let w = waiting(args.common.port, args.mac.as_deref())?;
     let yes = crate::cli::confirm(
         &format!(
-            "Admit {} ({}, {})? It shows {}.",
+            "Admit the Mac that shows {}? It calls itself {} ({}, {}).",
+            crate::pool::join::spaced(w["code"].as_str().unwrap_or("")),
             w["name"].as_str().unwrap_or("?"),
             chip(&w["chip"]),
             gib(&w["memory_bytes"]),
-            crate::pool::join::spaced(w["code"].as_str().unwrap_or("")),
         ),
         args.yes,
     )?;
@@ -445,25 +489,18 @@ fn leave(args: &LeaveArgs) -> Result<(), CliError> {
 fn remove(args: &MacArgs) -> Result<(), CliError> {
     let port = args.common.port;
     let status = call(port, "GET", "/mrun/pool", None, SHORT)?;
-    let wanted = args.mac.to_lowercase();
-    let member = status["pool"]["members"]
-        .as_array()
+    let members: Vec<Value> = [&status["pool"]["members"], &status["memberships"]]
         .into_iter()
+        .filter_map(Value::as_array)
         .flatten()
-        .chain(status["memberships"].as_array().into_iter().flatten())
-        .find(|m| {
-            m["mac_id"] == args.mac.as_str()
-                || m["name"]
-                    .as_str()
-                    .is_some_and(|n| n.to_lowercase() == wanted)
-        })
         .cloned()
-        .ok_or_else(|| {
-            CliError::new(
-                Code::PoolRefused,
-                format!("no member named \"{}\"", args.mac),
-            )
-        })?;
+        .collect();
+    let member = pick(&members, &args.mac, "mac_id", &["name"])?.ok_or_else(|| {
+        CliError::new(
+            Code::PoolRefused,
+            format!("no member named \"{}\"", args.mac),
+        )
+    })?;
     let body = call(
         port,
         "POST",
@@ -607,6 +644,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pool_takes_only_macs() {
+        assert!(macs_only("macos").is_ok());
+        let refused = macs_only("linux").unwrap_err();
+        assert_eq!(refused.code, Code::PoolRefused);
+    }
+
+    #[test]
     fn plans_print_a_line_per_mac() {
         let plan = json!({"model": "qwen3-235b", "fits": true, "context_tokens": 65536,
             "speed": {"low": 11.2, "high": 14.8}, "numerics_match": true,
@@ -629,22 +673,61 @@ mod tests {
     #[test]
     fn ls_prints_the_pool_and_the_ones_nearby() {
         let body = json!({
-            "this": {"name": "Ben's MacBook Pro", "chip": "Apple M4 Max", "memory_bytes": 48u64 << 30},
+            "this": {"mac_id": "b0e1f2a3c4d5e6f7", "name": "Ben's MacBook Pro", "chip": "Apple M4 Max",
+                "memory_bytes": 48u64 << 30},
             "pool": {"role": "host", "name": "Ben's pool",
-                "members": [{"name": "Anna's MacBook Pro", "chip": "Apple M4 Pro",
-                    "memory_bytes": 48u64 << 30, "power": "battery"}],
-                "waiting": [{"name": "Dana's MacBook Air", "code": "482913"}]},
-            "nearby": [{"name": "Chris's pool", "members": 2, "model": "qwen3.6"}],
+                "members": [{"mac_id": "a11a000000000000", "name": "Anna's MacBook Pro", "chip": "Apple M4 Pro",
+                    "memory_bytes": 48u64 << 30, "power": "battery"},
+                    {"mac_id": "a22a000000000000", "name": "Anna's MacBook Pro", "chip": "Apple M4 Pro",
+                    "memory_bytes": 48u64 << 30, "power": "adapter"}],
+                "waiting": [{"mac_id": "da0a000000000000", "name": "Dana's MacBook Air", "code": "482913"}]},
+            "nearby": [{"host_id": "c0c0000000000000", "name": "Chris's pool", "members": 2, "model": "qwen3.6"}],
         });
         assert_eq!(
             render(&body),
             "Ben's pool (this Mac hosts)\n\
-             \x20 1  Ben's MacBook Pro      M4 Max 48 GB     host\n\
-             \x20 2  Anna's MacBook Pro     M4 Pro 48 GB     battery\n\
-             \x20 waiting to join: Dana's MacBook Air · code 482 913 · mrun pool admit \"Dana's MacBook Air\"\n\
+             \x20 1  Ben's MacBook Pro      b0e1f2a3  M4 Max 48 GB     host\n\
+             \x20 2  Anna's MacBook Pro     a11a0000  M4 Pro 48 GB     battery\n\
+             \x20 3  Anna's MacBook Pro     a22a0000  M4 Pro 48 GB     adapter\n\
+             \x20 waiting to join: Dana's MacBook Air · code 482 913 · mrun pool admit da0a0000\n\
              Nearby\n\
-             \x20 Chris's pool           2 Macs  qwen3.6\n"
+             \x20 Chris's pool           c0c00000  2 Macs  qwen3.6\n"
         );
         assert_eq!(render(&json!({"pool": null})), "This Mac is in no pool.\n");
+        let member = json!({"pool": {"role": "member", "name": "Ben's pool",
+            "host": {"mac_id": "b0e1f2a3c4d5e6f7", "name": "Ben's MacBook Pro"}}});
+        assert_eq!(
+            render(&member),
+            "Ben's pool (hosted by Ben's MacBook Pro, b0e1f2a3)\n"
+        );
+    }
+
+    #[test]
+    fn a_name_two_macs_share_is_refused_and_an_id_decides() {
+        let macs = [
+            json!({"mac_id": "a11a000000000000", "name": "Anna's Mac"}),
+            json!({"mac_id": "a22a000000000000", "name": "anna's mac"}),
+            // Calls itself by the id of another.
+            json!({"mac_id": "e33e000000000000", "name": "a11a0000"}),
+            json!({"mac_id": "e44e000000000000", "name": "a11a000000000000"}),
+        ];
+        let find = |wanted: &str| pick(&macs, wanted, "mac_id", &["name"]);
+        let id = |wanted: &str| find(wanted).unwrap().map(|m| m["mac_id"].clone());
+        let error = find("Anna's Mac").unwrap_err().to_string();
+        assert!(
+            error.contains("a11a000000000000") && error.contains("a22a000000000000"),
+            "{error}"
+        );
+        assert_eq!(id("a22a0000"), Some(json!("a22a000000000000")));
+        assert!(find("a11a0000").is_err(), "an id and a name");
+        assert_eq!(
+            id("a11a000000000000"),
+            Some(json!("a11a000000000000")),
+            "the whole id wins over a name"
+        );
+        assert_eq!(id("a22"), None, "too short for an id");
+        // The same Mac in both lists is one.
+        let twice = [macs[0].clone(), macs[0].clone()];
+        assert!(pick(&twice, "Anna's Mac", "mac_id", &["name"]).is_ok_and(|m| m.is_some()));
     }
 }

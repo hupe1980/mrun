@@ -1,12 +1,12 @@
-//! The markdown report of a run (005 contract, D038): Method, Machine, Systems, Summary
+//! The markdown report of a run (contract): Method, Machine, Systems, Summary
 //! (headline comparisons), cells per suite, Comparability, Unverified profiles, Warnings, and
 //! Losing cells, always present (possibly "none"): every comparison where mrun is slower.
 //!
 //! The report measures speed and lists quality signals; it never recommends a default model or
-//! system. That decision belongs to the client gate (002 pass rate per tier, speed only as a
+//! system. That decision belongs to the client gate (pass rate per tier, speed only as a
 //! tie-break), and the Method section says so.
 
-use crate::bench::result::{Cell, CellStatus, Comparison, RunResult};
+use crate::bench::result::{Cell, CellStatus, Comparison, Replies, RunResult};
 use std::fmt::Write;
 
 fn fmt_value(v: Option<f64>, unit: &str) -> String {
@@ -40,7 +40,10 @@ fn comparison_row(out: &mut String, c: &Comparison) {
         c.cell,
         c.scope.as_deref().unwrap_or("all turns"),
         c.system,
-        c.n,
+        match c.drifted {
+            Some(drifted) if drifted > 0 => format!("{} ({drifted} drifted)", c.n),
+            _ => c.n.to_string(),
+        },
         c.speedup,
         c.ci_low,
         c.ci_high,
@@ -63,16 +66,36 @@ pub fn render(result: &RunResult) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# mrun bench — {}\n", result.started_at);
     out.push_str("## Method\n\n");
+    let own = result.method.replies == Replies::Own;
+    let replies = if own {
+        "Replies: own. The next request carries the reply the system itself just gave, with the recorded tool results pointed at its call ids, so each system can reuse what it generated, as with a live agent. A reply that calls other tools than the recording is replaced by the recorded one and counted as forced. Replies stop naturally, so agent cells measure time to first token only. Prompts differ between systems: turns are paired by position, and a turn whose prompts differ by more than 10 % is not compared (counted as drifted). These numbers are not comparable with a recorded-reply run."
+    } else {
+        "Replies: recorded. Every request carries the recorded conversation, including the recorded replies (not the system's own), so all systems see identical prompts and reuse is measured up to the previous reply."
+    };
     let _ = writeln!(
         out,
-        "Agent traces are replayed in recorded order with each system's cache on and reset before every repetition. Every request carries the recorded conversation, including the recorded replies (not the system's own), so all systems see identical prompts and reuse is measured up to the previous reply. Every system gets the same context length. Repetitions: synthetic {}, cancel {}, agent {}.\n",
+        "Agent traces are replayed in recorded order with each system's cache on and reset before every repetition. {replies} Every system gets the same context length. Repetitions: synthetic {}, cancel {}, agent {}.\n",
         result.method.reps.synthetic, result.method.reps.cancel, result.method.reps.agent
     );
-    out.push_str("Validity: a session (one replay of a trace) with any failed, truncated or ended-early turn (more than 10 % short of the forced length) is excluded as a whole and listed as incomplete. Truncation is detected with a canary line at the start of the prompt, measured in each system's own tokens. Timing uses a forced output length (ignore-EOS where supported; replies that stop short by at most 10 % are counted as short replies); quality signals (malformed tool calls, early EOS) come from a separate natural-stop pass with the client's own limit. Traces with auxiliary requests recorded beside a main turn replay them at their recorded offsets in parallel (concurrent class) and report main and auxiliary TTFT separately.\n\n");
+    let (invalid, timing) = if own {
+        (
+            "failed, truncated or cut-off turn",
+            "Synthetic timing uses a forced output length (ignore-EOS where supported)",
+        )
+    } else {
+        (
+            "failed, truncated or ended-early turn (more than 10 % short of the forced length)",
+            "Timing uses a forced output length (ignore-EOS where supported; replies that stop short by at most 10 % are counted as short replies)",
+        )
+    };
+    let _ = writeln!(
+        out,
+        "Validity: a session (one replay of a trace) with any {invalid} is excluded as a whole and listed as incomplete. Truncation is detected with a canary line at the start of the prompt, measured in each system's own tokens. {timing}; quality signals (malformed tool calls, early EOS) come from a separate natural-stop pass over the recorded conversation with the client's own limit. Traces with auxiliary requests recorded beside a main turn replay them at their recorded offsets in parallel (concurrent class) and report main and auxiliary TTFT separately.\n"
+    );
     out.push_str("Splicing: mrun's splice hit rate per client counts natural-stop-pass requests whose current turn holds an earlier assistant reply and for which mrun spliced (its `/mrun/status` `cache.spliced_tokens_total` grew). Under recorded-reply replay a splice needs the recorded reply to equal mrun's own, so the rate is a lower bound.\n\n");
     let _ = writeln!(
         out,
-        "Comparisons: mrun's speed-up (> 1: mrun faster). Agent cells take the geometric mean of per-turn TTFT ratios over the turns every compared system completed, overall and per turn kind, and of session-time ratios over the repetitions valid for both; synthetic cells compare medians. Intervals are bootstrap 95 % ({} resamples, seed {}); \"within-noise\" means the interval includes 1.\n",
+        "Comparisons: mrun's speed-up (> 1: mrun faster). Agent cells take the geometric mean of per-turn TTFT ratios over the turns every compared system completed, overall and per turn kind, and of session-time ratios over the repetitions valid for both; synthetic cells compare medians. Intervals are bootstrap 95 % ({} resamples, seed {}); agent intervals resample whole conversations, because the turns of one are not independent. \"within-noise\" means the interval includes 1, \"too-few\" that fewer than five conversations were paired.\n",
         result.method.resamples, result.method.seed
     );
     out.push_str("This report measures speed only. It does not choose a default model or system: the per-machine default is decided by the client gate (pass rate per tier, speed only as a tie-break). It is published whatever it shows; no cell blocks a release.\n\n");
@@ -220,12 +243,18 @@ fn agent_section(out: &mut String, result: &RunResult) {
         let complete = c.complete_sessions.unwrap_or(0);
         let _ = writeln!(
             out,
-            "\n### {} on {}\n\nComplete sessions {} of {}, session {}",
+            "\n### {} on {}\n\nComplete sessions {} of {}, {}",
             c.cell,
             c.system,
             complete,
             complete as usize + c.incomplete.len(),
-            fmt_value(c.session_s, "s"),
+            match c.own_replies {
+                Some(own) => format!(
+                    "own replies carried {}, forced to the recording {}",
+                    own.carried, own.forced
+                ),
+                None => format!("session {}", fmt_value(c.session_s, "s")),
+            }
         );
         for f in &c.incomplete {
             let _ = writeln!(out, "- session {} excluded: {}", f.rep, f.error);
@@ -391,6 +420,7 @@ pub(crate) mod tests {
             ],
             method: Method {
                 replay: "in-order".into(),
+                replies: Replies::Recorded,
                 reps: Reps {
                     synthetic: 5,
                     cancel: 50,

@@ -1,4 +1,4 @@
-//! Finding pools on the local network (026 R5): a host announces `_mrun-pool._tcp` with its
+//! Finding pools on the local network: a host announces `_mrun-pool._tcp` with its
 //! pool's name, its own name and id, member count, planned model and protocol version, only
 //! while it hosts; a Mac looking for pools browses for a moment and announces nothing.
 
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 pub const SERVICE: &str = "_mrun-pool._tcp.local.";
 /// The pool protocol; a Mac with another refuses to join (E063).
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// A pool as announced.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -41,11 +41,22 @@ impl Announced {
         txt
     }
 
+    /// `None` for an announcement mrun could not show as it is: anyone on the network sends these.
     pub fn from_txt(txt: &HashMap<String, String>, addresses: Vec<String>) -> Option<Self> {
+        let id = txt.get("id")?;
+        if id.len() != 16
+            || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            || !["name", "host", "model"]
+                .iter()
+                .filter_map(|key| txt.get(*key))
+                .all(|text| super::join::printable(text))
+        {
+            return None;
+        }
         Some(Self {
             name: txt.get("name")?.clone(),
             host: txt.get("host")?.clone(),
-            host_id: txt.get("id")?.clone(),
+            host_id: id.clone(),
             members: txt.get("members")?.parse().ok()?,
             model: txt.get("model").cloned().filter(|m| !m.is_empty()),
             protocol: txt.get("v")?.parse().ok()?,
@@ -150,6 +161,15 @@ mod tests {
         let mut old = txt.clone();
         old.insert("v".into(), "0".into());
         assert!(!Announced::from_txt(&old, vec![]).unwrap().compatible());
+        for (key, bad) in [
+            ("name", "Ben\u{1b}[2Js pool"),
+            ("host", "Ben\u{202e}cba"),
+            ("id", "0123"),
+        ] {
+            let mut odd = txt.clone();
+            odd.insert(key.into(), bad.into());
+            assert_eq!(Announced::from_txt(&odd, vec![]), None, "{key}");
+        }
         old.remove("name");
         assert_eq!(Announced::from_txt(&old, vec![]), None);
     }

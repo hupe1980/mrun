@@ -1,9 +1,10 @@
 <script lang="ts">
-  // One tool call in a reply (028 FR-004): a sentence ("Run cargo test", "Edit src/a.rs") with
+  // One tool call in a reply: a sentence ("Run cargo test", "Edit src/a.rs") with
   // the server, then while asking what exactly will happen (the command, the diff, the host it
   // reaches) and Deny / Always / Allow, ⏎ allowing and Esc denying. A call the sandbox stopped
-  // shows what it was denied and "Allow …" (FR-009). Done calls fold to one line; a click shows
-  // the result.
+  // shows what it was denied and "Allow …". Done calls fold to one line and any images;
+  // a click shows the result, and the images large.
+  import { here } from "../lib/machine";
   import { describe, tools } from "../lib/tools.svelte";
   import type { ToolCall } from "../lib/types";
   import Symbol from "./Symbol.svelte";
@@ -11,12 +12,15 @@
   let {
     call,
     on = [],
+    vision = false,
     ondecide,
     onallow,
   }: {
     call: ToolCall;
     /** The servers on in this chat. */
     on?: string[];
+    /** The served model reads images; else it gets a note in their place. */
+    vision?: boolean;
     ondecide?: (id: string, decision: "once" | "always" | "deny" | "retry" | "continue") => void;
     onallow?: (id: string, index: number) => void;
   } = $props();
@@ -80,7 +84,7 @@
     {:else if d.body?.text}
       <pre class="body">{d.body.text}</pre>
     {/if}
-    {#if d.reaches}<p class="note"><Symbol name="globe" size={12} /> This sends the call to {d.reaches}, beyond this Mac.</p>{/if}
+    {#if d.reaches}<p class="note"><Symbol name="globe" size={12} /> This sends the call to {d.reaches}, beyond {here}.</p>{/if}
     <div class="buttons">
       <span class="hint">⏎ Allow · ⌥⏎ Always · Esc Deny</span>
       <button class="btn" onclick={() => ondecide?.(call.id, "deny")}>Deny</button>
@@ -99,8 +103,16 @@
       <button class="btn" onclick={() => ondecide?.(call.id, "continue")}>Continue Without</button>
       <button class="btn primary" bind:this={allowBtn} onclick={() => ondecide?.(call.id, "retry")}>Run Again</button>
     </div>
-  {:else if open && call.result !== undefined}
+  {:else if open && (call.result || (call.result !== undefined && !call.images?.length))}
     <pre class="body result">{call.result || "(no output)"}</pre>
+  {/if}
+  {#if call.images?.length && call.state !== "asking" && call.state !== "running"}
+    <div class="images" class:open>
+      {#each call.images as image, i (i)}
+        <img src="data:{image.media};base64,{image.data}" alt="Image {i + 1} of {call.images.length} from {server?.name ?? call.name.split('__')[0]}" />
+      {/each}
+    </div>
+    {#if !vision}<p class="unread"><Symbol name="warning" size={12} /> The served model reads no images; it gets a note instead.</p>{/if}
   {/if}
 </div>
 
@@ -223,6 +235,31 @@
     font: 12px/1.45 var(--mono);
     white-space: pre-wrap;
     word-break: break-word;
+  }
+  .images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 0 10px 10px;
+  }
+  .images img {
+    display: block;
+    max-width: 100%;
+    max-height: 120px;
+    border-radius: var(--r-sm);
+    box-shadow: 0 0 0 0.5px var(--separator);
+    object-fit: contain;
+  }
+  .images.open img {
+    max-height: 480px;
+  }
+  .unread {
+    margin: 0 10px 10px;
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    color: var(--muted);
+    font-size: 12px;
   }
   .diff del,
   .diff ins {

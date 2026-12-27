@@ -1,6 +1,6 @@
 +++
 title = "Configuration"
-description = "The optional config file, MRUN_* environment variables, flags, and where mrun keeps its files."
+description = "Configure mrun with a TOML file, MRUN_* environment variables or flags, and find where it keeps its files."
 weight = 90
 +++
 
@@ -38,8 +38,7 @@ temperature = 0.2
 [cloud]                  # mrun cloud up
 idle-stop = "30m"
 max-runtime = "8h"
-retry = "1h"
-any-cloud = true
+community = true
 max-price = 2.6
 
 [bench]
@@ -55,17 +54,15 @@ reps = 5
   `30`), numbers and booleans unquoted. A list (`["a", "b"]`) only for flags that repeat
   (`bench.system`, `run.stop`).
 - **Booleans** can be switched off on the command line: every boolean preference flag takes
-  `--flag[=<BOOL>]`, so `--any-cloud=false` overrides `any-cloud = true` in the file, and plain
-  `--any-cloud` stays `true`.
-- **Dependent settings** count as given: `retry` in the file lets `--max-price` alone on the command
-  line work, and `[cloud] model` makes `cloud up`'s `--model` optional.
+  `--flag[=<BOOL>]`, so `--community=false` overrides `community = true` in the file, and plain
+  `--community` stays `true`.
 - **`serve --detach`** passes the values it resolved to the background server, which does not read
   the file again.
 
 Not settable: confirmations and one-shot actions (`yes`, `check`, `dry-run`, `write`, `restore`,
 `record`, `trace`, `out`, `follow`, `info`), output formats (`json`, `quiet`, `verbose`), remote mode
 (`serve --relay`: only `mrun cloud up` starts it), secrets (the RunPod key comes from
-`RUNPOD_API_KEY`, `.env` or the Keychain) and addresses (mrun binds to 127.0.0.1 only). Such keys get a warning
+`RUNPOD_API_KEY` or the Keychain) and addresses (mrun binds to 127.0.0.1 only). Such keys get a warning
 like any unknown key.
 
 ### Mistakes
@@ -106,11 +103,10 @@ queue-wait-s = 240          # default
 ...
 
 [cloud]
+community = true            # file:17
+max-price = 2.6             # file:18
 idle-stop = "30m"           # file:15
 max-runtime = "8h"          # file:16
-retry = "1h"                # file:17
-max-price = 2.6             # file:19 (needs retry)
-any-cloud = true            # file:18 (needs retry)
 ```
 
 For completion in editors (Taplo, Even Better TOML), save the schema and point the file at it:
@@ -161,10 +157,11 @@ mrun also reads the Hugging Face variables `HF_HOME`, `HF_HUB_CACHE`, `HF_ENDPOI
 | `~/.mrun/manifests` | One manifest per pulled model: pinned revision and file hashes | `MRUN_HOME` |
 | `~/.mrun/models/<org>--<name>/<revision>/` | The model's files, weights aligned to be mapped from disk | `MRUN_HOME` |
 | `~/.mrun/mcp.json` | Tool servers of mrun's chats (mode 0600); mrun writes it only for `mcp import`, `add` and `allow` | `MRUN_HOME` |
+| `~/.mrun/mcp/<name>/` | The folder a local tool server works in, unless it has a `cwd` or `sandbox.workspace` | `MRUN_HOME` |
 | `~/.mrun/server.log` | Log of background servers (all ports), moved to `server.log.1` at 10 MB | `MRUN_HOME` |
 | `~/.mrun/server-<port>.pid` | Pid of the background server on that port | `MRUN_HOME` |
 | `~/.mrun/claude/settings.json` | Claude Code settings file suggested or written by `connect` | `MRUN_HOME` |
-| `~/.mrun/backups/<client>/` | Backups made by `connect --write`, used by `connect --restore` | `MRUN_HOME` |
+| `~/.mrun/backup/<client>/` | Backups made by `connect --write`, used by `connect --restore` | `MRUN_HOME` |
 | `~/.mrun/calibration.toml` | Prefill chunk calibration per device and model, reused on later starts | `MRUN_HOME` |
 | `~/.mrun/logs/cloud-<pod id>.log` | Full pod log saved by a failed `cloud up` | `MRUN_HOME` |
 | `~/.codex/mrun.config.toml` | The Codex profile written by `connect --write` (`launch` passes the same settings as `-c` overrides) | `CODEX_HOME` |

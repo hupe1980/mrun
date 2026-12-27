@@ -1,4 +1,4 @@
-"""mlx-lm 0.32.0 reference speeds for `bench_engine` (R16, SC-002, SC-003); run by
+"""mlx-lm 0.32.0 reference speeds for `bench_engine`; run by
 `scripts/bench_reference.sh`.
 
 Feeds the same prompt ids as `crates/mrun-engine/examples/bench_engine.rs` (`prompt_ids`) through

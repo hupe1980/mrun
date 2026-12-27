@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mlx-lm 0.32.0 reference speeds on the same weights and prompt ids as `bench_engine` (001 R16).
+# mlx-lm 0.32.0 reference speeds on the same weights and prompt ids as `bench_engine`.
 #
 #   scripts/bench_reference.sh <model-dir-or-repo> [--depths 1024,16384] [--decode 128] [--runs 2]
 #

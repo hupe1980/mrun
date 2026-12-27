@@ -42,8 +42,6 @@ pub enum IdentityError {
     Io { path: PathBuf, source: io::Error },
     #[error("{path} is not valid JSON: {message}")]
     Json { path: PathBuf, message: String },
-    #[error("cannot write identity cache {path}: {message}")]
-    Cache { path: PathBuf, message: String },
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
@@ -80,7 +78,7 @@ pub fn identify_with(
         move |source| IdentityError::Io { path, source }
     };
     let dir = fs::canonicalize(dir).map_err(io_err(dir))?;
-    let mut cache = load_cache(cache_path)?;
+    let mut cache = load_cache(cache_path);
     let mut names = Vec::new();
     for entry in fs::read_dir(&dir).map_err(io_err(&dir))? {
         let name = entry
@@ -120,7 +118,8 @@ pub fn identify_with(
         .models
         .insert(key, value.clone())
         .filter(|previous| *previous != value);
-    store_cache(cache_path, &cache)?;
+    // Not fatal: the next start hashes the files again.
+    let _ = store_cache(cache_path, &cache);
     Ok(Identity {
         value,
         changed_from,
@@ -268,37 +267,26 @@ fn inode(_meta: &fs::Metadata) -> u64 {
     0
 }
 
-/// The cache, or an empty one when it is missing or unreadable as TOML (it is rebuilt).
-fn load_cache(path: &Path) -> Result<Cache, IdentityError> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(toml::from_str(&text).unwrap_or_default()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Cache::default()),
-        Err(source) => Err(IdentityError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
+/// The cache, or an empty one when it is missing or unreadable (it is rebuilt).
+fn load_cache(path: &Path) -> Cache {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
-fn store_cache(path: &Path, cache: &Cache) -> Result<(), IdentityError> {
-    let io_err = |source| IdentityError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
+fn store_cache(path: &Path, cache: &Cache) -> io::Result<()> {
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    fs::create_dir_all(dir).map_err(io_err)?;
-    let text = toml::to_string(cache).map_err(|error| IdentityError::Cache {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
+    fs::create_dir_all(dir)?;
+    let text = toml::to_string(cache).map_err(io::Error::other)?;
     // A uniquely named temp file per writer, renamed into place: concurrent writers never
     // interleave, and the last rename wins.
-    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(io_err)?;
-    temp.write_all(text.as_bytes()).map_err(io_err)?;
-    temp.persist(path).map_err(|error| io_err(error.error))?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(text.as_bytes())?;
+    temp.persist(path)?;
     Ok(())
 }
 
@@ -468,6 +456,9 @@ mod tests {
         assert_eq!(second.value, first.value);
         assert_eq!(second.changed_from, None, "no previous record survives");
         assert!(toml::from_str::<Cache>(&fs::read_to_string(&cache).unwrap()).is_ok());
+        // A cache that cannot be read or written (here a directory) refuses no model.
+        let blocked = identify(&dir, root.path()).unwrap();
+        assert_eq!(blocked.value, first.value);
     }
 
     #[test]

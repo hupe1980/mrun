@@ -1,4 +1,4 @@
-//! Syntax registry (FR-032, data-model "Syntax"): per [`SyntaxId`] the parser, the template
+//! Syntax registry (data-model "Syntax"): per [`SyntaxId`] the parser, the template
 //! check, argument kind and history rule. No syntax-specific logic lives outside its parser and
 //! its entry here.
 
@@ -10,7 +10,7 @@ use crate::chat::tokenizer::Tokenizer;
 use serde_json::json;
 use std::collections::HashSet;
 
-/// How a syntax carries tool-call arguments (FR-004).
+/// How a syntax carries tool-call arguments.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArgKind {
     /// The model's own JSON text: streamed as it arrives (Chat, Responses).
@@ -19,7 +19,7 @@ pub enum ArgKind {
     Synthesized,
 }
 
-/// How history arguments are passed to the template (T004b).
+/// How history arguments are passed to the template.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryArgs {
     /// Strings rendered verbatim (byte-stable re-render).
@@ -98,7 +98,7 @@ impl ChatSyntax {
     }
 }
 
-/// The template does not render the family's syntax (load refused, FR-032).
+/// The template does not render the family's syntax (load refused).
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 #[error(
     "chat template does not render the {syntax} tool-call syntax; missing: {}",
@@ -138,7 +138,7 @@ pub fn check_template(
     }
 }
 
-/// The fixed probe conversation (010 R8): a user turn, then one call to `mrun_probe` with empty
+/// The fixed probe conversation: a user turn, then one call to `mrun_probe` with empty
 /// arguments, with `mrun_probe` declared as the only tool.
 fn probe() -> (serde_json::Value, RenderOptions) {
     let messages = json!([
@@ -163,7 +163,7 @@ fn probe() -> (serde_json::Value, RenderOptions) {
     (messages, options)
 }
 
-/// The load-time template check (FR-032): renders the probe conversation with the model's own
+/// The load-time template check: renders the probe conversation with the model's own
 /// template and checks it against `syntax` and the tokenizer's added tokens. A template that
 /// fails to render the probe is refused the same way (its signature is missing).
 pub fn check_loaded(

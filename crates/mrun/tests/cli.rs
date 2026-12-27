@@ -1,4 +1,4 @@
-//! The client-side commands of 004 against a server started in-process: `connect` (also
+//! The client-side commands against a server started in-process: `connect` (also
 //! `--write`/`--restore`), `launch --dry-run`, `ps` (also `--watch`), `doctor`, `stop`, `logs`,
 //! `serve --detach`, bare `mrun` and `completions`.
 
@@ -198,7 +198,7 @@ async fn each_client_is_refused_below_its_minimum_context() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // Below Claude Code's and OpenCode's 64K minimum launch refuses (FR-027, D048).
+    // Below Claude Code's and OpenCode's 64K minimum launch refuses.
     for client in ["claude-code", "opencode"] {
         let out = mrun(
             home.path(),
@@ -440,7 +440,7 @@ async fn stop_reaches_a_foreground_server_but_checks_its_process() {
     assert!(!stderr.contains("--detach"), "{stderr}");
 }
 
-/// T017: `launch` waits for a loading server instead of starting another, and offers a restart
+/// `launch` waits for a loading server instead of starting another, and offers a restart
 /// (never without consent) when another model is served.
 #[tokio::test]
 async fn launch_waits_for_a_loading_server_and_asks_before_a_restart() {
@@ -519,7 +519,7 @@ async fn launch_waits_for_a_loading_server_and_asks_before_a_restart() {
     server.shutdown().await.unwrap();
 }
 
-/// T017: with no server, `launch` asks once before starting one; without a terminal it refuses
+/// With no server, `launch` asks once before starting one; without a terminal it refuses
 /// and names `--yes`, starting nothing.
 #[tokio::test]
 async fn launch_asks_before_starting_a_server() {
@@ -584,7 +584,7 @@ async fn bare_mrun_prints_status_and_next_steps() {
     assert!(text.contains("next:\n  mrun launch claude-code"), "{text}");
 }
 
-/// T020: bare `mrun` shows the loading time while loading and the context while serving.
+/// Bare `mrun` shows the loading time while loading and the context while serving.
 #[tokio::test]
 async fn bare_mrun_shows_loading_time_and_context() {
     let (open, mut server) = loading_server(105_000).await;
@@ -617,7 +617,7 @@ async fn bare_mrun_shows_loading_time_and_context() {
     server.shutdown().await.unwrap();
 }
 
-/// T032: `--help` shows examples for bare `mrun`, `launch` without a client and `run` without a
+/// `--help` shows examples for bare `mrun`, `launch` without a client and `run` without a
 /// model.
 #[tokio::test]
 async fn help_shows_the_short_forms() {
@@ -630,7 +630,7 @@ async fn help_shows_the_short_forms() {
         ),
         (
             vec!["run", "--help"],
-            "  mrun run                 this Mac's default model",
+            "  mrun run                 this machine's default model",
         ),
         (vec!["stop", "--help"], "  mrun stop\n"),
     ] {
@@ -656,15 +656,13 @@ async fn doctor_and_completions() {
         "{text}"
     );
     assert!(text.contains("no model is pulled yet"), "{text}");
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    let serves = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        || cfg!(all(target_os = "linux", feature = "engine"));
+    if !serves {
         // A failed check (the platform): exit 7.
-        assert_eq!(
-            out.status.code(),
-            Some(7),
-            "not an Apple Silicon Mac: {text}"
-        );
+        assert_eq!(out.status.code(), Some(7), "cannot serve here: {text}");
     }
-    // The hardware report (D060): Markdown, exit 0, the home directory shown as `~`.
+    // The hardware report: Markdown, exit 0, the home directory shown as `~`.
     let out = mrun(
         home.path(),
         &strings(&["doctor", "--report", "--port", &port]),
@@ -712,7 +710,7 @@ async fn cache_clear_reports_and_quiet_silences_info() {
     server.shutdown().await.unwrap();
 }
 
-/// FR-032: `mrun run` refuses a model whose chat template does not render its family's tool-call
+/// `mrun run` refuses a model whose chat template does not render its family's tool-call
 /// syntax (here the Hermes-rendering Qwen3 template on a `qwen3_moe` config, which needs Qwen XML),
 /// naming family, syntax and the missing marker, before any weights are read (exit 3).
 #[tokio::test]
@@ -746,7 +744,7 @@ async fn run_refuses_a_template_without_the_family_syntax() {
     assert!(stderr.contains("<function=mrun_probe>"), "{stderr}");
 }
 
-/// 026 T029: a part (a pool stage's layers only) is listed, but does not run as a model.
+/// A part (a pool stage's layers only) is listed, but does not run as a model.
 #[tokio::test]
 async fn a_part_is_not_a_model_to_run() {
     let home = tempfile::tempdir().unwrap();

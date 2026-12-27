@@ -18,20 +18,12 @@ mrun launch codex --check
 mrun launch claude-code --model qwen3.6 --check --json
 ```
 
-A check looks for the executable and asks the local server about its model and context.
-It never starts the client, changes settings, follows redirects or downloads files.
-A stopped server can only give an estimate from local metadata. A missing client is a
-blocker even if the server is down. Check again after installing it.
+`--check` looks for the client and asks the local server about its model and context. It starts nothing,
+downloads nothing and changes no settings. **Ready** means a matching server is running with enough
+context. Without a running server the context is an estimate.
 
-**Ready** requires enough observed context on a matching local server. A timeout,
-foreign listener, pool or rental cannot establish local readiness. Use `mrun ps` to
-review the destination. An estimate cannot guarantee a successful load. The check
-does not run version probes or validate client credentials.
-
-For a different model, pull it first. After confirmation mrun checks the replacement
-and the available memory while the original server is still running. If the server
-changes, launch stops and asks you to review it. There is no automatic rollback
-after a successful stop.
+When `launch` has to switch models, it asks first and checks the memory for the new one while the old
+server still runs. Once the old server has stopped, there is no automatic way back.
 
 `launch` requires at least 65,536 tokens of context for Claude Code and OpenCode, and 32,768 for Codex. If the available context falls short, E040 reports the minimum and, when known, the estimated budget needed.
 
@@ -39,10 +31,10 @@ after a successful stop.
 server's values (else those of this Mac's default model):
 
 - `--write` shows a plan and a diff, asks once, backs up the current file to
-  `~/.mrun/backups/<client>/`, writes atomically (merging only mrun's keys), then probes the server
+  `~/.mrun/backup/<client>/`, writes atomically (merging only mrun's keys), then probes the server
   (`/health` and `/v1/models`). Claude Code, Codex and OpenCode only.
-- `--restore` puts the newest backup back (or removes a file mrun created), with the same diff and
-  confirmation.
+- `--restore` undoes that, with a diff and confirmation: it puts the newest backup back or removes a
+  file mrun created. In a file you changed since, it removes only mrun's keys and keeps your edits.
 - `-y` answers the confirmation; `--json` prints the client's state and the files changed (or that
   `--write` would change).
 
@@ -59,23 +51,24 @@ After `mrun cloud up`, `launch` and `connect` use the remote model's id and cont
 
 ## Client gate
 
-**Qwen3.6-35B-A3B 4-bit passed all three client gates.** Each client ran ten coding
-tasks three times using `mrun launch` on a 48 GB M4 Pro with one lane, a 29 GiB
-budget and speculation off. The [0.10.0 candidate](https://github.com/hupe1980/mrun/commit/fe204bfe14dab2c0f72c2a7ad426354f0cfd05c3)
-was tested on 18 December 2026.
+The client gate checks that agents finish real work with a local model: ten coding tasks, three times each,
+through `mrun launch`. A pass needs a correct edit, a clean client exit and a completed request on the
+expected API.
 
-| Client | Passed | Wilson 95% interval |
+With `qwen3.6` (Qwen3.6-35B-A3B, 4-bit), every client passed all 30 trials on a 48 GB M4 Pro:
+
+| Client | Passed | Wilson 95 % interval |
 | --- | ---: | ---: |
-| Claude Code 2.1.332 | 29/30 | 0.833–0.994 |
+| Claude Code 2.1.352 | 30/30 | 0.886–1.000 |
 | Codex 0.163.0 | 30/30 | 0.886–1.000 |
 | OpenCode 2.5.1 | 30/30 | 0.886–1.000 |
 
-A pass requires a correct edit, a clean client exit and a completed request on the
-expected API. The independent grader rejected one Claude Code test-writing attempt.
-Each client needs a lower bound of at least 0.8. These results cover the default
-model only. **qwen3.5 remains a preview.**
+The same tasks also passed 30 of 30 times per client on an [NVIDIA L40S](@/docs/nvidia.md#tested-on).
+`qwen3.5` does not reach the required 0.8 and is a preview.
 
-[Manifest](../../qualification/2026-12-18/clients/manifest.json) · [Trial records](../../qualification/2026-12-18/clients/observations/trials.jsonl) · [Reproduction instructions](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#client-gate)
+[Manifest](../../qualification/2026-12-27/clients/manifest.json) ·
+[Trial records](../../qualification/2026-12-27/clients/observations/trials.jsonl) ·
+[Run it yourself](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#client-gate)
 
 ## Claude Code
 
@@ -107,6 +100,8 @@ model only. **qwen3.5 remains a preview.**
 - `--disallowedTools WebSearch`: WebSearch runs on Anthropic's servers (`connect` writes it as a
   permission deny rule).
 
+A PDF that Claude Code attaches is replaced by a note to the model; text documents are read.
+
 `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` is not set: Claude Code would hide model ids without
 `claude` or `anthropic`.
 
@@ -126,7 +121,7 @@ are refused (E003). `mrun connect codex` prints the same setup as the profile
 
 Codex sends no output limit, so its requests get the context left after the prompt, at most
 32,768 tokens. Codex resends the conversation every turn; requests that depend on server-stored
-state (`previous_response_id`) are refused.
+state (`previous_response_id`) are refused. `codex exec --output-schema` works together with tools.
 
 ## OpenCode
 
@@ -135,7 +130,9 @@ written: an OpenAI-compatible provider named `mrun` at `http://127.0.0.1:8484/v1
 context, input and output limits, and image input when the server reads images.
 
 - **`--standalone`**: OpenCode starts a private server that reads this configuration instead of
-  its shared background service. Pass `--standalone` or `--server` yourself to override.
+  its shared background service. Pass `--standalone` or `--server` yourself to override. OpenCode
+  1.x, which `npm install opencode-ai` still installs, always starts its own server, so `launch`
+  leaves the option out.
 - **`small_model`**: titles and other side tasks go to the same model without thinking
   (`<model>-no-thinking`, which sends `chat_template_kwargs.enable_thinking: false`), so a title
   cannot think until the output limit while your request waits.
@@ -143,8 +140,8 @@ context, input and output limits, and image input when the server reads images.
   JavaScript that calls tools. All direct tools stay. Give each MCP server `"codemode": false` to
   expose its tools directly.
 
-`connect opencode` prints the same provider for `~/.config/opencode/opencode.json`. Its top-level
-`"model"` makes mrun the default everywhere; leave it out to pick mrun with `/models`. After
+`connect opencode` prints the same provider for `~/.config/opencode/opencode.json`; pick the model
+with `/models`. After
 `connect --write`, run `opencode service restart` (or quit every OpenCode window).
 
 ## Crush and Zed

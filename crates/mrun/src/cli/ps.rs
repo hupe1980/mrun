@@ -1,7 +1,7 @@
-//! `mrun ps`: the running server's model, budget, requests and cache, from `/mrun/status`
-//! (004 FR-008), with one line per queued and running request (012 FR-008). `--watch` redraws
-//! every 500 ms on a terminal and prints one JSON line per second otherwise (012 FR-009,
-//! contract `mrun ps --watch`); Ctrl-C ends it with exit 0.
+//! `mrun ps`: the running server's model, budget, requests and cache, from `/mrun/status`,
+//! with one line per queued and running request. `--watch` redraws
+//! every 500 ms on a terminal and prints one JSON line per second otherwise;
+//! Ctrl-C ends it with exit 0.
 
 mod compare;
 use crate::cli::server;
@@ -64,10 +64,10 @@ pub fn run(args: PsArgs) -> u8 {
     }
 }
 
-/// `--sessions`: a line per session, newest first, then one per row (025 contract).
+/// `--sessions`: a line per session, newest first, then one per row (contract).
 pub fn render_sessions(body: &Value) -> String {
     if body["remote"] == true {
-        return "session replay covers models on this Mac\n".into();
+        return "session replay covers models on this machine\n".into();
     }
     let sessions = body["sessions"]
         .as_array()
@@ -285,7 +285,7 @@ fn gib(bytes: &Value) -> String {
     )
 }
 
-/// The remote-mode view (013 FR-012, US2): backend, pod, cost, idle timer, privacy note.
+/// The remote-mode view: backend, pod, cost, idle timer, privacy note.
 fn render_remote(status: &Value) -> String {
     use crate::remote::human_duration;
     let pod = &status["pod"];
@@ -405,7 +405,7 @@ pub fn render(status: &Value) -> String {
         ));
     }
     match (&status["active"], status["requests"].as_array()) {
-        // Servers with per-request status (012): one line each.
+        // Servers with per-request status: one line each.
         (_, Some(requests)) if !requests.is_empty() => {
             for request in requests {
                 out.push_str(&request_line(request));
@@ -551,7 +551,7 @@ mod tests {
             render_sessions(&json!({"sessions": []})),
             "no sessions yet\n"
         );
-        assert!(render_sessions(&json!({"remote": true})).contains("on this Mac"));
+        assert!(render_sessions(&json!({"remote": true})).contains("on this machine"));
     }
 
     #[test]

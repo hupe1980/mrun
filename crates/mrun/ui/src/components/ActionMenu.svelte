@@ -1,6 +1,6 @@
 <script lang="ts">
   // The "…" menu on a row: its actions, and always "Copy as Command" with the exact CLI command
-  // the UI runs (FR-004): the UI teaches the CLI and never does what the CLI cannot.
+  // the UI runs: the UI teaches the CLI and never does what the CLI cannot.
   import { host } from "../lib/api";
   import Symbol from "./Symbol.svelte";
 

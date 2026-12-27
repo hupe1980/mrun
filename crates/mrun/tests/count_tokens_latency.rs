@@ -1,5 +1,5 @@
-//! SC-009 (002 T074): counting a 60K-token conversation whose prefix was rendered before takes
-//! ≤ 50 ms, because the segment memo re-encodes only the new turns (FR-046).
+//! Counting a 60K-token conversation whose prefix was rendered before takes
+//! ≤ 50 ms, because the segment memo re-encodes only the new turns.
 //!
 //! The portable case runs everywhere on the BPE fixture with a generous bound; the precise one
 //! needs the real Qwen3.5 tokenizer and template in the Hugging Face cache and a release build:

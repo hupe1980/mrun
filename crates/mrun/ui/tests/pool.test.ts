@@ -41,7 +41,7 @@ describe("the pool's ring (026)", () => {
   });
 });
 
-describe("the pool beyond the ring (026 US3, US4)", () => {
+describe("the pool beyond the ring", () => {
   const gb = 1e9;
   it("marks a model the Macs together hold, and never for one Mac", () => {
     expect(fitsPool(85 * gb, [64 * gb, 64 * gb])).toBe(true);

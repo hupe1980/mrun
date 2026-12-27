@@ -1,7 +1,7 @@
-//! Image tokens (009). The template writes one `<|image_pad|>` per image; after rendering each
+//! Image tokens. The template writes one `<|image_pad|>` per image; after rendering each
 //! becomes the image's tokens. Their ids are keys above every vocabulary: a block of consecutive
 //! ids per image digest, handed out once per process, so equal ids mean the same image and the
-//! prefix cache needs nothing new to stay exact (FR-006).
+//! prefix cache needs nothing new to stay exact.
 
 use super::image::Image;
 use mrun_engine::ImageSpan;

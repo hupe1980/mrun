@@ -1,6 +1,6 @@
 <script lang="ts" module>
   // Monochrome glyphs in the spirit of SF Symbols (1.6 stroke on a 20-point grid). Decorative
-  // by default: the word next to a symbol carries the meaning (FR-002).
+  // by default: the word next to a symbol carries the meaning.
   const paths: Record<string, string> = {
     now: "M3.5 13.5a6.5 6.5 0 1 1 13 0 M10 13.5l3.2-4.2 M10 13.5h0",
     chat: "M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5a2.5 2.5 0 0 1-2.5 2.5H9l-3.5 3v-3A2.5 2.5 0 0 1 4 10.5z",

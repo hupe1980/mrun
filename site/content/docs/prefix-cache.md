@@ -1,6 +1,6 @@
 +++
 title = "Prefix cache"
-description = "How mrun reuses model state exactly across turns, subagents and tool calls, splices the model's own replies back in, and explains every cache miss."
+description = "How mrun's prompt cache reuses model state exactly across turns, subagents and tool calls, and explains every cache miss."
 weight = 40
 +++
 
@@ -26,6 +26,10 @@ format). The cache lives in memory only and does not survive a restart.
   most a quarter of the state memory; when full, the one closest to its predecessor goes first,
   and the system-and-tools, newest user message and newest reply checkpoints are kept while the
   budget allows. An edited conversation resumes from the nearest checkpoint before the change.
+- **New sessions in another folder.** Agents write the working directory near the end of a system
+  prompt of 10,000 tokens or more. The first session that differs there reads the prompt again, and
+  mrun keeps one more checkpoint shortly before that point. Later sessions, in whatever folder,
+  resume from it.
 - **Interrupted prompts.** A client that gives up during a long prompt and retries resumes from
   the last completed chunk.
 
@@ -67,7 +71,7 @@ system prompt and tools). No prompt text is logged.
 
 | Cause | Meaning | What to do |
 | --- | --- | --- |
-| `new` | The prompt left the cached state before the end of its first message: a new conversation, a subagent, a title request, or a changed system prompt or tool list | Nothing for new conversations; if it happens every turn at message 0, role `system`, check what your client changes there |
+| `new` | The prompt left the cached state before the end of its first message: a new conversation, a subagent, a title request, or a changed system prompt or tool list | Nothing for new conversations (`cached` can still count a shared system prompt); if it happens every turn at message 0, role `system`, check what your client changes there |
 | `diverged` | At least one whole message matched, then the prompt differs: an edited, removed or replaced message, or an earlier turn rendered differently from what the model processed | Expected after edits, retries and once per new user message; if it happens every turn at the same message, check your client |
 | `evicted` | The request continues state that was dropped for memory, under memory pressure, or as a tail too short to keep | More memory, or fewer parallel conversations |
 | `gap` | A hybrid model resumed from a checkpoint more than 256 tokens before the match | Nothing |
@@ -83,13 +87,14 @@ dropped conversations for this and flags when older ones are forgotten
 
 ## Eviction
 
-Branches share the memory budget with the live conversation. When a request needs room, mrun
-drops, in order:
+Branches and idle lanes' conversations share the memory budget with the running ones. When a
+request needs room, mrun drops, in order:
 
-1. one-shot or stale branches, least recently used first;
-2. **protected** branches: conversations with two or more turns used within the last 16 requests,
+1. one-shot or stale conversations, least recently used first;
+2. **protected** ones: conversations with two or more turns used within the last 16 requests,
    such as the main conversation a subagent returns to;
 3. checkpoints, the one closest to its predecessor first, never the one the request resumes from.
+   A new checkpoint that finds no room is skipped.
 
 The live conversation is never evicted while it runs. Under memory pressure, branches go first
 (see [Memory](@/docs/memory.md#under-pressure)).

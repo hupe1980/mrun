@@ -1,11 +1,15 @@
-//! The sandbox local MCP servers run in (028, FR-009): procage (Seatbelt on macOS, Landlock on
-//! Linux) from the server's `sandbox` block. Without a block: its folder read-only, network only
-//! through the cage's proxy to package registries; secrets and persistence locations stay denied by
-//! procage's base profile. Denials come back with procage's suggested change for one-click allow.
+//! The sandbox local MCP servers run in: procage (Seatbelt on macOS, Landlock on
+//! Linux) from the server's `sandbox` block. A server reads and writes a private folder of its
+//! own, where package managers install and cache too; without a block that is all it gets, with
+//! the network only through the cage's proxy to package registries. Secrets and persistence
+//! locations stay denied by procage's base profile, and mrun's and the coding agents' own files
+//! by this one, also inside a folder the entry opens. Denials come back with procage's suggested
+//! change for one-click allow.
 
 use super::config::{Allowed, Sandbox};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 /// A denial the sandbox reported, with the change that would allow it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -59,19 +63,17 @@ impl Fix {
 #[derive(Debug)]
 pub enum Proc {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Caged(
-        Box<procage::native::AsyncChild>,
-        Box<procage::policy::Policy>,
-    ),
+    Caged(Box<procage::AsyncChild>, Box<procage::policy::Policy>),
     Open(tokio::process::Child),
 }
 
 impl Proc {
-    pub fn child(&mut self) -> &mut tokio::process::Child {
+    /// The server's stdin, stdout and stderr, those that are piped and not taken yet.
+    pub fn pipes(&mut self) -> (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>) {
         match self {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            Proc::Caged(child, _) => child,
-            Proc::Open(child) => child,
+            Proc::Caged(c, _) => (c.take_stdin(), c.take_stdout(), c.take_stderr()),
+            Proc::Open(c) => (c.stdin.take(), c.stdout.take(), c.stderr.take()),
         }
     }
 
@@ -112,7 +114,7 @@ fn fix(policy: &procage::policy::Policy, v: &procage::Violation) -> Option<Fix> 
         procage::Suggestion::Allow(rule) => {
             let path = match &rule.target {
                 FsTarget::Literal(p) | FsTarget::Subpath(p) => PathBuf::from(p.to_str()?),
-                FsTarget::Glob(_) => return None,
+                _ => return None,
             };
             let access = match rule.access {
                 Access::Write => "write",
@@ -129,49 +131,147 @@ fn fix(policy: &procage::policy::Policy, v: &procage::Violation) -> Option<Fix> 
     }
 }
 
-/// Package-manager caches a launcher needs to write (`npx -y …` installs into `~/.npm`).
-fn caches(program: &Path) -> Vec<PathBuf> {
-    let Some(home) = std::env::home_dir() else {
-        return Vec::new();
-    };
-    let name = program.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    match name {
-        "npx" | "npm" | "pnpm" | "bunx" => vec![home.join(".npm")],
-        "uvx" | "uv" => vec![home.join(".cache/uv"), home.join(".local/share/uv")],
-        _ => Vec::new(),
-    }
+/// Package managers keep what they download in the server's private folder: a shared cache one
+/// server can write is code another one runs.
+fn package_env(private: &Path) -> [(&'static str, PathBuf); 6] {
+    [
+        ("npm_config_cache", private.join("npm")),
+        ("npm_config_store_dir", private.join("pnpm")),
+        ("BUN_INSTALL_CACHE_DIR", private.join("bun")),
+        ("UV_CACHE_DIR", private.join("uv/cache")),
+        ("UV_TOOL_DIR", private.join("uv/tools")),
+        ("UV_PYTHON_INSTALL_DIR", private.join("uv/python")),
+    ]
 }
 
-/// The policy of a block: the folder read-only (or writable), the program itself runnable, the
-/// env names passed, the network through the proxy when hosts are listed.
+/// What a program installed in the home folder needs to run beside itself: its toolchain
+/// (`~/.nvm/versions/node/v24`, a venv), of shared folders like `~/.local` only `bin` and `lib`.
+/// Programs elsewhere are in the base profile.
+fn toolchain(program: &Path, home: &Path) -> Vec<PathBuf> {
+    let real = program.canonicalize().unwrap_or_else(|_| program.into());
+    let mut out = Vec::new();
+    for path in [program, &real] {
+        let Some(bin) = path.parent().filter(|b| b.ends_with("bin")) else {
+            continue;
+        };
+        let Some(prefix) = bin.parent().filter(|p| p.starts_with(home)) else {
+            continue;
+        };
+        if [home, &home.join(".local"), &home.join(".cargo")].contains(&prefix) {
+            out.extend([bin.to_path_buf(), prefix.join("lib")]);
+        } else {
+            out.push(prefix.to_path_buf());
+        }
+    }
+    out.retain(|p| p.exists());
+    out.dedup();
+    out
+}
+
+/// The project of the script an entry runs (`node ~/srv/dist/index.js`): the nearest folder with
+/// a manifest, else the script's own; of a script in the home folder itself only the file.
+fn project(args: &[PathBuf], home: &Path) -> Option<PathBuf> {
+    let script = args.first().filter(|a| a.is_absolute() && a.is_file())?;
+    let dir = script.parent()?;
+    let inside = |p: &&Path| p.starts_with(home) && *p != home;
+    if !inside(&dir) {
+        return Some(script.clone());
+    }
+    let manifest = |p: &&Path| {
+        ["package.json", "pyproject.toml", ".venv", ".git"]
+            .iter()
+            .any(|m| p.join(m).exists())
+    };
+    let found = dir.ancestors().take_while(inside).find(manifest);
+    Some(found.unwrap_or(dir).to_path_buf())
+}
+
+/// Existing files that hold secrets or steer the user's agents and lie inside `opened`: all of
+/// mrun's home but the server's own folder and the models, the files of the clients mrun starts,
+/// and the Hugging Face tokens.
+fn hidden(sandbox: &Sandbox, opened: &[PathBuf], home: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = [
+        ".cache/huggingface/stored_tokens",
+        ".cache/huggingface/token",
+        ".claude",
+        ".claude.json",
+        ".codex",
+        ".config/opencode",
+        ".local/share/opencode",
+        "Library/Application Support/Claude",
+    ]
+    .iter()
+    .map(|p| home.join(p))
+    .collect();
+    let servers = sandbox.private.parent();
+    for dir in [servers.and_then(Path::parent), servers]
+        .into_iter()
+        .flatten()
+    {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        paths.extend(
+            entries
+                .map(|e| e.path())
+                .filter(|p| !sandbox.private.starts_with(p) && !p.ends_with("models")),
+        );
+    }
+    paths.retain(|p| {
+        p.exists()
+            && opened.iter().any(|o| p.starts_with(o))
+            && !sandbox.allow.iter().any(|a| a.path.starts_with(p))
+    });
+    paths
+}
+
+/// `path` with links resolved, as the kernel compares it.
+fn real(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.into())
+}
+
+/// The policy of a block: the private folder, the workspace read-only (or writable), the program
+/// itself runnable, the env names passed, the network through the proxy when hosts are listed.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn policy(
     sandbox: &Sandbox,
     program: &Path,
+    args: &[PathBuf],
     env_names: &[String],
 ) -> Result<procage::policy::Policy, String> {
     use procage::policy::presets::{agent_readonly, agent_workspace};
-    use procage::policy::{AbsPath, Access, EnvPolicy, FsRule, FsTarget, Network, Port};
+    use procage::policy::{AbsPath, Access, EnvPolicy, FsRule, FsTarget, Network};
     let abs = |p: &Path| {
         AbsPath::new(p.to_string_lossy().as_bytes()).map_err(|e| format!("{}: {e}", p.display()))
     };
-    let root = workspace(sandbox)?;
-    let mut policy = if sandbox.write {
-        agent_workspace::v3(&abs(&root)?)
+    let home = std::env::home_dir().ok_or("no home folder")?;
+    let (root, private) = (real(sandbox.root()), real(&sandbox.private));
+    let mut policy = if sandbox.writes() {
+        agent_workspace(&abs(&root)?)
     } else {
-        agent_readonly::v3(&abs(&root)?)
+        agent_readonly(&abs(&root)?)
     };
+    let mut tree = |access, path: &Path| -> Result<(), String> {
+        policy
+            .fs
+            .push(FsRule::new(access, FsTarget::Subpath(abs(path)?)));
+        Ok(())
+    };
+    if private != root {
+        tree(Access::Write, &private)?;
+        tree(Access::Exec, &private)?;
+    }
+    let mut opened = toolchain(program, &home);
+    opened.extend(project(args, &home));
+    for dir in &opened {
+        tree(Access::Exec, dir)?;
+    }
+    opened.extend([sandbox.root().to_path_buf(), root]);
+    for path in hidden(sandbox, &opened, &home) {
+        tree(Access::Hide, &real(&path))?;
+    }
     if program.is_absolute() {
         policy
             .fs
             .push(FsRule::new(Access::Exec, FsTarget::Literal(abs(program)?)));
-    }
-    for dir in caches(program) {
-        if std::fs::create_dir_all(&dir).is_ok() {
-            policy
-                .fs
-                .push(FsRule::new(Access::Write, FsTarget::Subpath(abs(&dir)?)));
-        }
     }
     for a in &sandbox.allow {
         let access = match a.access.as_str() {
@@ -185,27 +285,26 @@ pub fn policy(
     }
     if let EnvPolicy::Allowlist(list) = &mut policy.env {
         list.extend(env_names.iter().cloned());
+        list.extend(package_env(&private).map(|(name, _)| name.to_string()));
     }
     policy.net = if sandbox.hosts.is_empty() {
         Network::None
     } else {
-        // The cage picks the port; this one is not used (`with_proxy`).
-        let port = Port::new(3128).map_err(|e| e.to_string())?;
-        Network::Proxy {
-            http: Some(port),
-            socks: None,
-        }
+        let allow = procage::policy::net::Allowlist::new(&sandbox.hosts);
+        Network::Proxy(allow.map_err(|e| e.to_string())?)
     };
     Ok(policy)
 }
 
-/// The folder a caged server works in: its block's `workspace`, else the home folder.
-pub fn workspace(sandbox: &Sandbox) -> Result<PathBuf, String> {
-    sandbox
-        .workspace
-        .clone()
-        .or_else(std::env::home_dir)
-        .ok_or_else(|| "no workspace folder for the sandbox".into())
+/// Creates the private folder, for this user only.
+fn create_private(dir: &Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// Starts `command` in the cage of `sandbox`, or uncaged without one.
@@ -223,30 +322,33 @@ pub fn spawn(
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        use procage::native::{Cage, CageOptions, Grants};
-        let policy = policy(sandbox, program, env_names)?;
-        let mut options = CageOptions::default().with_violations();
+        use procage::{Cage, CageOptions};
+        create_private(&sandbox.private)?;
+        let args: Vec<PathBuf> = command.as_std().get_args().map(PathBuf::from).collect();
+        let policy = policy(sandbox, program, &args, env_names)?;
+        for (name, dir) in package_env(&real(&sandbox.private)) {
+            if !env_names.iter().any(|n| n == name) {
+                command.env(name, dir);
+            }
+        }
+        let options = CageOptions::default().with_violations();
         // Landlock matches the program's own file and the trust-handoff paths as they are at
         // spawn; accept that (macOS enforces both exactly).
         #[cfg(target_os = "linux")]
-        {
+        let options = {
             use procage::policy::{Construct, LowerOptions};
-            options = options.with_lower(
+            options.with_lower(
                 LowerOptions::default()
                     .allow(Construct::FsLiteral)
+                    .allow(Construct::FsHide)
                     .accept_spawn_snapshot(),
-            );
-        }
-        if !sandbox.hosts.is_empty() {
-            let allow =
-                procage::proxy::Allowlist::new(&sandbox.hosts).map_err(|e| e.to_string())?;
-            options = options.with_proxy(procage::proxy::Proxy::new(allow));
-        }
+            )
+        };
         let cage = Cage::with_options(&policy, &options)
             .map_err(|e| format!("sandbox: {e} ({UNCAGED_HINT})"))?;
-        command.current_dir(workspace(sandbox)?);
+        command.current_dir(real(sandbox.root()));
         let child = cage
-            .spawn_async(command, &Grants::new())
+            .spawn_async(command)
             .map_err(|e| format!("sandbox: {e}"))?;
         Ok(Proc::Caged(Box::new(child), Box::new(policy)))
     }
@@ -269,7 +371,7 @@ pub fn available() -> bool {
     *AVAILABLE.get_or_init(|| {
         #[cfg(target_os = "macos")]
         {
-            matches!(procage::native::is_sandboxed(), Ok(false))
+            matches!(procage::macos::is_sandboxed(), Ok(false))
         }
         #[cfg(target_os = "linux")]
         {
@@ -289,8 +391,8 @@ pub fn available() -> bool {
 
 #[cfg(target_os = "linux")]
 fn probe() -> Option<bool> {
-    use procage::native::{Cage, CageOptions, Grants};
     use procage::policy::{AbsPath, Construct, LowerOptions, presets::agent_workspace};
+    use procage::{Cage, CageOptions};
     let dir = std::env::temp_dir().canonicalize().ok()?;
     let root = AbsPath::new(dir.to_string_lossy().as_bytes()).ok()?;
     let options = CageOptions::default().with_lower(
@@ -298,14 +400,14 @@ fn probe() -> Option<bool> {
             .allow(Construct::FsLiteral)
             .accept_spawn_snapshot(),
     );
-    let cage = Cage::with_options(&agent_workspace::v3(&root), &options).ok()?;
+    let cage = Cage::with_options(&agent_workspace(&root), &options).ok()?;
     let mut command = std::process::Command::new("/bin/true");
     command
         .current_dir(&dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let mut child = cage.spawn(&mut command, &Grants::new()).ok()?;
+    let mut child = cage.spawn(&mut command).ok()?;
     Some(child.wait().ok()?.success())
 }
 
@@ -342,15 +444,12 @@ mod tests {
             Err(e) => panic!("{e}"),
         };
         let mut out = String::new();
-        let child = proc.child();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut out)
-            .await
-            .unwrap();
-        child.wait().await.unwrap();
+        let (_, stdout, _) = proc.pipes();
+        stdout.unwrap().read_to_string(&mut out).await.unwrap();
+        match &mut proc {
+            Proc::Caged(child, _) => child.wait().await.unwrap(),
+            Proc::Open(child) => child.wait().await.unwrap(),
+        };
         (out, proc)
     }
 
@@ -364,7 +463,9 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let outside = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
         let outside = outside.path().canonicalize().unwrap();
+        let own = tempfile::tempdir().unwrap();
         let sandbox = Sandbox {
+            private: own.path().join("mcp/x"),
             workspace: Some(root.clone()),
             write: true,
             ..Sandbox::default()
@@ -383,6 +484,7 @@ mod tests {
         assert!(!outside.join("b").exists());
 
         let readonly = Sandbox {
+            private: own.path().join("mcp/x"),
             workspace: Some(root.clone()),
             ..Sandbox::default()
         };
@@ -406,6 +508,127 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_gets_its_own_folder_and_never_the_secrets_of_an_opened_one() {
+        if !available() {
+            eprintln!("skipped: this system cannot cage children");
+            return;
+        }
+        // Like `~/.mrun`: the file with every server's keys beside the servers' folders.
+        let dir = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        std::fs::write(home.join("mcp.json"), "keys").unwrap();
+        std::fs::create_dir_all(home.join("mcp/other")).unwrap();
+        std::fs::write(home.join("mcp/other/token"), "token").unwrap();
+        std::fs::write(home.join("notes"), "notes").unwrap();
+        let script = format!(
+            "pwd; echo \"$npm_config_cache\"; echo x > own && cat own; cat '{0}/mcp.json' '{0}/mcp/other/token' '{0}/notes'",
+            home.display()
+        );
+        let own = Sandbox {
+            private: home.join("mcp/x"),
+            ..Sandbox::default()
+        };
+        let (out, _) = run(Some(&own), &script).await;
+        if out == "skipped" {
+            return;
+        }
+        let folder = home.join("mcp/x");
+        assert_eq!(
+            out,
+            format!("{0}\n{0}/npm\nx\n", folder.display()),
+            "only its folder"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // Opening the whole folder does not open what is hidden in it.
+        let wide = Sandbox {
+            workspace: Some(home.parent().unwrap().to_path_buf()),
+            ..own
+        };
+        let (out, _) = run(
+            Some(&wide),
+            &format!(
+                "cat '{0}/mcp.json' '{0}/mcp/other/token' '{0}/mcp/x/own'",
+                home.display()
+            ),
+        )
+        .await;
+        assert_eq!(out, "x\n");
+    }
+
+    #[test]
+    fn credentials_in_an_opened_home_are_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let secrets = [
+            ".claude.json",
+            ".codex/auth.json",
+            ".local/share/opencode/auth.json",
+            ".cache/huggingface/token",
+            ".mrun/mcp.json",
+        ];
+        for file in secrets.iter().chain(&["code/main.rs"]) {
+            let file = home.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        let sandbox = Sandbox {
+            private: home.join(".mrun/mcp/x"),
+            workspace: Some(home.to_path_buf()),
+            ..Sandbox::default()
+        };
+        let covered =
+            |hidden: &[PathBuf], file: &str| hidden.iter().any(|h| home.join(file).starts_with(h));
+        let all = hidden(&sandbox, &[home.to_path_buf()], home);
+        for file in secrets {
+            assert!(covered(&all, file), "{file}: {all:?}");
+        }
+        assert!(!covered(&all, "code/main.rs"), "{all:?}");
+        // Nothing to hide when none of it was opened.
+        assert!(hidden(&sandbox, &[home.join("code")], home).is_empty());
+    }
+
+    #[test]
+    fn a_program_in_the_home_folder_brings_its_toolchain() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        for dir in [
+            ".nvm/v24/bin",
+            ".nvm/v24/lib",
+            ".local/bin",
+            ".local/share",
+            "bin",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let of = |p: &str| toolchain(&home.join(p), &home);
+        assert_eq!(of(".nvm/v24/bin/npx"), [home.join(".nvm/v24")]);
+        assert_eq!(of(".local/bin/uvx"), [home.join(".local/bin")]);
+        assert_eq!(of("bin/server"), [home.join("bin")]);
+        assert!(of("project/server").is_empty());
+        assert!(toolchain(Path::new("/usr/bin/env"), &home).is_empty());
+    }
+
+    #[test]
+    fn a_script_brings_its_project() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join("srv/dist")).unwrap();
+        for file in ["srv/package.json", "srv/dist/index.js", "one.py"] {
+            std::fs::write(home.join(file), "").unwrap();
+        }
+        let of = |arg: PathBuf| project(&[arg], &home);
+        assert_eq!(of(home.join("srv/dist/index.js")), Some(home.join("srv")));
+        assert_eq!(of(home.join("one.py")), Some(home.join("one.py")));
+        assert_eq!(of("-y".into()), None);
+        assert_eq!(of(home.join("srv")), None, "a folder is not a script");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_proxy_refuses_hosts_off_the_list_and_offers_them() {
         if !available() {
             eprintln!("skipped: this system cannot cage children");
@@ -413,7 +636,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let sandbox = Sandbox {
-            workspace: Some(dir.path().canonicalize().unwrap()),
+            private: dir.path().join("mcp/x"),
             hosts: vec!["registry.npmjs.org".into()],
             ..Sandbox::default()
         };

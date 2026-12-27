@@ -1,24 +1,24 @@
-//! `mrun serve --relay <agent-url>`: the local side of remote GPU mode (013 FR-012–FR-014).
+//! `mrun serve --relay <agent-url>`: the local side of remote GPU mode.
 //!
 //! The server keeps every local surface on 127.0.0.1 behind the loopback guard (`/health`,
 //! `/v1/models`, `/mrun/status`, so `launch`, `connect` and `ps` work unchanged) and relays the
 //! three APIs and `count_tokens` to the agent in the pod with the pod token. It applies the
 //! client fixes that do not depend on mrun's engine: the model id echo, the attribution-nonce
-//! normalization (D021), unknown-field tolerance for Messages (D055) and keepalives. Engine-only
+//! normalization, unknown-field tolerance for Messages and keepalives. Engine-only
 //! fields (budget, cache, miss causes, splicing) are absent, not faked; `backend` says what
 //! served.
 
 use crate::api::model::{ApiError, ApiKind, ErrorKind};
 use crate::api::run::{DEFAULT_MAX_OUTPUT, KEEPALIVE};
-use crate::api::{MAX_BODY_BYTES, is_loopback_host, log, messages, status};
+use crate::api::{MAX_BODY_BYTES, log, messages, status};
 use crate::remote::forward::{self, Options, Upstream};
 use crate::remote::sse::map_event_json;
 use crate::remote::{self, api_of};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode, Uri, header};
-use axum::middleware::{self, Next};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode, Uri};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, head, post};
 use serde_json::{Value, json};
@@ -32,8 +32,8 @@ pub const TOKEN_VARIABLE: &str = "MRUN_RELAY_TOKEN";
 /// The privacy note shown wherever remote mode is visible (Principle IV).
 pub const PRIVACY_NOTE: &str = "remote mode: prompts and code are sent to RunPod";
 
-/// Top-level Messages fields forwarded to vLLM; others are dropped and logged (D055).
-const MESSAGES_FIELDS: [&str; 14] = [
+/// Top-level Messages fields forwarded to vLLM; others are dropped and logged.
+const MESSAGES_FIELDS: [&str; 15] = [
     "model",
     "messages",
     "max_tokens",
@@ -47,6 +47,7 @@ const MESSAGES_FIELDS: [&str; 14] = [
     "tool_choice",
     "metadata",
     "thinking",
+    "output_config",
     // mrun's own Messages extension (the page's sampling control); vLLM takes it too.
     "repetition_penalty",
 ];
@@ -91,7 +92,7 @@ struct Remote {
 
 /// Why a pod that answered before no longer does, from its last status (`uptime_s`, `idle_s`,
 /// `max_runtime_s`, `idle_stop_s`) aged by the time since it was read: the agent stops its own
-/// pod after the maximum runtime or the idle period (013 FR-010), and RunPod's proxy then answers
+/// pod after the maximum runtime or the idle period, and RunPod's proxy then answers
 /// 404 or 502 without a body.
 fn gone_reason(status: &Value, since_seen: Duration) -> String {
     let aged = |key: &str| status[key].as_u64().map(|s| s + since_seen.as_secs());
@@ -113,7 +114,7 @@ fn gone_reason(status: &Value, since_seen: Duration) -> String {
         ),
         _ => "the cloud pod does not answer (stopped, or RunPod's proxy is down)".to_string(),
     };
-    format!("{why}; 'mrun cloud up --model {model}' starts a new one, 'mrun cloud status' shows it")
+    format!("{why}; 'mrun cloud up {model}' starts a new one, 'mrun cloud status' shows it")
 }
 
 #[derive(Clone, Debug)]
@@ -309,6 +310,7 @@ async fn poll(state: RelayState) {
 }
 
 fn router(state: RelayState) -> Router {
+    let port = state.addr.port();
     Router::new()
         .route("/health", get(health))
         .route("/api/hello", head(hello).get(hello))
@@ -321,36 +323,17 @@ fn router(state: RelayState) -> Router {
         .route("/v1/chat/completions", post(api))
         .route("/v1/responses", post(api))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .layer(middleware::from_fn(move |request, next| {
+            crate::api::loopback_guard(port, request, next)
+        }))
         .with_state(state)
-}
-
-/// The loopback Host/Origin guard of the local server (002 FR-012).
-async fn guard(State(state): State<RelayState>, request: Request, next: Next) -> Response {
-    let port = state.addr.port();
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let path = request.uri().path().to_string();
-    if !host.as_deref().is_some_and(|h| is_loopback_host(h, port)) {
-        return crate::api::forbidden(
-            &path,
-            "Host header is not a loopback address of this server",
-        );
-    }
-    if !crate::api::origin_allowed(request.headers(), port) {
-        return crate::api::forbidden(&path, "cross-origin requests are not accepted");
-    }
-    next.run(request).await
 }
 
 async fn hello() -> StatusCode {
     StatusCode::OK
 }
 
-/// Session replay covers models on this Mac (025): the relay has no miss reports to replay.
+/// Session replay covers models on this Mac: the relay has no miss reports to replay.
 async fn sessions() -> Response {
     axum::Json(
         json!({"schema_version": 1, "kept": 0, "dropped": 0, "remote": true,
@@ -405,10 +388,7 @@ async fn models(State(state): State<RelayState>) -> Response {
         })
         .into_iter()
         .collect();
-    let first = data.first().map(|m| m["id"].clone()).unwrap_or(Value::Null);
-    axum::Json(json!({"object": "list", "data": data, "has_more": false,
-        "first_id": first, "last_id": first}))
-    .into_response()
+    axum::Json(status::model_list(data)).into_response()
 }
 
 async fn model(State(state): State<RelayState>, Path(id): Path<String>) -> Response {
@@ -444,8 +424,8 @@ async fn relay_status(State(state): State<RelayState>) -> Response {
     let pod = &state.config.pod;
     let active = agent["active"].as_u64().unwrap_or(0);
     let cost = pod.cost_per_hr.or_else(|| agent["cost_per_hr"].as_f64());
-    // A pod that answered before and no longer does has most likely stopped (it stops itself,
-    // 013 FR-010): uptime and spend are counted up to when it was last seen, never further.
+    // A pod that answered before and no longer does has most likely stopped (it stops itself):
+    // uptime and spend are counted up to when it was last seen, never further.
     let unseen_s = seen
         .filter(|_| !reachable)
         .map(|seen| seen.elapsed().as_secs());
@@ -521,7 +501,7 @@ fn spend(
     }
 }
 
-/// Sets the `model` a response reports (the requested id, 002 FR-018) where present.
+/// Sets the `model` a response reports (the requested id) where present.
 pub fn echo_model(value: &mut Value, model: &str) {
     for pointer in ["/model", "/message/model", "/response/model"] {
         if let Some(slot) = value.pointer_mut(pointer)
@@ -532,9 +512,9 @@ pub fn echo_model(value: &mut Value, model: &str) {
     }
 }
 
-/// D021 on the relay: zeroes Claude Code's `cch=` nonce in a leading attribution system text
+/// Zeroes Claude Code's `cch=` nonce in a leading attribution system text
 /// (vLLM's prefix cache needs a stable prefix too), and drops Messages fields vLLM does not
-/// take (D055, logged).
+/// take (logged).
 fn prepare_messages(body: &mut Value) {
     match &mut body["system"] {
         Value::String(text) => *text = messages::normalize_billing_nonce(text),
@@ -555,6 +535,12 @@ fn prepare_messages(body: &mut Value) {
             map.remove(&key);
             log::ignored_field(&key);
         }
+        // Of `output_config`, vLLM knows the schema; mrun ignores the rest itself too.
+        if let Some(config) = map.remove("output_config")
+            && let Some(format) = config.get("format").filter(|f| !f.is_null())
+        {
+            map.insert("output_config".into(), json!({"format": format}));
+        }
     }
 }
 
@@ -568,7 +554,10 @@ async fn api(State(state): State<RelayState>, uri: Uri, body: Bytes) -> Response
     }
     let Some((served, _)) = state.served() else {
         let error = match state.agent("phase").as_str() {
-            Some("failed") => ApiError::new(ErrorKind::Internal, state.failure()),
+            Some("failed") => ApiError {
+                permanent: true,
+                ..ApiError::new(ErrorKind::Internal, state.failure())
+            },
             _ => ApiError::new(ErrorKind::NotReady, "the remote model is loading")
                 .with_retry_after(5),
         };
@@ -697,7 +686,7 @@ mod tests {
         let reason = super::gone_reason(&status, Duration::from_secs(30));
         assert!(reason.contains("maximum runtime (3h"), "{reason}");
         assert!(
-            reason.contains("mrun cloud up --model Qwen/Qwen3-Coder-Next-FP8"),
+            reason.contains("mrun cloud up Qwen/Qwen3-Coder-Next-FP8"),
             "{reason}"
         );
         let idle = json!({"uptime_s": 100, "max_runtime_s": 10_800, "idle_s": 1_790,
@@ -743,9 +732,15 @@ mod tests {
                 .contains("cch=00000;")
         );
         assert!(body.get("context_management").is_none());
-        assert!(body.get("output_config").is_none());
+        assert!(body.get("output_config").is_none(), "nothing vLLM reads");
+        body["output_config"] = json!({"effort": "high", "format": {"type": "json_schema"}});
+        prepare_messages(&mut body);
+        assert_eq!(
+            body["output_config"],
+            json!({"format": {"type": "json_schema"}})
+        );
         assert_eq!(body["max_tokens"], 10);
-        assert_eq!(body["repetition_penalty"], 1.1, "forwarded (019 FR-019)");
+        assert_eq!(body["repetition_penalty"], 1.1, "forwarded");
         let mut plain = json!({"system": "x-anthropic-billing-header: cch=12;\nhi"});
         prepare_messages(&mut plain);
         assert_eq!(plain["system"], "x-anthropic-billing-header: cch=00;\nhi");

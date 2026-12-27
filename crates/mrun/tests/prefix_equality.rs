@@ -1,10 +1,10 @@
-//! Exactness oracle (003 SC-005, D049, R10; T030): a request served from the cache gets
+//! Exactness oracle: a request served from the cache gets
 //! bit-identical output — next-token log-probabilities over the whole vocabulary and sampled ids
 //! — to recomputing its prompt from empty state with the same chunk plan. For every request the
 //! oracle replays, on a fresh engine of the same model, the forward schedule the store recorded
-//! for the reused positions (FR-015; earlier replies teacher-forced one token at a time) and the
-//! request's own plan (`chunks::plan(info, prompt)` above the resume position, FR-005), then decodes
-//! teacher-forced. One request at a time; this does not compare with `--no-cache` (D049).
+//! for the reused positions (earlier replies teacher-forced one token at a time) and the
+//! request's own plan (`chunks::plan(info, prompt)` above the resume position), then decodes
+//! teacher-forced. One request at a time; this does not compare with `--no-cache`.
 //!
 //! Cases: appends, a subagent and a title request between main turns (holder chains),
 //! interleaved conversations, an edit that cuts the trunk inside a chunk, rewinds, identical
@@ -273,7 +273,18 @@ fn real_cases(alias: &str, repo: &str, attention: bool) {
         support::qwen3_tokenizer_path()
             .and_then(|path| path.parent().map(|d| d.to_string_lossy().into_owned()))
     } else {
-        support::hf_snapshot(repo).map(|p| p.to_string_lossy().into_owned())
+        // mrun's own copy when the Hugging Face cache holds no weights.
+        support::hf_snapshot(repo)
+            .filter(|p| {
+                p.join("model.safetensors.index.json").is_file()
+                    || p.join("model.safetensors").is_file()
+            })
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| {
+                mrun::cli::model::open(alias)
+                    .ok()
+                    .map(|_| alias.to_string())
+            })
     };
     let Some(name) = name else {
         assert!(!required, "{repo}: required model is missing");
@@ -426,6 +437,22 @@ fn cache_hits_are_bit_identical_to_recomputation_on_the_tiny_hybrid() {
     hybrid_cases(&mut b, 94);
     assert_eq!(b.checked, 10, "every served request was checked");
     eprintln!("tiny hybrid: {} requests bit-identical", b.checked);
+}
+
+/// Sessions whose system prompts part near the end, as agents that name their folder there: the
+/// second leaves a state before that point and the third resumes from it, bit for bit.
+#[test]
+fn a_session_resumes_where_earlier_system_prompts_parted() {
+    let model = tiny::hybrid(None);
+    let mut b = Bench::new(model.engine, tiny::hybrid(None).engine);
+    let home = Conv::new(41, 2_500, 94).user(100);
+    b.serve(&home, None, "first folder");
+    b.serve(&home.clone().edit(2_300), None, "second folder");
+    assert_eq!(b.resume, 0, "nothing was kept inside the system prompt yet");
+    // Parts a little earlier than the two before it did.
+    b.serve(&home.clone().edit(2_290), None, "third folder");
+    assert_eq!(b.resume, 2_048);
+    assert_eq!(b.checked, 3);
 }
 
 /// Appends, an identical retry and an edit (checkpoint restores), a subagent and a title

@@ -6,6 +6,73 @@ All notable changes to mrun are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-27
+
+mrun runs on Linux with NVIDIA GPUs.
+
+### Breaking
+
+- **Cloud** — `mrun cloud up` takes the model as an argument (`mrun cloud up Qwen/Qwen3-Coder-Next-FP8`); `--model`, `--retry`, `--any-cloud`, `--agent-url`, `--agent-sha256` and `--name` are gone. `--community` now means Secure and Community Cloud, cheapest first. `cloud logs --tail` is `--lines` (`-n`). In `[cloud]`, `community` replaces `any-cloud` and `retry` is gone.
+- **Cloud** — The RunPod key is no longer read from `./.env`. Use `mrun cloud login` or `RUNPOD_API_KEY`.
+- **Pool** — The pool protocol is version 2: update every Mac together (mixed versions are refused with E063). A wrong pairing code ends the join.
+- **Tools** — Local MCP servers work in their own folder, `~/.mrun/mcp/<name>`, instead of seeing your home folder; give one more with `cwd`, `sandbox.workspace` or `mrun mcp allow`. The first start of an `npx` or `uvx` server downloads again. `fetch` reaches public addresses only unless added with `--allow-local`, and uses no proxy.
+- **API** — A PDF in a request is replaced by a note to the model instead of refusing the request. JSON schemas are always enforced, whatever their `strict`.
+- **CLI** — `mrun launch` without a client asks when several are installed and exits with E002 without a terminal. `mrun cache clear` fails when the server reports an error.
+- **Bench** — A comparison with fewer than five conversations gives no verdict (`too-few`). Results use schema 4. `splash` is its exact configuration, `splash-int8` its lossy default.
+- **Rust API** — `mrun-engine` has no `cuda` feature: every Linux build with the engine includes CUDA. `DeviceMemory::source` replaces `estimated`, and `tensor::gpu_name` replaces `gpu_info_string`.
+- **Doctor** — In `mrun doctor --report`, the row `System` replaces `macOS`, and `Working set` replaces `Metal recommended working set`.
+
+### Added
+
+- **NVIDIA GPUs on Linux** — `cargo install mrun`, an Ampere or newer GPU and driver 535 or newer; no CUDA toolkit, flag or setting. `mrun doctor` names the GPU or why it is not used. See [NVIDIA GPUs](https://hupe1980.github.io/mrun/docs/nvidia/).
+- Images returned by tools, `browser` screenshots included, reach vision models in Chat and `mrun run` and show on the call's card. Other models get a short note.
+- Responses objects repeat `tools`, `tool_choice`, `parallel_tool_calls` and `metadata`, streamed or not. `metadata` outside the API's limits is refused with 400.
+- `mrun run` offers to show a tool call in full when it is too long for the question.
+- Tools marked `strict` are held to their schema under `tool_choice: auto`, and a response format works together with tools.
+- Anthropic `budget_tokens` ends the thinking block. Text documents are read, sessions with hosted-tool history continue, and Codex `custom` tools work.
+- `mrun cloud up` tries every fitting GPU, cheapest first, gives a stuck host back and stops after three. The local server keeps running until the pod is ready.
+- Runpod itself stops a pod 30 minutes after `--max-runtime`, even if mrun's own shutdown fails.
+- The window asks whether to stop a rented pod when you quit. Enter no longer starts a rental or confirms a destructive question.
+- `mrun connect --restore` shows what it changes and keeps later edits. `mrun rm --port` finds a server on another port.
+- `mrun bench` includes a trace with concurrent requests and pools the result over several traces.
+- `mrun bench --replies own` replays agent sessions with each server's own replies and compares time to first token. Recorded replies stay the default.
+- Up to 1,024 tools per request (was 256).
+- With Qwen3.5 and Qwen3.6, agent sessions in different folders share the client's system prompt. The third one no longer reads its 10,000 tokens or more again.
+
+### Changed
+
+- `qwen3.6` no longer uses a DFlash drafter, which made some replies slower. It drafts by prompt lookup, needs less memory and downloads 0.8 GB less. You can delete `~/.mrun/models/z-lab--Qwen3.6-35B-A3B-DFlash`. `--speculation dflash` works with `qwen3.5`.
+- Updated Nuvec from 0.21.0 to 0.30.0.
+- Speculative decoding runs beside strict tools, response formats, thinking budgets and `parallel_tool_calls: false`, up to the token where a constraint starts. Before, a response format or `parallel_tool_calls: false` turned it off for the whole reply.
+- A request goes to the free lane with the least left to read, and idle lanes' conversations are evicted by the same rule as other stored ones.
+- `mrun pool ls` and the window's pool list show each Mac's short id. Pool commands accept the id and refuse a name that two Macs share. Names with control or text-reordering characters are refused.
+- Updated procage from 0.7.1 to 0.16.0 and pageon from 0.4.1 to 0.14.0, with security fixes for the sandbox of tool servers and for the `browser` tools.
+- `mrun pull` hashes models it imports from the Hugging Face cache, so importing takes longer.
+
+### Fixed
+
+- Parallel requests could get wrong output, and leave a wrong cached prefix, when memory ran short while they decoded.
+- `--no-cache` with several lanes no longer wipes the other lanes' running requests.
+- `--context` holds with every lane, the drafter and pool stages, so the planned context can differ from 0.10.0. Another lane's checkpoints no longer cause "prompt is too long". A checkpoint that finds no room is skipped instead of failing the request.
+- A cancelled request no longer holds back the ones behind it, and a panic while a request starts is answered instead of ending the worker.
+- Malformed configs and tensors are refused instead of overflowing. Temperatures near zero are greedy.
+- On Linux without a GPU, the budget counts only memory that is available.
+- `mrun run` no longer passes control characters from a model or tool to the terminal, where they could redraw the question before a tool call.
+- A sandboxed tool server that was given your home folder can no longer read OpenCode's files or your Hugging Face token.
+- `mrun bench` cleared only part of the llama.cpp and Ollama caches between repetitions.
+- `mrun cloud up` found almost every GPU sold out, because it skipped hosts with a driver newer than CUDA 13.0. It also gives a pod 10 minutes instead of 5 to pull the image.
+- Chats over 2 MB were not saved.
+- `mrun doctor --report` hides account names under `/home`.
+- Text in messages and tool results that looks like a control token stays text.
+- Prompts too long for a cloud pod are reported so that agents compact. Errors that a retry cannot fix carry `x-should-retry: false`.
+- Pool Macs reject requests outside their role, bound handshakes and rejoin on their own after a restart.
+- `mrun cloud down` ends the pods before the local relay.
+- `mrun cloud` uses Runpod's v2 API. The one it used before no longer exists.
+- `mrun launch opencode` works with OpenCode 1.x, which npm installs. It passed `--standalone`, an option only 2.x has.
+- `mrun connect` without a running server prints the same context every time, whatever memory is free at that moment.
+- `mrun mcp serve browser` says when the computer or container does not allow its sandbox instead of calling it a bug.
+- Pool connection errors name their cause.
+
 ## [0.10.0] - 2026-12-18
 
 ### Added
@@ -274,7 +341,8 @@ The first release.
 - One release archive for macOS 15 and later, a Homebrew formula, and three crates on
   crates.io.
 
-[Unreleased]: https://github.com/hupe1980/mrun/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/hupe1980/mrun/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/hupe1980/mrun/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/hupe1980/mrun/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/hupe1980/mrun/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hupe1980/mrun/compare/v0.7.0...v0.8.0

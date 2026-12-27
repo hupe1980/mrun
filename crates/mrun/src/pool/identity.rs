@@ -1,30 +1,21 @@
-//! This Mac's identity in pools and the Macs it is a member with (026 data model).
+//! This Mac's identity in pools and the Macs it is a member with (data model).
 //!
 //! The identity is a self-signed certificate made on first use; its `mac_id` is the first 16 hex
-//! digits of the certificate's SHA-256. The key, the other Macs' pinned certificates and each
-//! membership's secret live in the Keychain (`pool-identity`, `pool-pin-<mac_id>`,
-//! `pool-secret-<mac_id>`); names and roles in `$MRUN_HOME/pool/members.toml`. Nothing secret is
-//! written to the file, shown or logged.
+//! digits of the certificate's SHA-256. The key and the other Macs' pinned certificates live in the
+//! Keychain (`pool-identity`, `pool-pin-<mac_id>`); names and roles in
+//! `$MRUN_HOME/pool/members.toml`. Nothing secret is written to the file, shown or logged.
 
 use crate::keychain::Vault;
+use crate::remote::from_hex;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 const IDENTITY: &str = "pool-identity";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    (text.len().is_multiple_of(2))
-        .then(|| {
-            (0..text.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-                .collect()
-        })
-        .flatten()
 }
 
 /// The id of the Mac holding `certificate` (DER).
@@ -50,7 +41,7 @@ impl Identity {
     pub fn load_or_create(vault: &Vault) -> Result<Self, String> {
         if let Some(stored) = vault.find(IDENTITY)
             && let Some((cert, key)) = stored.split_once('.')
-            && let (Some(certificate), Some(key)) = (unhex(cert), unhex(key))
+            && let (Some(certificate), Some(key)) = (from_hex(cert), from_hex(key))
         {
             return Ok(Self { certificate, key });
         }
@@ -100,11 +91,13 @@ struct File {
     members: Vec<Membership>,
 }
 
-/// The memberships of this Mac, with their pins and secrets in the Keychain.
+/// The memberships of this Mac, with their pins in the Keychain.
 #[derive(Debug)]
 pub struct Members {
     path: PathBuf,
     vault: Vault,
+    /// The pins read so far: the Keychain is a process per read, a pin is checked per request.
+    pins: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl Members {
@@ -112,7 +105,12 @@ impl Members {
         Self {
             path: home.join("pool").join("members.toml"),
             vault,
+            pins: Mutex::default(),
         }
+    }
+
+    fn pins(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<u8>>> {
+        self.pins.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn read(&self) -> File {
@@ -138,60 +136,44 @@ impl Members {
         self.list().into_iter().find(|m| m.mac_id == mac_id)
     }
 
-    /// Records `membership` with the other Mac's certificate and the membership's secret.
-    pub fn add(
-        &self,
-        membership: Membership,
-        certificate: &[u8],
-        secret: &[u8; 32],
-    ) -> Result<(), String> {
+    /// Records `membership` with the other Mac's certificate.
+    pub fn add(&self, membership: Membership, certificate: &[u8]) -> Result<(), String> {
         let id = &membership.mac_id;
         self.vault.store(
             &format!("pool-pin-{id}"),
             &format!(
                 "mrun: pool certificate of {}",
-                membership.name.replace('"', "")
+                membership.name.replace(['"', '\\'], "")
             ),
             &hex(certificate),
         )?;
-        self.vault.store(
-            &format!("pool-secret-{id}"),
-            &format!(
-                "mrun: pool secret with {}",
-                membership.name.replace('"', "")
-            ),
-            &hex(secret),
-        )?;
+        self.pins().insert(id.clone(), certificate.to_vec());
         let mut file = self.read();
         file.members.retain(|m| m.mac_id != membership.mac_id);
         file.members.push(membership);
         self.write(&file)
     }
 
-    /// The pinned certificate of `mac_id`.
+    /// The pinned certificate of `mac_id`, a Mac in the file.
     pub fn pin(&self, mac_id: &str) -> Option<Vec<u8>> {
-        self.vault
-            .find(&format!("pool-pin-{mac_id}"))
-            .and_then(|h| unhex(&h))
+        if let Some(pin) = self.pins().get(mac_id) {
+            return Some(pin.clone());
+        }
+        self.get(mac_id)?;
+        let pin = from_hex(&self.vault.find(&format!("pool-pin-{mac_id}"))?)?;
+        self.pins().insert(mac_id.to_string(), pin.clone());
+        Some(pin)
     }
 
-    /// The membership secret with `mac_id`.
-    pub fn secret(&self, mac_id: &str) -> Option<[u8; 32]> {
-        self.vault
-            .find(&format!("pool-secret-{mac_id}"))
-            .and_then(|h| unhex(&h))
-            .and_then(|b| b.try_into().ok())
-    }
-
-    /// Forgets `mac_id`: the file entry, its pin and the secret. `false` when it was unknown.
+    /// Forgets `mac_id`: the file entry and its pin. `false` when it was unknown.
     pub fn remove(&self, mac_id: &str) -> Result<bool, String> {
         let mut file = self.read();
         let before = file.members.len();
         file.members.retain(|m| m.mac_id != mac_id);
-        let pin = self.vault.delete(&format!("pool-pin-{mac_id}"))?;
-        let secret = self.vault.delete(&format!("pool-secret-{mac_id}"))?;
         self.write(&file)?;
-        Ok(file.members.len() < before || pin || secret)
+        self.pins().remove(mac_id);
+        let pin = self.vault.delete(&format!("pool-pin-{mac_id}"))?;
+        Ok(file.members.len() < before || pin)
     }
 }
 
@@ -221,7 +203,6 @@ mod tests {
         let other = rcgen::generate_simple_self_signed(vec!["x".into()]).unwrap();
         let cert = other.cert.der().to_vec();
         let id = mac_id(&cert);
-        let secret = random_secret().unwrap();
         let membership = Membership {
             mac_id: id.clone(),
             name: "Anna's MacBook Pro".into(),
@@ -231,25 +212,31 @@ mod tests {
             joined_at: "2026-11-05T10:00:00Z".into(),
             address: None,
         };
-        members.add(membership.clone(), &cert, &secret).unwrap();
+        members.add(membership.clone(), &cert).unwrap();
         assert_eq!(members.get(&id), Some(membership));
-        assert_eq!(members.pin(&id), Some(cert));
-        assert_eq!(members.secret(&id), Some(secret));
+        assert_eq!(members.pin(&id), Some(cert.clone()));
+        // Read once: a check per request must not start a Keychain process each time.
+        vault.delete(&format!("pool-pin-{id}")).unwrap();
+        assert_eq!(members.pin(&id), Some(cert.clone()));
+        let again = Members::at(home.path(), vault.clone());
+        assert_eq!(again.pin(&id), None, "a new process reads the Keychain");
         let text = std::fs::read_to_string(home.path().join("pool/members.toml")).unwrap();
         assert!(
-            !text.contains(&hex(&secret)),
-            "no secret in the file: {text}"
+            !text.contains(&hex(&identity.key)) && !text.contains(&hex(&cert)),
+            "no key or pin in the file: {text}"
         );
         assert!(members.remove(&id).unwrap());
         assert!(members.get(&id).is_none() && members.pin(&id).is_none());
-        assert!(members.secret(&id).is_none());
         assert!(!members.remove(&id).unwrap());
     }
 
     #[test]
     fn hex_round_trips() {
-        assert_eq!(unhex(&hex(&[0, 1, 254, 255])), Some(vec![0, 1, 254, 255]));
-        assert_eq!(unhex("abc"), None);
-        assert_eq!(unhex("zz"), None);
+        assert_eq!(
+            from_hex(&hex(&[0, 1, 254, 255])),
+            Some(vec![0, 1, 254, 255])
+        );
+        assert_eq!(from_hex("abc"), None);
+        assert_eq!(from_hex("zz"), None);
     }
 }

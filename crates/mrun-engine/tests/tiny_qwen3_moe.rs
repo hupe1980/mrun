@@ -1,7 +1,8 @@
 //! A tiny random-weight `qwen3_moe` checkpoint (4-bit, 8-bit router, one dense MLP layer;
-//! `tests/fixtures/gen_tiny.py`): bitwise parity with mlx-lm 0.32.0 on the CPU and on Metal
-//! (one-chunk prefill with sorted expert dispatch, chunked prefill with unsorted dispatch, token
-//! by token stepping, pipelined greedy decode), and the attention-state primitives.
+//! `tests/fixtures/gen_tiny.py`): parity with mlx-lm 0.32.0 within `common::assert_parity`'s
+//! tolerances on the CPU and on Metal (one-chunk prefill with sorted expert dispatch, chunked
+//! prefill with unsorted dispatch, token by token stepping, pipelined greedy decode), and the
+//! attention-state primitives.
 
 #![cfg(feature = "engine")]
 
@@ -13,7 +14,7 @@ use mrun_engine::{CancelToken, Engine};
 const NAME: &str = "tiny_qwen3_moe";
 
 #[test]
-fn matches_mlx_lm_bitwise() {
+fn matches_mlx_lm() {
     on_each_device(|device| common::assert_parity(NAME, device));
 }
 

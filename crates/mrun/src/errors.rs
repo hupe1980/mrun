@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-/// Process exit codes (004 contract).
+/// Process exit codes (contract).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Exit {
@@ -47,11 +47,11 @@ pub enum Code {
     UnsupportedArchitecture,
     /// E040 the model does not fit this Mac's memory budget.
     DoesNotFit,
-    /// E041 the model would fit, but other processes hold the memory it needs now (D062).
+    /// E041 the model would fit, but other processes hold the memory it needs now.
     MemoryShort,
-    /// E042 the requested context does not fit the budget or the model (027).
+    /// E042 the requested context does not fit the budget or the model.
     ContextTooLarge,
-    /// E043 `--speculation dflash` without a usable drafter (030).
+    /// E043 `--speculation dflash` without a usable drafter.
     NoDrafter,
     /// E050 network or download failure.
     Network,
@@ -59,13 +59,13 @@ pub enum Code {
     Gated,
     /// E052 not enough disk space for the download.
     DiskFull,
-    /// E060 a Mac of the pool stopped answering (026).
+    /// E060 a Mac of the pool stopped answering.
     PoolMemberLost,
-    /// E061 a pool refused the join, or the codes differ (026).
+    /// E061 a pool refused the join, or the codes differ.
     PoolRefused,
-    /// E062 the model does not fit the pool's Macs (026).
+    /// E062 the model does not fit the pool's Macs.
     PoolDoesNotFit,
-    /// E063 another Mac of the pool runs another mrun version (026).
+    /// E063 another Mac of the pool runs another mrun version.
     PoolVersion,
 }
 
@@ -113,7 +113,7 @@ impl Code {
         }
     }
 
-    /// The generic next step, printed when an error carries no specific hint (FR-022: every
+    /// The generic next step, printed when an error carries no specific hint (every
     /// error names a next step).
     pub fn next_step(self) -> &'static str {
         match self {
@@ -301,7 +301,7 @@ mod tests {
         );
     }
 
-    /// FR-022, SC-005: every code has a next step and is emitted somewhere in `src` (outside
+    /// Every code has a next step and is emitted somewhere in `src` (outside
     /// this catalog), so the catalog holds no dead entries.
     #[test]
     fn every_code_has_a_next_step_and_is_emitted() {

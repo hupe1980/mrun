@@ -1,7 +1,7 @@
-//! `GET /metrics` (012 FR-010, D056): Prometheus text format 0.0.4, written by hand. Counters
+//! `GET /metrics`: Prometheus text format 0.0.4, written by hand. Counters
 //! are atomics recorded by the relay and the handler; gauges are read at scrape time from the
 //! readiness, the tracker, the queue gauge, the budget and the cache snapshot, never through
-//! the engine worker (FR-012). Labels come from closed sets; nothing carries content (FR-011).
+//! the engine worker. Labels come from closed sets; nothing carries content.
 
 use crate::api::model::{ApiKind, Usage};
 use crate::cache::miss::{Cause, MissReport};
@@ -97,11 +97,11 @@ pub struct Metrics {
     generated: [AtomicU64; 3],
     spliced: AtomicU64,
     unreused: AtomicU64,
-    /// Speculative decoding (006): draft tokens verified, kept, and verify passes.
+    /// Speculative decoding: draft tokens verified, kept, and verify passes.
     pub drafted: AtomicU64,
     pub accepted: AtomicU64,
     pub passes: AtomicU64,
-    /// By position in [`Cause::ALL`] (003's list, FR-013), all present from the first scrape
+    /// By position in [`Cause::ALL`], all present from the first scrape
     /// so `rate()` works.
     misses: [AtomicU64; Cause::ALL.len()],
     ttft: Mutex<Histogram>,

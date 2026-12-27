@@ -1,4 +1,4 @@
-//! The Qwen3-VL vision tower (009) of the `qwen3_5` and `qwen3_5_moe` repos: a port of mlx-vlm
+//! The Qwen3-VL vision tower of the `qwen3_5` and `qwen3_5_moe` repos: a port of mlx-vlm
 //! 0.7.12's `qwen3_vl/vision.py`. One image (one frame) in, one row per merged 2 × 2 patch out,
 //! as wide as the text model's hidden state.
 //!
@@ -9,7 +9,7 @@
 use serde_json::Value;
 
 use super::LoadError;
-use super::common::{SCORE_BLOCK_BYTES, int};
+use super::common::{SCORE_BLOCK_BYTES, int, product};
 use crate::engine::CancelToken;
 use crate::load::{Linear, Quantization, Weights, invalid};
 use crate::tensor::{self, Array, Dtype, fast};
@@ -65,6 +65,10 @@ impl VisionConfig {
                 "head size must be a multiple of 4",
             ));
         }
+        // What the tower multiplies as `i32`: a patch row, a merged row and an image side.
+        product("patch_size", &[cfg.temporal, cfg.patch, cfg.patch, 3])?;
+        product("spatial_merge_size", &[cfg.hidden, cfg.merge, cfg.merge])?;
+        product("spatial_merge_size", &[cfg.patch, cfg.merge])?;
         Ok(cfg)
     }
 
@@ -423,6 +427,28 @@ fn gelu(x: &Array) -> tensor::Result<Array> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_malformed_vision_config_is_refused() {
+        let config = |key: &str, value: i64| {
+            let mut v = serde_json::json!({
+                "num_position_embeddings": 2304, "hidden_size": 1152, "num_heads": 16,
+                "depth": 27, "intermediate_size": 4304, "patch_size": 16,
+                "temporal_patch_size": 2, "spatial_merge_size": 2, "out_hidden_size": 2048
+            });
+            v[key] = value.into();
+            VisionConfig::from_config(&v)
+        };
+        assert!(config("depth", 27).is_ok());
+        for (key, value) in [
+            ("num_heads", 0),
+            ("spatial_merge_size", 0),
+            ("depth", -1),
+            ("patch_size", 100_000),
+        ] {
+            assert!(config(key, value).is_err(), "{key}: {value}");
+        }
+    }
 
     #[test]
     fn merge_order_walks_blocks_first() {

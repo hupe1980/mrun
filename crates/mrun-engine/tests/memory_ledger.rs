@@ -1,4 +1,4 @@
-//! What the allocator holds follows the ledger (constitution III; found by 011's soak): after
+//! What the allocator holds follows the ledger: after
 //! prefill chunks, a checkpoint, a moved branch and decode steps on real models, the bytes nuvec
 //! holds stay within the ledger's count. Before, a Gated DeltaNet state kept its chunk's output
 //! alive and the conv tail its chunk's whole input: 2.7× the count on `qwen3.6`.
@@ -24,9 +24,14 @@ fn the_allocator_holds_what_the_ledger_counts() {
         let mut e = common::load_real(&dir);
         // Empty lanes are counted with their recurrent state before they hold any.
         let empty = (e.lanes() as u64 - 1) * e.info().recurrent_bytes;
+        // Metal maps the weights; CUDA holds a copy, which the budget counts apart from the state.
+        let weights = memory::active_allocated();
         let check = |e: &mrun_engine::NuvecEngine, what: &str| {
             memory::clear_cache();
-            let (held, counted) = (memory::active_allocated(), e.allocated());
+            let (held, counted) = (
+                memory::active_allocated().saturating_sub(weights),
+                e.allocated(),
+            );
             assert!(
                 held <= counted + SLACK,
                 "{name} {what}: {} MiB held, {} MiB counted",

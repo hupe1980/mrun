@@ -1,4 +1,4 @@
-//! Engine benchmark (FR-026, R16): prefill and decode speed and cancellation latency at given
+//! Engine benchmark: prefill and decode speed and cancellation latency at given
 //! depths, as JSON with the machine, the model identity and the numerics class.
 //!
 //! ```text
@@ -14,14 +14,14 @@
 //!   as mlx-lm measures its prompt speed. Best of `--runs`.
 //! - **decode**: `--decode` greedy tokens after that prompt (end tokens ignored), pipelined;
 //!   `(n − 1) / time` as mlx-lm reports. Best of `--runs`.
-//! - **cancel** (SC-004): at depth `d` (a checkpoint), `--cancel` trials of one chunk each,
+//! - **cancel**: at depth `d` (a checkpoint), `--cancel` trials of one chunk each,
 //!   cancelled from another thread after a random delay within the chunk's measured duration;
 //!   latency = cancel signal to `prefill_chunk` returning with the state as before (ready for
 //!   the next prompt). Trials whose chunk finished before the signal are retried (at most
 //!   3 × trials in all). p50, p95 and max reported.
 //!
 //! Depths above the token capacity are skipped and reported as such. `--budget-gib` lowers the
-//! budget (a smaller Mac's working set, T062); `--depths ''` only loads and reports the budget.
+//! budget (a smaller Mac's working set); `--depths ''` only loads and reports the budget.
 
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -109,9 +109,9 @@ fn machine() -> Value {
             .and_then(|l| l.split('\'').nth(1).map(str::to_string))
     });
     let mut machine = json!({
-        "chip": mrun_engine::tensor::gpu_info_string(c"device_name"),
-        "memory_bytes": mrun_engine::tensor::device_memory().map(|m| m.0),
-        "recommended_working_set": mrun_engine::tensor::device_memory().map(|m| m.1),
+        "chip": mrun_engine::tensor::gpu_name(),
+        "memory_bytes": mrun_engine::tensor::device_memory().map(|m| m.physical),
+        "recommended_working_set": mrun_engine::tensor::device_memory().map(|m| m.recommended_working_set),
         "macos": sh("sw_vers", &["-productVersion"]),
         "power": power,
     });

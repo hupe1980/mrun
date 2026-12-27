@@ -171,6 +171,12 @@ h1, h2, h3 { line-height: 1.2; letter-spacing: -0.02em; }
 .section.alt { background: var(--bg-alt); border-block: 1px solid var(--border); }
 .section-title { font-size: clamp(1.7rem, 3.5vw, 2.4rem); margin: 0 0 0.75rem; }
 .section-lead { color: var(--muted); font-size: 1.08rem; max-width: 46rem; margin: 0 0 2rem; }
+.install { display: grid; grid-template-columns: auto 1fr; gap: 0.4rem 0.9rem; margin: 1.5rem 0 1rem; font-size: 0.92rem; }
+.install dt { color: var(--muted); }
+.install dd { margin: 0; }
+.faq { max-width: 46rem; margin: 0 0 1.5rem; }
+.faq dt { font-weight: 650; margin-top: 1.4rem; }
+.faq dd { margin: 0.35rem 0 0; color: var(--muted); }
 
 .cards {
   display: grid; gap: 1.25rem; margin-top: 2rem;

@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The page's context menu, for browsers and tests (019 FR-012); the window shows a native one.
+  // The page's context menu, for browsers and tests; the window shows a native one.
   // Arrow keys move, Return picks, Esc or a click outside dismisses.
   import { tick } from "svelte";
   import { pageMenu } from "../lib/native.svelte";

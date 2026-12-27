@@ -1,5 +1,5 @@
 //! The command line: `mrun`'s clap tree, in the library so tests and the config file resolver
-//! (017) see the same arguments as the binary.
+//! see the same arguments as the binary.
 
 use clap::{Parser, Subcommand};
 
@@ -23,14 +23,14 @@ use crate::cli::stop::StopArgs;
 use crate::cli::verify::VerifyArgs;
 use crate::ui::UiArgs;
 
-/// Local inference server for coding agents on Apple Silicon.
+/// Run local AI models for chat and coding agents.
 #[derive(Debug, Parser)]
 #[command(
     name = "mrun",
     version = crate::cli::version::LONG,
     about,
     propagate_version = true,
-    after_help = "Examples:\n  mrun                     the server, pulled models and what to do next\n  mrun launch              start the only installed coding agent (pulls and serves as needed)\n  mrun doctor              check this Mac"
+    after_help = "Examples:\n  mrun                     the server, pulled models and what to do next\n  mrun launch              start the only installed coding agent (pulls and serves as needed)\n  mrun doctor              check this machine"
 )]
 pub struct Cli {
     /// Print only warnings and errors.
@@ -45,7 +45,7 @@ pub struct Cli {
 pub enum Command {
     /// Chat with a local model in the terminal.
     #[command(
-        after_help = "Examples:\n  mrun run                 this Mac's default model (or the running server's)\n  mrun run qwen3.5\n  mrun run ./models/qwen3.5 --prompt \"Explain this error\" --max-tokens 512"
+        after_help = "Examples:\n  mrun run                 this machine's default model (or the running server's)\n  mrun run qwen3.5\n  mrun run ./models/qwen3.5 --prompt \"Explain this error\" --max-tokens 512"
     )]
     Run(RunArgs),
     /// Serve the Anthropic Messages, OpenAI Chat Completions and Responses APIs on 127.0.0.1.
@@ -69,7 +69,7 @@ pub enum Command {
         after_help = "Examples:\n  mrun ps\n  mrun ps --compare 41,42\n  mrun ps --json\n  mrun ps --watch"
     )]
     Ps(PsArgs),
-    /// Check this Mac, the server and the clients; prints a fix for each problem.
+    /// Check this machine, the server and the clients; prints a fix for each problem.
     #[command(
         after_help = "Examples:\n  mrun doctor\n  mrun doctor --report      a Markdown block to paste into a hardware report"
     )]
@@ -117,7 +117,7 @@ pub enum Command {
     /// are sent to RunPod).
     #[command(
         subcommand,
-        after_help = "Examples:\n  mrun cloud gpus\n  mrun cloud models\n  mrun cloud up --model Qwen/Qwen3.6-35B-A3B-FP8 --gpu L40S\n  mrun cloud status\n  mrun cloud down"
+        after_help = "Examples:\n  mrun cloud gpus\n  mrun cloud models\n  mrun cloud up Qwen/Qwen3.6-35B-A3B-FP8\n  mrun cloud status\n  mrun cloud down"
     )]
     Cloud(CloudCommand),
     /// Pool this Mac with others on the local network to run a model none of them fits alone
@@ -141,7 +141,7 @@ pub enum Command {
     )]
     Config(ConfigCommand),
     /// Open mrun's window: what the server is doing, a chat with the model, models that fit
-    /// this Mac, and one-click agent setup (loopback only; spec 018).
+    /// this Mac, and one-click agent setup (loopback only).
     #[command(
         after_help = "Examples:\n  mrun ui\n  mrun ui --browser\n  mrun ui --background      menu bar only (open at login)"
     )]

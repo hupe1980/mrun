@@ -14,10 +14,7 @@ async fn chat_basic_nonstream() {
     assert_eq!(reply.status, 200, "{}", reply.text);
     let body = reply.json();
     assert_eq!(body["object"], "chat.completion");
-    assert_eq!(
-        body["model"], "any",
-        "D033: the requested model id is echoed"
-    );
+    assert_eq!(body["model"], "any", "the requested model id is echoed");
     assert_eq!(body["choices"][0]["message"]["content"], "Hello there.");
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
     assert_eq!(body["usage"]["completion_tokens"], 12, "EOS is not output");
@@ -147,7 +144,7 @@ async fn chat_context_length_exceeded_400_code() {
 
 #[tokio::test]
 async fn chat_unmet_memory_is_context_length_exceeded_not_overloaded() {
-    // FR-043: the prompt fits the token capacity but not the state memory, with nothing cached
+    // The prompt fits the token capacity but not the state memory, with nothing cached
     // to shed: one lane can never fit it later, so the client must compact.
     let server = common::start_with(
         &["x"],
@@ -302,23 +299,56 @@ async fn chat_tool_choice_required_constrains_call() {
 }
 
 #[tokio::test]
-async fn chat_strict_tool_under_auto_not_enforced() {
-    // D032: `strict` under `auto` is logged, not enforced; arguments come back as written.
+async fn chat_strict_tool_under_auto_constrains_only_the_call() {
     let body = json!({"messages": [{"role": "user", "content": "go"}], "tools": read_tool(true)});
     let plan = common::plan(&body);
-    assert!(plan.answer.is_none());
-    assert_eq!(plan.unenforced, ["tools[].strict"]);
+    assert!(plan.answer.is_none() && plan.call.is_some());
+    let call = |args: &str| {
+        format!("<tool_call>\n{{\"name\": \"read\", \"arguments\": {args}}}\n</tool_call>")
+    };
+    let good = call("{\"path\":\"a.rs\"}");
     let server = common::start(&[
-        "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": 1}}\n</tool_call>",
+        &format!("Free text first.\n{good}\nand between\n{good}"),
+        &call("{\"path\": 1}"),
     ])
     .await;
     let reply = server.post("/v1/chat/completions", &body).await;
-    let call = &reply.json()["choices"][0]["message"]["tool_calls"][0];
+    let calls = &reply.json()["choices"][0]["message"]["tool_calls"];
+    assert_eq!(calls.as_array().unwrap().len(), 2, "{}", reply.text);
+    // The scripted engine refuses a masked token; a model samples an allowed one.
+    let reply = server.post("/v1/chat/completions", &body).await;
+    assert_eq!(reply.status, 500, "{}", reply.text);
+}
+
+#[tokio::test]
+async fn chat_a_response_format_leaves_tool_calls_possible() {
+    let body = json!({"messages": [{"role": "user", "content": "go"}], "tools": read_tool(false),
+        "response_format": {"type": "json_schema", "json_schema": {"name": "x", "strict": false,
+            "schema": {"type": "object", "properties": {"n": {"type": "integer"}},
+                "required": ["n"], "additionalProperties": false}}}});
+    let server = common::start(&[
+        "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\":\"a.rs\"}}\n</tool_call>",
+        "{\"n\": 1}",
+        "Sure: 1",
+        "{\"n\": \"one\"}",
+    ])
+    .await;
+    let reply = server.post("/v1/chat/completions", &body).await;
     assert_eq!(
-        call["function"]["arguments"], "{\"path\": 1}",
+        reply.json()["choices"][0]["finish_reason"],
+        "tool_calls",
         "{}",
         reply.text
     );
+    let reply = server.post("/v1/chat/completions", &body).await;
+    assert_eq!(
+        reply.json()["choices"][0]["message"]["content"],
+        "{\"n\": 1}"
+    );
+    // Prose and a value of another type are masked, `strict` or not.
+    for _ in 0..2 {
+        assert_eq!(server.post("/v1/chat/completions", &body).await.status, 500);
+    }
 }
 
 #[tokio::test]
@@ -480,7 +510,7 @@ async fn xapi_five_screenshots_in_history_fit_the_body_limit() {
 
 #[tokio::test]
 async fn chat_no_limit_defaults_min_remaining_32768() {
-    // FR-015 (D052): one default for all APIs, min(remaining capacity, 32,768).
+    // One default for all APIs, min(remaining capacity, 32,768).
     for (capacity, small) in [(4096_u32, true), (65_536, false)] {
         let server = common::start_with(
             &["ok"],
@@ -508,7 +538,7 @@ async fn chat_no_limit_defaults_min_remaining_32768() {
 
 #[tokio::test]
 async fn chat_nonstream_refused_by_estimated_wait_503_server_busy() {
-    // FR-010 (D052): the admission refusal is the queue-deadline error, 503 `server_busy` with
+    // The admission refusal is the queue-deadline error, 503 `server_busy` with
     // `retry-after`, in the OpenAI shape; a streaming request is admitted (no deadline).
     use mrun::api::run::Timing;
     use std::time::{Duration, Instant};

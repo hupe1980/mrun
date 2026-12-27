@@ -1,5 +1,5 @@
-//! `mrun doctor`: checks the machine, the models, the server and the clients, each with a fix
-//! (004 FR-007, research R6, D037). Exit 7 when any check fails. Checks are pure functions of a
+//! `mrun doctor`: checks the machine, the models, the server and the clients, each with a fix.
+//! Exit 7 when any check fails. Checks are pure functions of a
 //! [`Context`], so each one is tested with a fake.
 
 use crate::cli::clients::{self, Client};
@@ -8,6 +8,7 @@ use crate::errors::Exit;
 use crate::hub::{self, aliases, human_bytes};
 use mrun_engine::Binding;
 use mrun_engine::budget::{self, DeviceMemory, GIB, Overrides};
+use mrun_engine::engine::{CudaGpu, NoCuda};
 use mrun_engine::sysmem::{self, Process};
 use std::path::{Path, PathBuf};
 
@@ -16,7 +17,7 @@ pub struct DoctorArgs {
     /// Port of the server.
     #[arg(long, env = "MRUN_PORT", default_value_t = server::default_port())]
     pub port: u16,
-    /// Print a paste-ready Markdown block for a hardware report (D060): version, chip, memory,
+    /// Print a paste-ready Markdown block for a hardware report: version, chip, memory,
     /// numerics, pulled models, calibration and the findings, with no user paths.
     #[arg(long)]
     pub report: bool,
@@ -94,7 +95,7 @@ pub struct Context {
     pub port_state: PortState,
     /// `Some(loaded)` when the server answers `/health`.
     pub server: Option<bool>,
-    /// The server relays to a remote model (013): its backend and pod.
+    /// The server relays to a remote model: its backend and pod.
     pub remote: Option<String>,
     /// `None`: not installed; `Some(None)`: installed, version unreadable.
     pub claude: Option<Option<(u32, u32, u32)>>,
@@ -105,7 +106,7 @@ pub struct Context {
     pub installed: Vec<Client>,
     /// Names of pulled models.
     pub pulled: Vec<String>,
-    /// Aliases whose DFlash drafter is pulled (030).
+    /// Aliases whose DFlash drafter is pulled.
     pub drafters: Vec<String>,
     /// Free bytes on the disk of mrun's model store (in `MRUN_HOME`).
     pub free_disk: Option<u64>,
@@ -114,15 +115,17 @@ pub struct Context {
     pub home_error: Option<String>,
     /// Whether the NAX kernels run and why not (`on`, `off (<reason>)`); `None` without an engine.
     pub nax: Option<String>,
-    /// The build's engine and its kernel mode (016 FR-008, FR-009); `None` without an engine.
+    /// The NVIDIA GPU of a Linux build with the engine, or why there is none.
+    pub cuda: Option<Result<CudaGpu, NoCuda>>,
+    /// The build's engine and its kernel mode; `None` without an engine.
     pub backend: Option<mrun_engine::engine::BackendInfo>,
-    /// Other processes, largest resident memory first (D062).
+    /// Other processes, largest resident memory first.
     pub processes: Vec<Process>,
-    /// The config file (017): its path, or why it cannot be used.
+    /// The config file: its path, or why it cannot be used.
     pub config: ConfigState,
 }
 
-/// The config file as `doctor` sees it (017 FR-009).
+/// The config file as `doctor` sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConfigState {
     /// `MRUN_CONFIG` is empty.
@@ -139,11 +142,11 @@ pub fn checks(ctx: &Context) -> Vec<Finding> {
     [
         Some(platform(ctx)),
         Some(memory(ctx)),
-        Some(other_processes(ctx)),
+        other_processes(ctx),
         Some(kernels(ctx)),
         nax(ctx),
         Some(config(ctx)),
-        Some(low_power(ctx)),
+        low_power(ctx),
         Some(port(ctx)),
         Some(server_check(ctx)),
         Some(models(ctx)),
@@ -162,17 +165,28 @@ pub fn checks(ctx: &Context) -> Vec<Finding> {
 }
 
 fn platform(ctx: &Context) -> Finding {
-    if ctx.os == "macos" && ctx.arch == "aarch64" {
-        Finding::pass("platform", "Apple Silicon Mac")
-    } else {
-        Finding::fail(
+    match &ctx.cuda {
+        _ if ctx.os == "macos" && ctx.arch == "aarch64" => {
+            Finding::pass("platform", "Apple Silicon Mac")
+        }
+        Some(Ok(_)) => Finding::pass("platform", "Linux with an NVIDIA GPU (experimental)"),
+        Some(Err(_)) => Finding::warn(
+            "platform",
+            "Linux without a usable NVIDIA GPU: models run on the CPU, which is slow",
+            "see gpu-kernels for the cause",
+        ),
+        None => Finding::fail(
             "platform",
             format!(
-                "{} on {}: mrun serves models on Apple Silicon Macs",
+                "{} on {}: this mrun serves models on Apple Silicon Macs and on Linux with an NVIDIA GPU",
                 ctx.os, ctx.arch
             ),
-            "run mrun on a Mac with an M-series chip",
-        )
+            if ctx.os == "linux" {
+                "install a build with the engine: cargo install mrun"
+            } else {
+                "use a Mac with an M-series chip, or a rented GPU ('mrun cloud')"
+            },
+        ),
     }
 }
 
@@ -186,14 +200,19 @@ fn memory(ctx: &Context) -> Finding {
         Some(4) => " (memory pressure: critical)",
         _ => "",
     };
-    // D062: available vs working set, and which term of the budget binds.
+    // Available vs working set, and which term of the budget binds.
     let available = match device.available {
         Some(bytes) => format!(
             "{:.1} GiB available ({:.1} GiB margin for other apps)",
             gib(bytes),
-            gib(budget::margin(device.physical))
+            gib(device.margin())
         ),
         None => "available memory not read".to_string(),
+    };
+    let free = if device.dedicated() {
+        "stop other programs that use the GPU ('nvidia-smi' lists them) and rerun"
+    } else {
+        "other apps hold memory mrun would use: quit the largest (see other-processes) and rerun"
     };
     match budget::plan(device, Overrides::default()) {
         Ok(plan) => {
@@ -212,11 +231,7 @@ fn memory(ctx: &Context) -> Finding {
                     "close memory-hungry apps; mrun sheds its cache under pressure but the model stays",
                 )
             } else if plan.binding == Binding::Available {
-                Finding::warn(
-                    "memory",
-                    message,
-                    "other apps hold memory mrun would use: quit the largest (see other-processes) and rerun",
-                )
+                Finding::warn("memory", message, free)
             } else {
                 Finding::pass("memory", message)
             }
@@ -229,20 +244,29 @@ fn memory(ctx: &Context) -> Finding {
                 .next()
                 .unwrap_or_default()
                 .to_string(),
-            "quit memory-hungry apps or VMs (see other-processes)",
+            free,
         ),
-        Err(error) => Finding::fail("memory", error.to_string(), "use a Mac with more memory"),
+        Err(error) => Finding::fail(
+            "memory",
+            error.to_string(),
+            "use a machine with more memory",
+        ),
     }
 }
 
-/// A process this large is worth naming (D062).
+/// A process this large is worth naming.
 const LARGE_PROCESS: u64 = 4 * GIB;
 /// A VM host below this holds no guest memory yet (an idle helper process).
 const IDLE_VM: u64 = GIB / 4;
 
-/// D062: other processes of at least [`LARGE_PROCESS`] and every VM, which hold memory mrun's
-/// budget no longer counts on.
-fn other_processes(ctx: &Context) -> Finding {
+/// Other processes of at least [`LARGE_PROCESS`] and every VM, which hold memory mrun's
+/// budget no longer counts on. `None` when models live in a GPU's own memory.
+fn other_processes(ctx: &Context) -> Option<Finding> {
+    let shared = !ctx.memory.is_some_and(|device| device.dedicated());
+    shared.then(|| large_processes(ctx))
+}
+
+fn large_processes(ctx: &Context) -> Finding {
     let large: Vec<Process> = ctx
         .processes
         .iter()
@@ -277,6 +301,30 @@ fn kernels(ctx: &Context) -> Finding {
         return Finding::pass("gpu-kernels", "no engine in this build");
     };
     let engine = format!("{} {}", mrun_engine::BACKEND, info.version);
+    match &ctx.cuda {
+        Some(Ok(gpu)) => {
+            let driver = gpu.driver.as_deref().unwrap_or("unknown");
+            return Finding::pass(
+                "gpu-kernels",
+                format!("{engine} on {} (driver {driver}, {})", gpu.name, gpu.uuid),
+            );
+        }
+        Some(Err(none)) if none.absent => {
+            return Finding::warn(
+                "gpu-kernels",
+                format!("no NVIDIA GPU is visible: {}", none.reason),
+                "install the NVIDIA driver (535 or newer), give a container access to the GPU, and check CUDA_VISIBLE_DEVICES",
+            );
+        }
+        Some(Err(none)) => {
+            return Finding::warn(
+                "gpu-kernels",
+                format!("the NVIDIA GPU cannot be used: {}", none.reason),
+                "mrun needs an Ampere or newer GPU (compute capability 8.0) and driver 535 or newer; check with 'nvidia-smi'",
+            );
+        }
+        None => {}
+    }
     match info.kernels {
         Kernels::Precompiled => Finding::pass(
             "gpu-kernels",
@@ -297,9 +345,10 @@ fn kernels(ctx: &Context) -> Finding {
     }
 }
 
-/// The M5 Neural Accelerator kernels: information, never a warning (022 contract).
+/// The M5 Neural Accelerator kernels: information, never a warning (contract).
 fn nax(ctx: &Context) -> Option<Finding> {
-    let status = ctx.nax.as_deref()?;
+    // The Neural Accelerators are Apple's.
+    let status = ctx.nax.as_deref().filter(|_| ctx.os == "macos")?;
     let message = match status
         .strip_prefix("off (")
         .and_then(|s| s.strip_suffix(')'))
@@ -310,15 +359,16 @@ fn nax(ctx: &Context) -> Option<Finding> {
     Some(Finding::info("nax", message))
 }
 
-fn low_power(ctx: &Context) -> Finding {
-    match ctx.low_power {
-        Some(true) => Finding::warn(
+/// `None` where the system has no Low Power Mode.
+fn low_power(ctx: &Context) -> Option<Finding> {
+    Some(match ctx.low_power? {
+        true => Finding::warn(
             "low-power",
             "Low Power Mode is on: generation runs markedly slower",
             "turn it off in System Settings › Battery",
         ),
-        _ => Finding::pass("low-power", "Low Power Mode off"),
-    }
+        false => Finding::pass("low-power", "Low Power Mode off"),
+    })
 }
 
 fn port(ctx: &Context) -> Finding {
@@ -396,7 +446,11 @@ fn default_model(ctx: &Context) -> Finding {
                 idle.max_context,
                 human_bytes(idle.budget)
             ),
-            "a Mac with more memory (or a raised iogpu.wired_limit_mb) leaves more context",
+            if ctx.os == "macos" {
+                "a Mac with more memory (or a raised iogpu.wired_limit_mb) leaves more context"
+            } else {
+                "more memory leaves more context"
+            },
         );
     }
     if fit.max_context < aliases::DEFAULT_MIN_CONTEXT {
@@ -428,7 +482,7 @@ fn default_model(ctx: &Context) -> Finding {
     )
 }
 
-/// The DFlash drafter of every pulled alias that has one (030): pulled, or how to get it.
+/// The DFlash drafter of every pulled alias that has one: pulled, or how to get it.
 fn drafter(ctx: &Context) -> Option<Finding> {
     let missing: Vec<&str> = aliases::ALIASES
         .iter()
@@ -584,6 +638,17 @@ fn clients(ctx: &Context) -> Finding {
 }
 
 /// Whether the NAX kernels run, and why not; `None` without an engine.
+fn cuda() -> Option<Result<CudaGpu, NoCuda>> {
+    #[cfg(feature = "engine")]
+    {
+        mrun_engine::tensor::cuda()
+    }
+    #[cfg(not(feature = "engine"))]
+    {
+        None
+    }
+}
+
 fn nax_status() -> Option<String> {
     #[cfg(feature = "engine")]
     {
@@ -654,6 +719,7 @@ pub fn gather(port: u16) -> Context {
         free_disk: existing_ancestor(&paths.mrun_home).and_then(hub::download::free_space),
         home_error: writable(&paths.mrun_home).err(),
         nax: nax_status(),
+        cuda: cuda(),
         backend: crate::cli::version::backend(),
         processes: sysmem::processes(),
         config: config_state(),
@@ -753,18 +819,18 @@ impl Status {
     }
 }
 
-/// What `mrun doctor --report` prints besides the findings (D060).
+/// What `mrun doctor --report` prints besides the findings.
 #[derive(Clone, Debug)]
 pub struct Report {
     /// `mrun --version`'s line, numerics included.
     pub version: String,
-    /// e.g. `Apple M4 Pro`.
+    /// e.g. `Apple M4 Pro`, `NVIDIA GeForce RTX 4090`.
     pub chip: Option<String>,
-    /// e.g. `applegpu_g16s` (`cpu` without Metal).
+    /// e.g. `applegpu_g16s`, `cuda-sm89` (`cpu` without a GPU).
     pub gpu_family: String,
     pub memory: Option<DeviceMemory>,
-    /// `sw_vers`: product version and build.
-    pub macos: Option<String>,
+    /// macOS's product version and build, or the Linux distribution.
+    pub system: Option<String>,
     pub nax_compiled: bool,
     /// The GPU has NAX (M5), whether or not it is compiled in.
     pub nax_available: bool,
@@ -799,25 +865,29 @@ fn grouped(n: u64) -> String {
     out
 }
 
-/// Replaces `home` with `~`, then any other `/Users/<name>` with `/Users/…`, so a pasted report
-/// names no account.
+/// Replaces `home` with `~`, any other `/Users/<name>` or `/home/<name>` with `…` for the name, and
+/// a GPU's serial id, so a pasted report names no account and no machine.
 pub fn redact(text: &str, home: Option<&str>) -> String {
     let mut text = match home.filter(|h| h.len() > 1) {
         Some(home) => text.replace(home.trim_end_matches('/'), "~"),
         None => text.to_string(),
     };
-    let mut out = String::with_capacity(text.len());
-    while let Some(at) = text.find("/Users/") {
-        let (before, rest) = text.split_at(at + "/Users/".len());
-        out.push_str(before);
-        let end = rest
-            .find(|c: char| c == '/' || c.is_whitespace() || c == '`' || c == '|')
-            .unwrap_or(rest.len());
-        out.push('…');
-        text = rest[end..].to_string();
+    for prefix in ["/Users/", "/home/", "GPU-"] {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(prefix) {
+            let (before, tail) = rest.split_at(at + prefix.len());
+            out.push_str(before);
+            out.push('…');
+            let end = tail
+                .find(|c: char| c.is_whitespace() || "/`|)".contains(c))
+                .unwrap_or(tail.len());
+            rest = &tail[end..];
+        }
+        out.push_str(rest);
+        text = out;
     }
-    out.push_str(&text);
-    out
+    text
 }
 
 /// The paste-ready Markdown block, before [`redact`].
@@ -842,7 +912,7 @@ pub fn render_report(report: &Report, findings: &[Finding]) -> String {
                 format!("{} B ({:.0} GiB)", grouped(m.physical), gib(m.physical)),
             );
             row(
-                "Metal recommended working set",
+                "Working set",
                 format!(
                     "{} B ({:.2} GiB, {})",
                     grouped(m.recommended_working_set),
@@ -854,8 +924,8 @@ pub fn render_report(report: &Report, findings: &[Finding]) -> String {
         None => row("Physical memory", "unknown".into()),
     }
     row(
-        "macOS",
-        report.macos.clone().unwrap_or_else(|| "unknown".into()),
+        "System",
+        report.system.clone().unwrap_or_else(|| "unknown".into()),
     );
     row(
         "NAX",
@@ -944,17 +1014,25 @@ fn gpu() -> (String, bool, bool, String) {
 pub fn gather_report(ctx: &Context) -> Report {
     let paths = hub::Paths::from_env();
     let (gpu_family, nax_available, nax_compiled, nax_running) = gpu();
-    let macos = command_output("sw_vers", &["-productVersion"]).map(|version| {
-        let build = command_output("sw_vers", &["-buildVersion"]).unwrap_or_default();
-        format!("{} ({})", version.trim(), build.trim())
-    });
+    let system = match command_output("sw_vers", &["-productVersion"]) {
+        Some(version) => {
+            let build = command_output("sw_vers", &["-buildVersion"]).unwrap_or_default();
+            Some(format!("macOS {} ({})", version.trim(), build.trim()))
+        }
+        None => std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|text| {
+                let name = text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME="))?;
+                Some(name.trim_matches('"').to_string())
+            }),
+    };
     let calibration_path = mrun_engine::calibration::default_path();
     Report {
         version: crate::cli::version::long(),
-        chip: sysctl("machdep.cpu.brand_string"),
+        chip: sysctl("machdep.cpu.brand_string").or_else(|| Some(ctx.cuda.clone()?.ok()?.name)),
         gpu_family,
         memory: ctx.memory,
-        macos,
+        system,
         nax_compiled,
         nax_available,
         nax_running,
@@ -1007,6 +1085,7 @@ pub fn run(args: DoctorArgs) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mrun_engine::budget::MemorySource;
 
     fn good() -> Context {
         Context {
@@ -1016,7 +1095,7 @@ mod tests {
                 physical: 48 << 30,
                 recommended_working_set: 37 << 30,
                 available: None,
-                estimated: false,
+                source: MemorySource::Metal,
             }),
             pressure: Some(1),
             low_power: Some(false),
@@ -1029,11 +1108,12 @@ mod tests {
             settings_overrides: Vec::new(),
             installed: Client::ALL.to_vec(),
             pulled: vec!["qwen3.6".into()],
-            drafters: vec!["qwen3.6".into()],
+            drafters: Vec::new(),
             free_disk: Some(100_000_000_000),
             mrun_home: "/h/.mrun".into(),
             home_error: None,
             nax: Some("off (not an M5-class GPU)".into()),
+            cuda: None,
             backend: Some(mrun_engine::engine::BackendInfo {
                 version: "0.6.1",
                 kernels: mrun_engine::engine::Kernels::Precompiled,
@@ -1049,14 +1129,23 @@ mod tests {
 
     #[test]
     fn a_missing_drafter_says_how_to_get_it() {
-        assert!(find(&good(), "drafter").is_some_and(|f| f.message.contains("qwen3.6")));
-        let ctx = Context {
-            drafters: Vec::new(),
+        let with = |drafters| Context {
+            pulled: vec!["qwen3.5".into(), "qwen3.6".into()],
+            drafters,
             ..good()
         };
+        let ctx = with(vec!["qwen3.5".into()]);
+        assert!(find(&ctx, "drafter").is_some_and(|f| f.message.ends_with("pulled: qwen3.5")));
+        // qwen3.6 has none and is not named.
+        let ctx = with(Vec::new());
         let finding = find(&ctx, "drafter").unwrap();
-        assert!(finding.message.contains("not pulled"), "{finding:?}");
-        assert_eq!(finding.fix.as_deref(), Some("mrun pull qwen3.6"));
+        assert!(
+            finding
+                .message
+                .starts_with("qwen3.5: DFlash drafter not pulled"),
+            "{finding:?}"
+        );
+        assert_eq!(finding.fix.as_deref(), Some("mrun pull qwen3.5"));
         let none = Context {
             pulled: Vec::new(),
             drafters: Vec::new(),
@@ -1116,6 +1205,69 @@ mod tests {
         assert_eq!(with("on (forced)").status, Status::Info);
     }
 
+    /// The GPU in use, or the cause and the next step.
+    #[test]
+    fn linux_names_its_gpu_or_why_it_is_not_used() {
+        let linux = |cuda, source| Context {
+            os: "linux",
+            arch: "x86_64",
+            memory: good().memory.map(|m| DeviceMemory { source, ..m }),
+            pressure: None,
+            low_power: None,
+            nax: None,
+            cuda: Some(cuda),
+            ..good()
+        };
+        let gpu = linux(
+            Ok(CudaGpu {
+                name: "NVIDIA GeForce RTX 4090".into(),
+                uuid: "GPU-1".into(),
+                driver: Some("595.112.07".into()),
+            }),
+            MemorySource::Cuda,
+        );
+        let findings = checks(&gpu);
+        assert!(
+            findings
+                .iter()
+                .all(|f| matches!(f.status, Status::Pass | Status::Info)),
+            "{findings:?}"
+        );
+        for absent in ["low-power", "other-processes", "nax"] {
+            assert!(find(&gpu, absent).is_none(), "{absent}");
+        }
+        let kernels = find(&gpu, "gpu-kernels").unwrap().message;
+        for part in ["RTX 4090", "595.112.07", "GPU-1"] {
+            assert!(kernels.contains(part), "{kernels}");
+        }
+        for (absent, fix) in [(true, "CUDA_VISIBLE_DEVICES"), (false, "Ampere")] {
+            let none = linux(
+                Err(NoCuda {
+                    absent,
+                    reason: "the cause".into(),
+                }),
+                MemorySource::System,
+            );
+            let finding = find(&none, "gpu-kernels").unwrap();
+            assert_eq!(finding.status, Status::Warn);
+            assert!(finding.message.contains("the cause"), "{finding:?}");
+            assert!(finding.fix.unwrap().contains(fix));
+            let platform = find(&none, "platform").unwrap();
+            assert!(platform.message.contains("CPU"), "{platform:?}");
+        }
+        let agent = Context {
+            cuda: None,
+            ..linux(
+                Err(NoCuda {
+                    absent: true,
+                    reason: String::new(),
+                }),
+                MemorySource::System,
+            )
+        };
+        assert_eq!(find(&agent, "platform").unwrap().status, Status::Fail);
+    }
+
     #[test]
     fn a_healthy_mac_passes_everything() {
         assert!(
@@ -1159,7 +1311,7 @@ mod tests {
                         physical: 2 << 30,
                         recommended_working_set: 1 << 30,
                         available: None,
-                        estimated: false,
+                        source: MemorySource::Metal,
                     })
                 }),
                 Status::Fail,
@@ -1188,7 +1340,7 @@ mod tests {
                         physical: 8 << 30,
                         recommended_working_set: 5 << 30,
                         available: None,
-                        estimated: false,
+                        source: MemorySource::Metal,
                     })
                 }),
                 Status::Warn,
@@ -1252,7 +1404,7 @@ mod tests {
                 .message
                 .contains("(Metal recommended working set)")
         );
-        ctx.memory.as_mut().unwrap().estimated = true;
+        ctx.memory.as_mut().unwrap().source = MemorySource::System;
         assert!(find(&ctx, "memory").unwrap().message.contains("(estimated"));
         ctx.settings_overrides = vec![
             (
@@ -1273,7 +1425,7 @@ mod tests {
         );
     }
 
-    /// D062: the memory line names available vs working set and the binding term; other
+    /// The memory line names available vs working set and the binding term; other
     /// apps and VMs are listed, and a default model they squeeze out is a warning.
     #[test]
     fn other_processes_and_available_memory_are_reported() {
@@ -1356,9 +1508,9 @@ mod tests {
                 physical: 51_539_607_552,
                 recommended_working_set: 40_200_896_512,
                 available: None,
-                estimated: false,
+                source: MemorySource::Metal,
             }),
-            macos: Some("26.6 (25G5000)".into()),
+            system: Some("macOS 26.6 (25G5000)".into()),
             nax_compiled: false,
             nax_available: false,
             nax_running: "off".into(),
@@ -1392,8 +1544,8 @@ mod tests {
             "| Chip | Apple M4 Pro |",
             "| GPU family | applegpu_g16s |",
             "| Physical memory | 51,539,607,552 B (48 GiB) |",
-            "| Metal recommended working set | 40,200,896,512 B (37.44 GiB, Metal recommended working set) |",
-            "| macOS | 26.6 (25G5000) |",
+            "| Working set | 40,200,896,512 B (37.44 GiB, Metal recommended working set) |",
+            "| System | macOS 26.6 (25G5000) |",
             "available on this GPU: no; compiled in: no; running: off",
             "| qwen3.5 | mlx-community/Qwen3.5-9B-4bit@0123456789ab | affine-4-64 | `sha256:feed` |",
             "#### Calibration (`~/.mrun/calibration.toml`)",
@@ -1414,6 +1566,11 @@ mod tests {
             "/Users/…/x and ~/y"
         );
         assert_eq!(redact("/opt/x", None), "/opt/x");
+        let linux = "/home/bob/x on NVIDIA RTX 4090 (driver 595, GPU-3f2a-77)";
+        assert_eq!(
+            redact(linux, Some("/root")),
+            "/home/…/x on NVIDIA RTX 4090 (driver 595, GPU-…)"
+        );
         let mut empty = report();
         empty.models.clear();
         empty.calibration.clear();
@@ -1436,7 +1593,7 @@ mod tests {
             physical: 24 << 30,
             recommended_working_set: 16 << 30,
             available: None,
-            estimated: false,
+            source: MemorySource::Metal,
         });
         assert_eq!(
             find(&ctx, "models").unwrap().fix.unwrap(),
@@ -1450,7 +1607,7 @@ mod tests {
         assert!(
             message.ends_with(
                 "(qwen3.5 is a preview: below the client gate (Claude Code 27/30, Codex 26/30, \
-                 OpenCode 28/30); larger Macs get qwen3.6)"
+                 OpenCode 28/30); with more memory you get qwen3.6)"
             ),
             "{message}"
         );

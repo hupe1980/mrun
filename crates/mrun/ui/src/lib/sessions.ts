@@ -1,4 +1,4 @@
-// Session replay's layout and keyboard model (025): pure, so the skyline only draws what this
+// Session replay's layout and keyboard model: pure, so the skyline only draws what this
 // computes and the tests check geometry and keys without a DOM.
 
 import { percent } from "./format";

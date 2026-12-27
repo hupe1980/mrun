@@ -1,6 +1,6 @@
 <script lang="ts">
   // Markdown from the model, rendered as elements from marked's token tree: no HTML string is
-  // ever inserted, so model text cannot inject markup (research R3). Raw HTML in the text shows
+  // ever inserted, so model text cannot inject markup. Raw HTML in the text shows
   // as text. Links open in the browser through the host.
   import { marked, type Token, type Tokens } from "marked";
   import { copyText } from "../lib/clipboard";

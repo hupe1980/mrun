@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The pool as what it is (026 R7): a ring. Each Mac is a tile on the circle; the model's
+  // The pool as what it is: a ring. Each Mac is a tile on the circle; the model's
   // layers are the circle itself, one coloured arc per Mac sized by its layers; link chips sit
   // where one Mac hands over to the next. While a request runs, a light travels the ring, Mac to
   // Mac; with Reduce Motion the arcs are filled instead.

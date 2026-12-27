@@ -1,4 +1,4 @@
-//! TLS 1.3 between the mrun servers of a pool (026 R5), with no certificate authority: every
+//! TLS 1.3 between the mrun servers of a pool, with no certificate authority: every
 //! Mac presents its own self-signed certificate ([`Identity`]), and each side checks the other's
 //! against its pin. A client either expects one pinned certificate or (while joining) accepts any
 //! and hands it to the join's code. The server asks every client for a certificate and gives
@@ -198,11 +198,23 @@ pub struct Peer {
     pub addr: std::net::SocketAddr,
 }
 
-/// A TLS listener for `axum::serve`: completes each handshake (or drops it after 5 s) before
-/// the connection reaches the router.
+/// How long a handshake may take.
+const HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Handshakes at once, and those from one address: a device that only opens connections neither
+/// holds up the members' nor takes every place.
+const HANDSHAKES: usize = 128;
+const HANDSHAKES_PER_ADDRESS: usize = 16;
+
+type Tls = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+
+/// A TLS listener for `axum::serve`: connections reach the router once their handshake is done,
+/// however long others take over theirs.
 pub struct Listener {
     tcp: tokio::net::TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
+    handshakes: tokio::task::JoinSet<Option<(Tls, std::net::SocketAddr)>>,
+    /// Who is in a handshake.
+    from: Vec<(tokio::task::Id, std::net::IpAddr)>,
 }
 
 impl std::fmt::Debug for Listener {
@@ -216,25 +228,43 @@ impl Listener {
         Self {
             tcp,
             acceptor: tokio_rustls::TlsAcceptor::from(config),
+            handshakes: tokio::task::JoinSet::new(),
+            from: Vec::new(),
         }
+    }
+
+    fn handshake(&mut self, tcp: tokio::net::TcpStream, addr: std::net::SocketAddr) {
+        let same = self.from.iter().filter(|(_, ip)| *ip == addr.ip()).count();
+        if same >= HANDSHAKES_PER_ADDRESS {
+            return; // closes it
+        }
+        let accept = self.acceptor.accept(tcp);
+        let task = self.handshakes.spawn(async move {
+            let io = tokio::time::timeout(HANDSHAKE, accept).await.ok()?.ok()?;
+            Some((io, addr))
+        });
+        self.from.push((task.id(), addr.ip()));
     }
 }
 
 impl axum::serve::Listener for Listener {
-    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Io = Tls;
     type Addr = std::net::SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            let Ok((tcp, addr)) = self.tcp.accept().await else {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                continue;
-            };
-            let handshake = self.acceptor.accept(tcp);
-            if let Ok(Ok(io)) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), handshake).await
-            {
-                return (io, addr);
+            tokio::select! {
+                Some(done) = self.handshakes.join_next_with_id() => {
+                    let id = done.as_ref().map_or_else(|e| e.id(), |(id, _)| *id);
+                    self.from.retain(|(task, _)| *task != id);
+                    if let Ok((_, Some(connection))) = done {
+                        return connection;
+                    }
+                }
+                tcp = self.tcp.accept(), if self.from.len() < HANDSHAKES => match tcp {
+                    Ok((tcp, addr)) => self.handshake(tcp, addr),
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                },
             }
         }
     }
@@ -307,5 +337,52 @@ mod tests {
         // A client pinned to another Mac refuses this server before any request is sent.
         let wrong = client(&client_id, Some(stranger.certificate.clone())).unwrap();
         assert!(wrong.get(&url).send().await.is_err());
+    }
+
+    /// A device on the network opens connections and says nothing: members get through at once.
+    #[tokio::test]
+    async fn silent_connections_do_not_hold_up_a_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, member) = (
+            identity(&dir.path().join("a")),
+            identity(&dir.path().join("b")),
+        );
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let listener = Listener::new(tcp, server_config(&server).unwrap());
+        let serving = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
+                .await
+                .unwrap();
+        });
+        let mut silent = Vec::new();
+        for _ in 0..HANDSHAKES_PER_ADDRESS - 1 {
+            silent.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        let client = client(&member, Some(server.certificate.clone())).unwrap();
+        let answer = client.get(format!("https://{addr}/")).send();
+        let answer = tokio::time::timeout(HANDSHAKE / 2, answer).await;
+        assert_eq!(answer.expect("held up").unwrap().status(), 200);
+        serving.abort();
+    }
+
+    /// One address takes only its share of the handshakes; the rest are closed at once.
+    #[tokio::test]
+    async fn one_address_has_a_share_of_the_handshakes() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let server = identity(dir.path());
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let mut listener = Listener::new(tcp, server_config(&server).unwrap());
+        tokio::spawn(async move { axum::serve::Listener::accept(&mut listener).await });
+        let mut silent = Vec::new();
+        for _ in 0..HANDSHAKES_PER_ADDRESS {
+            silent.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        let mut over = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let read = tokio::time::timeout(HANDSHAKE / 2, over.read(&mut [0; 1])).await;
+        assert!(matches!(read, Ok(Ok(0) | Err(_))), "closed: {read:?}");
     }
 }

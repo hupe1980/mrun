@@ -1,6 +1,6 @@
 <script lang="ts">
   // The memory budget as one bar, like System Settings › Storage: what holds memory, in words
-  // and sizes, inside the budget fixed at startup (D048). An overflow, when a request was
+  // and sizes, inside the budget fixed at startup. An overflow, when a request was
   // refused, is drawn past the end of the bar.
   import { bytes } from "../lib/format";
 

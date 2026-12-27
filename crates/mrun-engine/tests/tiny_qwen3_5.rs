@@ -17,7 +17,7 @@ use mrun_engine::{CancelToken, Engine, EngineError, Sampling};
 const NAME: &str = "tiny_qwen3_5";
 
 #[test]
-fn matches_mlx_lm_bitwise() {
+fn matches_mlx_lm() {
     on_each_device(|device| common::assert_parity(NAME, device));
 }
 
@@ -172,7 +172,7 @@ fn detach_moves_the_recurrent_state_and_attach_restores_it() {
         assert_bitwise(&next(&mut engine, last), &run.chunked, "after attach");
 
         // Detach the tail (now 24 positions) and drop it; restoring the checkpoint at 11 and
-        // re-prefilling with the same chunk ends gives the same result (SC-008).
+        // re-prefilling with the same chunk ends gives the same result.
         let segment = engine.detach_tail(11).unwrap();
         assert_eq!(segment.end, 24);
         engine.drop_segment(segment.id);

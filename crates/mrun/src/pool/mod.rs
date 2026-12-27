@@ -1,9 +1,9 @@
-//! Mac pool (026): one model as a pipeline across several Macs, colleagues' included. The host
+//! Mac pool: one model as a pipeline across several Macs, colleagues' included. The host
 //! holds the endpoint, tokenizer and prefix cache; every Mac runs a contiguous range of layers.
 //!
 //! This module holds the pool's lifecycle: hosting (announced, accepting joins on the pool port)
 //! or being a member, the join itself ([`join`]), and leaving. Without a pool nothing listens
-//! beyond loopback (FR-001). The pool port serves TLS between mrun servers only ([`tls`]); the
+//! beyond loopback. The pool port serves TLS between mrun servers only ([`tls`]); the
 //! loopback routes under `/mrun/pool` are what `mrun pool` and the window call.
 
 pub mod discovery;
@@ -28,6 +28,7 @@ use axum::routing::{get, post};
 use identity::{Identity, Members, Membership, Role};
 use join::{Hello, Refused, Waiting, Welcome};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -101,6 +102,9 @@ pub struct Member {
 
 #[derive(Debug)]
 struct Hosting {
+    /// Tells this pool from a later one, for work that outlasts it.
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    started: Instant,
     name: String,
     /// The model the pool serves.
     model: Option<String>,
@@ -113,16 +117,47 @@ struct Hosting {
     recovery: Option<Value>,
     /// The lost Mac the pool waits for (its return serves the model again).
     waiting_for: Option<String>,
-    /// Serving again on the Macs answering now (after a leave, a removal or a loss).
+    /// Loading its model on the Macs answering now (after a leave, a removal or a loss, or the
+    /// first time).
     replanning: bool,
+    /// A Mac left, was lost or came back meanwhile: serve once more after.
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    again: bool,
     /// The model's ring traffic is not encrypted (the host chose so when starting it).
     unencrypted: bool,
     /// The server the pool's model serves on, kept to serve again when a Mac leaves.
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     server: Option<crate::cli::serve::ServerState>,
     members: Vec<Member>,
+    /// The hellos of the last [`join::JOIN_WINDOW`].
+    asked: Vec<join::Asked>,
     waiting: Vec<Waiting>,
     announcement: Option<discovery::Announcement>,
+    /// The watch over the members; it ends with the pool.
+    _health: tokio::task::JoinSet<()>,
+}
+
+impl Hosting {
+    /// `mac_id` is in the pool (again), as it described itself.
+    fn include(&mut self, peer: &tls::Peer, hello: Hello) {
+        self.members.retain(|m| m.mac_id != peer.mac_id);
+        self.members.push(Member {
+            mac_id: peer.mac_id.clone(),
+            name: hello.name,
+            chip: hello.chip,
+            memory_bytes: hello.memory_bytes,
+            power: hello.power,
+            address: SocketAddr::new(peer.addr.ip(), hello.port).to_string(),
+            state: "joined".into(),
+            missed: 0,
+        });
+    }
+
+    /// Whether `mac_id`'s return is a reason to serve again: the pool waits for it, or is
+    /// planning without it right now.
+    fn awaits(&self, mac_id: &str) -> bool {
+        self.replanning || self.waiting_for.as_deref() == Some(mac_id)
+    }
 }
 
 /// The pool port while this Mac hosts or is a member.
@@ -207,14 +242,19 @@ pub struct Pool {
     #[cfg(feature = "engine")]
     ring_reason: engine::RingReason,
     members: Members,
+    /// A client for each Mac this one talks to, pinned to its certificate.
+    clients: Mutex<HashMap<String, reqwest::Client>>,
+    /// Towards this Mac's own API server.
+    local: reqwest::Client,
     /// This Mac's API server: its loopback port and request history.
     server: Mutex<Option<(u16, Arc<crate::api::status::Tracker>)>>,
     /// Replaces this Mac's served model (a member lending its memory drops its own).
     ready: Mutex<Option<Arc<tokio::sync::watch::Sender<crate::cli::serve::Readiness>>>>,
     /// This Mac's server settings (its own model comes back with them).
     args: Mutex<Option<Arc<crate::cli::serve::ServeArgs>>>,
-    /// The model this Mac served before the pool took its memory, to load again after.
-    own: Mutex<Option<String>>,
+    /// What this Mac served before the pool took its memory (a model, or why it had none), to
+    /// come back after.
+    own: Mutex<Option<std::result::Result<String, crate::errors::CliError>>>,
     /// This Mac's part while it lends its memory to a pool.
     #[cfg(feature = "engine")]
     stage: Arc<serve::Stage>,
@@ -234,6 +274,11 @@ impl Pool {
             #[cfg(feature = "engine")]
             ring_reason: Arc::default(),
             members: Members::at(&config.home, config.vault.clone()),
+            clients: Mutex::default(),
+            local: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_default(),
             server: Mutex::new(None),
             ready: Mutex::new(None),
             args: Mutex::new(None),
@@ -310,23 +355,26 @@ impl Pool {
     }
 
     /// Drops this Mac's own model (its memory goes to the pool) and remembers it, to load it
-    /// again when the pool is over; returns the model's name.
-    pub fn drop_own_model(&self) -> Option<String> {
-        let ready = self
-            .ready
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
-        let before = ready.send_replace(crate::cli::serve::Readiness::Loading);
-        let crate::cli::serve::Readiness::Ready(loaded) = before else {
-            return None;
+    /// again when the pool is over.
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    fn drop_own_model(&self) {
+        use crate::cli::serve::Readiness;
+        let ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(ready) = ready.as_ref() else {
+            return;
         };
-        let mut own = self.own.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = match ready.send_replace(Readiness::Loading) {
+            Readiness::Ready(loaded) => Ok(loaded.model_id.clone()),
+            Readiness::Failed(error) => Err(error),
+            Readiness::Loading => return,
+        };
         // A pool's own model (re-planned) is not this Mac's.
         if !self.serves_pool() {
-            own.get_or_insert_with(|| loaded.model_id.clone());
+            self.own
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(before);
         }
-        Some(loaded.model_id.clone())
     }
 
     /// Whether this Mac's server serves the pool's model now (it hosts one).
@@ -357,8 +405,15 @@ impl Pool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let (Some(ready), Some(args), Some(name)) = (ready, args, own) else {
+        let (Some(ready), Some(args), Some(own)) = (ready, args, own) else {
             return;
+        };
+        let name = match own {
+            Ok(name) => name,
+            Err(none) => {
+                ready.send_replace(crate::cli::serve::Readiness::Failed(none));
+                return;
+            }
         };
         ready.send_replace(crate::cli::serve::Readiness::Loading);
         std::thread::spawn(move || {
@@ -373,7 +428,7 @@ impl Pool {
         });
     }
 
-    /// Whether this server relays to a remote GPU (013): a pool and remote mode exclude each
+    /// Whether this server relays to a remote GPU: a pool and remote mode exclude each
     /// other.
     fn relaying(&self) -> bool {
         self.args
@@ -441,11 +496,36 @@ impl Pool {
         Ok(addr)
     }
 
-    /// Closes the pool port (FR-001: nothing beyond loopback without a pool).
+    /// Closes the pool port (nothing beyond loopback without a pool).
     fn close(inner: &mut Inner) {
         if let Some(listening) = inner.listening.take() {
             listening.server.abort();
         }
+    }
+
+    /// [`Pool::close`], unless this Mac is in a pool or joining one.
+    fn close_unused(&self) {
+        let mut inner = self.inner();
+        if inner.joined.is_none() && inner.hosting.is_none() && inner.joining.is_none() {
+            Self::close(&mut inner);
+        }
+    }
+
+    /// Refuses when this Mac is in a pool already, or relays to a remote GPU.
+    fn refuse_second(&self) -> Result<()> {
+        let inner = self.inner();
+        if inner.hosting.is_some() {
+            return Err(PoolError::usage(
+                "this Mac hosts a pool; end it first (mrun pool leave)",
+            ));
+        }
+        if inner.joined.is_some() {
+            return Err(PoolError::usage(
+                "this Mac is in a pool; leave it first (mrun pool leave)",
+            ));
+        }
+        drop(inner);
+        self.refuse_relaying()
     }
 
     /// The members answering now (hosting), in stage order after the host.
@@ -523,18 +603,7 @@ impl Pool {
 
     /// Starts hosting: the pool port listens and the pool is announced.
     pub async fn start(self: &Arc<Self>, name: Option<String>, unencrypted: bool) -> Result<Value> {
-        {
-            let inner = self.inner();
-            if inner.hosting.is_some() {
-                return Err(PoolError::usage("this Mac already hosts a pool"));
-            }
-            if inner.joined.is_some() {
-                return Err(PoolError::usage(
-                    "this Mac is in another pool; leave it first (mrun pool leave)",
-                ));
-            }
-        }
-        self.refuse_relaying()?;
+        self.refuse_second()?;
         let identity = self.identity()?;
         let addr = self.listen().await?;
         let name = name.unwrap_or_else(|| format!("{}'s pool", short_name(&self.config.name)));
@@ -555,143 +624,159 @@ impl Pool {
         } else {
             None
         };
-        tokio::spawn(health(self.clone()));
-        self.inner().hosting = Some(Hosting {
+        let mut watch = tokio::task::JoinSet::new();
+        watch.spawn(health(self.clone()));
+        let mut inner = self.inner();
+        inner.joining = None;
+        inner.hosting = Some(Hosting {
+            started: Instant::now(),
             name,
             model: None,
             degraded: None,
             recovery: None,
             waiting_for: None,
             replanning: false,
+            again: false,
             unencrypted,
             server: None,
             plan: None,
             members: Vec::new(),
+            asked: Vec::new(),
             waiting: Vec::new(),
             announcement,
+            _health: watch,
         });
+        drop(inner);
         Ok(self.status())
     }
 
-    /// Asks the pool at `address` (`host:port`) to join; returns the code to compare.
-    pub async fn join(self: &Arc<Self>, address: &str) -> Result<Value> {
-        if self.inner().hosting.is_some() {
-            return Err(PoolError::usage(
-                "this Mac hosts a pool; end it first (mrun pool leave)",
-            ));
-        }
-        self.refuse_relaying()?;
-        let identity = self.identity()?;
-        let port = self.listen().await?.port();
-        let client = tls::client(&identity, None).map_err(PoolError::internal)?;
-        let nonce = join::nonce().map_err(|e| PoolError::internal(e.to_string()))?;
-        let hello = Hello {
+    /// How this Mac describes itself to a host.
+    fn hello(&self, port: u16, commitment: String) -> Hello {
+        Hello {
             name: self.config.name.clone(),
             chip: self.config.chip.clone(),
             memory_bytes: self.config.memory_bytes,
             power: crate::runtime::power::power_source().into(),
             protocol: discovery::PROTOCOL,
-            nonce: nonce.clone(),
+            commitment,
             port,
-        };
+        }
+    }
+
+    /// Asks the pool at `address` (`host:port`) to join; returns the code to compare.
+    pub async fn join(self: &Arc<Self>, address: &str) -> Result<Value> {
+        self.refuse_second()?;
+        self.inner().joining = None;
+        let port = self.listen().await?.port();
+        let asked = self.ask(address, port).await;
+        let answer = asked.map(|joining| {
+            let answer = json!({"pool": joining.welcome.pool, "host": joining.welcome.host,
+                "code": joining.code, "unencrypted": joining.welcome.unencrypted});
+            self.inner().joining = Some(joining);
+            answer
+        });
+        self.close_unused();
+        answer
+    }
+
+    /// The member's side of [`join`], up to the code.
+    async fn ask(&self, address: &str, port: u16) -> Result<Joining> {
+        let identity = self.identity()?;
+        let nonce = join::nonce().map_err(|e| PoolError::internal(e.to_string()))?;
+        let commitment = join::commitment(&identity.certificate, &nonce);
         let unreachable = |e: reqwest::Error| {
             PoolError::new(
                 StatusCode::BAD_GATEWAY,
                 "E060",
-                format!("cannot reach the pool at {address}: {e}"),
+                format!(
+                    "cannot reach the pool at {address}: {}",
+                    crate::util::why(e)
+                ),
             )
         };
-        let response = client
+        let response = tls::client(&identity, None)
+            .map_err(PoolError::internal)?
             .post(format!("https://{address}/pool/v1/hello"))
-            .json(&hello)
+            .json(&self.hello(port, commitment))
+            .timeout(Duration::from_secs(10))
             .send()
             .await
             .map_err(unreachable)?;
         let certificate = tls::server_certificate(&response)
             .ok_or_else(|| PoolError::internal("the pool sent no certificate"))?;
-        if response.status() == StatusCode::CONFLICT {
-            return Err(refusal(response).await);
-        }
         if !response.status().is_success() {
             return Err(refusal(response).await);
         }
         let welcome: Welcome = response.json().await.map_err(unreachable)?;
-        let code = join::code(
-            &certificate,
-            &identity.certificate,
-            welcome.nonce.as_bytes(),
-            nonce.as_bytes(),
-        );
-        let answer = json!({"pool": welcome.pool, "host": welcome.host, "code": code,
-            "unencrypted": welcome.unencrypted});
-        self.inner().joining = Some(Joining {
+        if ![&welcome.pool, &welcome.host]
+            .iter()
+            .all(|t| join::printable(t))
+        {
+            return Err(PoolError::usage(
+                "the pool's name or its host's has characters mrun does not show",
+            ));
+        }
+        // From here on only with the Mac that sent this nonce: its certificate is in the code.
+        let client =
+            tls::client(&identity, Some(certificate.clone())).map_err(PoolError::internal)?;
+        let revealed = client
+            .post(format!("https://{address}/pool/v1/reveal"))
+            .json(&json!({"nonce": nonce}))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(unreachable)?;
+        if !revealed.status().is_success() {
+            return Err(refusal(revealed).await);
+        }
+        Ok(Joining {
+            code: join::code(&certificate, &identity.certificate, &welcome.nonce, &nonce),
             welcome,
             address: address.to_string(),
             certificate,
             client,
-            code,
-        });
-        Ok(answer)
+        })
     }
 
     /// The member's answer to its join: `yes` waits until the host decided. With `code`, the
-    /// answer counts only when it is the code this Mac shows (the person read the host's).
+    /// answer counts only when it is the code this Mac shows (the person read the host's); a
+    /// wrong one ends the join.
     pub async fn confirm(&self, yes: bool, code: Option<&str>) -> Result<Value> {
         let Some(joining) = self.inner().joining.take() else {
             return Err(PoolError::usage(
                 "no join is waiting for an answer (mrun pool join)",
             ));
         };
-        if let Some(code) = code
-            && code.replace(' ', "") != joining.code
-        {
-            let mut inner = self.inner();
-            if inner.joined.is_none() && inner.hosting.is_none() {
-                Self::close(&mut inner);
-            }
-            return Err(PoolError::usage(
-                "the codes differ: this is not the Mac you meant to join, or someone is in between",
-            ));
-        }
-        let close = |pool: &Self| {
-            let mut inner = pool.inner();
-            if inner.joined.is_none() && inner.hosting.is_none() {
-                Self::close(&mut inner);
-            }
-        };
-        if !yes {
-            close(self);
-            let _ = joining
-                .client
-                .post(format!("https://{}/pool/v1/confirm", joining.address))
-                .json(&json!({"yes": false}))
-                .send()
-                .await;
-            return Ok(json!({"joined": false, "reason": "declined"}));
-        }
-        let response = joining
+        let answered = self.answer(joining, yes, code).await;
+        self.close_unused();
+        answered
+    }
+
+    async fn answer(&self, joining: Joining, yes: bool, code: Option<&str>) -> Result<Value> {
+        let same = code.is_none_or(|code| code.replace(' ', "") == joining.code);
+        let confirm = joining
             .client
             .post(format!("https://{}/pool/v1/confirm", joining.address))
-            .json(&json!({"yes": true}))
+            .json(&json!({"yes": yes && same}));
+        if !(yes && same) {
+            let _ = confirm.timeout(Duration::from_secs(3)).send().await;
+            if !same {
+                return Err(PoolError::usage(
+                    "the codes differ: this is not the Mac you meant to join, or someone is in between",
+                ));
+            }
+            return Ok(json!({"joined": false, "reason": "declined"}));
+        }
+        let response = confirm
             .timeout(join::JOIN_WINDOW + Duration::from_secs(5))
             .send()
             .await
             .map_err(|e| PoolError::new(StatusCode::BAD_GATEWAY, "E060", e.to_string()))?;
         if !response.status().is_success() {
-            close(self);
             return Err(refusal(response).await);
         }
-        let answer: Value = response
-            .json()
-            .await
-            .map_err(|e| PoolError::internal(e.to_string()))?;
-        let secret = answer["secret"]
-            .as_str()
-            .and_then(crate::remote::from_hex)
-            .and_then(|b| <[u8; 32]>::try_from(b).ok())
-            .ok_or_else(|| PoolError::internal("the host sent no membership secret"))?;
         let host = Membership {
-            mac_id: joining.welcome.host_id.clone(),
+            mac_id: identity::mac_id(&joining.certificate),
             name: joining.welcome.host.clone(),
             chip: String::new(),
             memory_bytes: 0,
@@ -699,13 +784,8 @@ impl Pool {
             joined_at: crate::api::record::rfc3339_now(),
             address: Some(joining.address.clone()),
         };
-        if identity::mac_id(&joining.certificate) != host.mac_id {
-            return Err(PoolError::usage(
-                "the host's certificate does not match its id",
-            ));
-        }
         self.members
-            .add(host.clone(), &joining.certificate, &secret)
+            .add(host.clone(), &joining.certificate)
             .map_err(PoolError::internal)?;
         self.inner().joined = Some(Joined {
             unencrypted: joining.welcome.unencrypted,
@@ -728,13 +808,28 @@ impl Pool {
         Ok(json!({"admitted": yes, "mac_id": mac_id}))
     }
 
-    /// A pinned client towards `mac_id`.
+    /// A client towards `mac_id`, pinned to its certificate; one for all requests to it.
     fn client_for(&self, mac_id: &str) -> Result<reqwest::Client> {
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(client) = clients.get(mac_id) {
+            return Ok(client.clone());
+        }
         let pin = self
             .members
             .pin(mac_id)
             .ok_or_else(|| PoolError::usage("this Mac is not paired with that Mac"))?;
-        tls::client(&self.identity()?, Some(pin)).map_err(PoolError::internal)
+        let client = tls::client(&self.identity()?, Some(pin)).map_err(PoolError::internal)?;
+        clients.insert(mac_id.to_string(), client.clone());
+        Ok(client)
+    }
+
+    /// Forgets the membership with `mac_id`; `false` when there was none.
+    fn forget(&self, mac_id: &str) -> Result<bool> {
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(mac_id);
+        self.members.remove(mac_id).map_err(PoolError::internal)
     }
 
     /// Leaves: a member leaves its pool and forgets it; the host ends its pool for everyone
@@ -754,9 +849,7 @@ impl Pool {
                     .send()
                     .await;
             }
-            self.members
-                .remove(&joined.host.mac_id)
-                .map_err(PoolError::internal)?;
+            self.forget(&joined.host.mac_id)?;
             self.restore_own_model();
             return Ok(json!({"left": joined.pool}));
         }
@@ -801,7 +894,7 @@ impl Pool {
                 .send()
                 .await;
         }
-        let known = self.members.remove(mac_id).map_err(PoolError::internal)?;
+        let known = self.forget(mac_id)?;
         if member.is_none() && !known {
             return Err(PoolError::usage("no member with that id"));
         }
@@ -858,55 +951,35 @@ impl Pool {
     /// Rejoins the pool this Mac was in (after a loss, or its host's restart): the membership
     /// is the credential, no new code.
     pub async fn rejoin(self: &Arc<Self>) -> Result<Value> {
-        {
-            let inner = self.inner();
-            if inner.hosting.is_some() || inner.joined.is_some() {
-                return Err(PoolError::usage("this Mac is in a pool already"));
-            }
-        }
+        self.refuse_second()?;
         let host = self.last_host().ok_or_else(|| {
             PoolError::usage("this Mac was in no pool to rejoin (mrun pool join <pool>)")
         })?;
         let address = host.address.clone().unwrap_or_default();
         let client = self.client_for(&host.mac_id)?;
         let port = self.listen().await?.port();
-        let hello = Hello {
-            name: self.config.name.clone(),
-            chip: self.config.chip.clone(),
-            memory_bytes: self.config.memory_bytes,
-            power: crate::runtime::power::power_source().into(),
-            protocol: discovery::PROTOCOL,
-            nonce: String::new(),
-            port,
-        };
         let answer = client
             .post(format!("https://{address}/pool/v1/rejoin"))
-            .json(&hello)
+            .json(&self.hello(port, String::new()))
             .timeout(Duration::from_secs(10))
             .send()
             .await;
-        let fail = |pool: &Self, error: PoolError| {
-            let mut inner = pool.inner();
-            if inner.joined.is_none() && inner.hosting.is_none() {
-                Self::close(&mut inner);
-            }
-            Err(error)
+        let answer = match answer {
+            Ok(r) if r.status().is_success() => Ok(r.json::<Value>().await.unwrap_or_default()),
+            Ok(r) => Err(refusal(r).await),
+            Err(e) => Err(PoolError::new(
+                StatusCode::BAD_GATEWAY,
+                "E060",
+                format!("{} does not answer: {}", host.name, crate::util::why(e)),
+            )),
         };
-        let response = match answer {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => return fail(self, refusal(r).await),
-            Err(e) => {
-                return fail(
-                    self,
-                    PoolError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "E060",
-                        format!("{} does not answer: {e}", host.name),
-                    ),
-                );
+        let welcome = match answer {
+            Ok(welcome) => welcome,
+            Err(error) => {
+                self.close_unused();
+                return Err(error);
             }
         };
-        let welcome: Value = response.json().await.unwrap_or_default();
         let pool = welcome["pool"].as_str().unwrap_or_default().to_string();
         self.inner().joined = Some(Joined {
             unencrypted: welcome["unencrypted"] == true,
@@ -918,34 +991,83 @@ impl Pool {
     }
 
     /// Serves the pool's model again on the Macs answering now, in the background (a Mac left,
-    /// was removed or was lost while the pool served).
+    /// was removed, was lost or came back while the pool served). While it is doing that, it
+    /// starts over after.
     fn serve_again(&self) {
         #[cfg(feature = "engine")]
-        if let Some(pool) = self.me() {
-            tokio::spawn(async move {
-                let _ = pool.replan().await;
-            });
+        {
+            if let Some(hosting) = self.inner().hosting.as_mut()
+                && hosting.replanning
+            {
+                hosting.again = true;
+                return;
+            }
+            if let Some(pool) = self.me() {
+                tokio::spawn(async move {
+                    let _ = pool.replan().await;
+                });
+            }
         }
     }
 
-    /// The pool port's routes.
+    /// The pool port's routes, by who may call them. TLS lets any Mac connect; each group checks
+    /// the peer's certificate and its role now before a body is read.
     fn router(self: Arc<Self>) -> axum::Router {
-        axum::Router::new()
+        // Anyone: the join's own code decides.
+        let joining = axum::Router::new()
             .route("/pool/v1/hello", post(hello))
+            .route("/pool/v1/reveal", post(reveal))
             .route("/pool/v1/confirm", post(confirm))
+            .layer(axum::extract::DefaultBodyLimit::max(16 << 10));
+        let paired = axum::Router::new()
             .route("/pool/v1/bye", post(bye))
-            .route("/pool/v1/rejoin", post(rejoin))
+            .route("/pool/v1/rejoin", post(rejoin));
+        // The host of the pool this Mac is in.
+        let from_host = axum::Router::new()
             .route("/pool/v1/ended", post(ended))
             .route("/pool/v1/heartbeat", get(heartbeat))
             .route("/pool/v1/echo", post(echo))
             .merge(Self::stage_routes())
-            .route("/v1/{*rest}", axum::routing::any(relay_in))
+            .layer(axum::extract::DefaultBodyLimit::max(8 << 20));
+        // The members of the pool this Mac hosts.
+        let from_member = axum::Router::new()
+            .route("/v1/chat/completions", post(relay_in))
+            .route("/v1/messages", post(relay_in))
+            .route("/v1/messages/count_tokens", post(relay_in))
+            .route("/v1/responses", post(relay_in))
+            .route("/v1/models", get(relay_in))
+            .route("/v1/models/{id}", get(relay_in))
             .route("/pool/v1/sessions", get(member_sessions))
             .route("/pool/v1/queue", get(member_queue))
-            .route("/pool/v1/excerpt/{id}", get(member_excerpt))
-            .layer(axum::extract::DefaultBodyLimit::max(8 << 20))
-            .layer(middleware::from_fn_with_state(self.clone(), members_only))
+            .route("/pool/v1/excerpt/{id}", get(member_excerpt));
+        joining
+            .merge(self.only(paired, Self::pinned))
+            .merge(self.only(from_host, Self::is_host))
+            .merge(self.only(from_member, Self::is_member))
             .with_state(self)
+    }
+
+    /// `routes`, for the Macs `allowed` accepts.
+    fn only(
+        self: &Arc<Self>,
+        routes: axum::Router<Arc<Self>>,
+        allowed: fn(&Self, &tls::Peer) -> bool,
+    ) -> axum::Router<Arc<Self>> {
+        let check = move |State(pool): State<Arc<Self>>,
+                          ConnectInfo(peer): ConnectInfo<tls::Peer>,
+                          request: Request,
+                          next: Next| async move {
+            if allowed(&pool, &peer) {
+                return next.run(request).await;
+            }
+            PoolError::new(
+                StatusCode::FORBIDDEN,
+                "E061",
+                "this Mac may not ask that of this pool",
+            )
+            .into_response()
+        };
+        routes.route_layer(middleware::from_fn_with_state(self.clone(), check))
     }
 
     #[cfg(feature = "engine")]
@@ -961,16 +1083,31 @@ impl Pool {
         axum::Router::new()
     }
 
-    /// Whether `peer` is a member this Mac pinned.
+    /// Whether `peer` is a Mac this one is paired with.
     fn pinned(&self, peer: &tls::Peer) -> bool {
         self.members
             .pin(&peer.mac_id)
             .is_some_and(|pin| pin == peer.certificate)
     }
 
-    /// The pool port address another Mac reaches this one at.
-    fn member_address(peer: &tls::Peer, port: u16) -> String {
-        SocketAddr::new(peer.addr.ip(), port).to_string()
+    /// Whether `peer` hosts the pool this Mac is in now.
+    fn is_host(&self, peer: &tls::Peer) -> bool {
+        let joined = self
+            .inner()
+            .joined
+            .as_ref()
+            .is_some_and(|j| j.host.mac_id == peer.mac_id);
+        joined && self.pinned(peer)
+    }
+
+    /// Whether `peer` is in the pool this Mac hosts now.
+    fn is_member(&self, peer: &tls::Peer) -> bool {
+        let member = self
+            .inner()
+            .hosting
+            .as_ref()
+            .is_some_and(|h| h.members.iter().any(|m| m.mac_id == peer.mac_id));
+        member && self.pinned(peer)
     }
 }
 
@@ -983,6 +1120,10 @@ fn short_name(name: &str) -> &str {
 
 async fn refusal(response: reqwest::Response) -> PoolError {
     let status = response.status();
+    // mrun before protocol 2 cannot read today's hello at all.
+    if status == StatusCode::UNPROCESSABLE_ENTITY {
+        return other_version("the pool's host");
+    }
     let body: Value = response.json().await.unwrap_or_default();
     PoolError::new(
         status,
@@ -998,104 +1139,118 @@ async fn refusal(response: reqwest::Response) -> PoolError {
     )
 }
 
-/// Every route but joining needs a pinned member, checked before any body is read.
-async fn members_only(
-    State(pool): State<Arc<Pool>>,
-    ConnectInfo(peer): ConnectInfo<tls::Peer>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let joining = matches!(request.uri().path(), "/pool/v1/hello" | "/pool/v1/confirm");
-    if !joining && !pool.pinned(&peer) {
-        return PoolError::new(StatusCode::FORBIDDEN, "E061", "this Mac is not a member")
-            .into_response();
-    }
-    next.run(request).await
+fn other_version(who: &str) -> PoolError {
+    PoolError::new(
+        StatusCode::CONFLICT,
+        "E063",
+        format!("{who} runs another mrun version; update mrun on both Macs"),
+    )
 }
 
-/// A Mac asks to join.
+/// The hello in `body`, when it is of this protocol (checked first: another one's hello may have
+/// other fields).
+fn read_hello(body: Value) -> Result<Hello> {
+    if body["protocol"] != discovery::PROTOCOL {
+        return Err(other_version("the joining Mac"));
+    }
+    serde_json::from_value(body)
+        .ok()
+        .filter(Hello::printable)
+        .ok_or_else(|| PoolError::usage("this is no request to join a pool"))
+}
+
+/// A Mac asks to join: it commits to its nonce and gets this Mac's.
 async fn hello(
     State(pool): State<Arc<Pool>>,
     ConnectInfo(peer): ConnectInfo<tls::Peer>,
-    Json(hello): Json<Hello>,
+    Json(body): Json<Value>,
 ) -> Result<Json<Welcome>> {
-    if hello.protocol != discovery::PROTOCOL {
-        return Err(PoolError::new(
-            StatusCode::CONFLICT,
-            "E063",
-            format!(
-                "{} runs another mrun version; update mrun on both Macs",
-                hello.name
-            ),
-        ));
-    }
-    let identity = pool.identity()?;
-    let nonce = join::nonce().map_err(|e| PoolError::internal(e.to_string()))?;
-    let code = join::code(
-        &identity.certificate,
-        &peer.certificate,
-        nonce.as_bytes(),
-        hello.nonce.as_bytes(),
-    );
+    let hello = read_hello(body)?;
     let mut inner = pool.inner();
     let hosting = inner
         .hosting
         .as_mut()
         .ok_or_else(|| PoolError::new(StatusCode::NOT_FOUND, "E061", "this Mac hosts no pool"))?;
-    hosting.waiting.retain(|w| w.mac_id != peer.mac_id);
-    hosting.waiting.push(Waiting {
-        mac_id: peer.mac_id.clone(),
-        certificate: peer.certificate.clone(),
-        hello,
-        code,
-        since: Instant::now(),
-        decision: tokio::sync::watch::channel(None).0,
-    });
+    let nonce = join::ask(&mut hosting.asked, &peer.certificate, hello, Instant::now())
+        .map_err(|e| PoolError::internal(e.to_string()))?
+        .ok_or_else(|| {
+            PoolError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "E061",
+                "too many Macs asked to join; try again in 2 minutes",
+            )
+        })?;
     Ok(Json(Welcome {
         pool: hosting.name.clone(),
         host: pool.config.name.clone(),
-        host_id: identity.mac_id(),
-        protocol: discovery::PROTOCOL,
         nonce,
         unencrypted: hosting.unencrypted,
     }))
 }
 
-/// The member's answer; with yes, waits for the host's and hands over the secret.
+/// The joining Mac reveals its nonce: the one it committed to, or there is no join. Now both
+/// show the code.
+async fn reveal(
+    State(pool): State<Arc<Pool>>,
+    ConnectInfo(peer): ConnectInfo<tls::Peer>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let identity = pool.identity()?;
+    let mut inner = pool.inner();
+    let hosting = inner
+        .hosting
+        .as_mut()
+        .ok_or_else(|| PoolError::new(StatusCode::NOT_FOUND, "E061", "this Mac hosts no pool"))?;
+    let (hello, code) = join::reveal(
+        &mut hosting.asked,
+        &identity.certificate,
+        &peer.certificate,
+        body["nonce"].as_str().unwrap_or_default(),
+        Instant::now(),
+    )
+    .ok_or_else(|| PoolError::usage("this is not the join this Mac began; ask to join again"))?;
+    hosting
+        .waiting
+        .retain(|w| w.certificate != peer.certificate);
+    hosting.waiting.push(Waiting {
+        mac_id: peer.mac_id,
+        certificate: peer.certificate,
+        hello,
+        code,
+        since: Instant::now(),
+        decision: tokio::sync::watch::channel(None).0,
+    });
+    Ok(Json(json!({"waiting": true})))
+}
+
+/// The member's answer; with yes, waits for the host's.
 async fn confirm(
     State(pool): State<Arc<Pool>>,
     ConnectInfo(peer): ConnectInfo<tls::Peer>,
     Json(answer): Json<Value>,
 ) -> Result<Json<Value>> {
-    let (decision, since) = {
+    // Its join, taken off the list.
+    let take = || {
         let mut inner = pool.inner();
-        let hosting = inner.hosting.as_mut().ok_or_else(|| {
-            PoolError::new(StatusCode::NOT_FOUND, "E061", "this Mac hosts no pool")
-        })?;
-        let at = hosting
-            .waiting
+        let waiting = &mut inner.hosting.as_mut()?.waiting;
+        let at = waiting
             .iter()
-            .position(|w| w.mac_id == peer.mac_id)
-            .ok_or_else(|| PoolError::usage("no join from this Mac is waiting"))?;
-        if answer["yes"] != true {
-            hosting.waiting.remove(at);
-            return Ok(Json(json!({"joined": false})));
-        }
-        let w = &hosting.waiting[at];
-        (w.decision.subscribe(), w.since)
+            .position(|w| w.certificate == peer.certificate)?;
+        Some(waiting.remove(at))
     };
+    if answer["yes"] != true {
+        take();
+        return Ok(Json(json!({"joined": false})));
+    }
+    let (decision, since) = pool
+        .inner()
+        .hosting
+        .as_ref()
+        .and_then(|h| h.waiting.iter().find(|w| w.certificate == peer.certificate))
+        .map(|w| (w.decision.subscribe(), w.since))
+        .ok_or_else(|| PoolError::usage("no join from this Mac is waiting"))?;
     let decided = join::decided(decision, since).await;
-    let waiting = {
-        let mut inner = pool.inner();
-        let hosting = inner.hosting.as_mut();
-        hosting.and_then(|h| {
-            let at = h.waiting.iter().position(|w| w.mac_id == peer.mac_id)?;
-            Some(h.waiting.remove(at))
-        })
-    };
-    let Some(waiting) = waiting else {
-        return Err(PoolError::usage("the pool ended"));
-    };
+    let waiting = take();
     if let Err(refused) = decided {
         let message = match refused {
             Refused::Declined => "the host declined the join",
@@ -1103,35 +1258,25 @@ async fn confirm(
         };
         return Err(PoolError::new(StatusCode::FORBIDDEN, "E061", message));
     }
-    let secret = identity::random_secret().map_err(|e| PoolError::internal(e.to_string()))?;
-    let address = Pool::member_address(&peer, waiting.hello.port);
+    let hello = waiting
+        .ok_or_else(|| PoolError::usage("the pool ended"))?
+        .hello;
     let membership = Membership {
         mac_id: peer.mac_id.clone(),
-        name: waiting.hello.name.clone(),
-        chip: waiting.hello.chip.clone(),
-        memory_bytes: waiting.hello.memory_bytes,
+        name: hello.name.clone(),
+        chip: hello.chip.clone(),
+        memory_bytes: hello.memory_bytes,
         role: Role::Host,
         joined_at: crate::api::record::rfc3339_now(),
         address: None,
     };
     pool.members
-        .add(membership, &peer.certificate, &secret)
+        .add(membership, &peer.certificate)
         .map_err(PoolError::internal)?;
     if let Some(hosting) = pool.inner().hosting.as_mut() {
-        hosting.members.retain(|m| m.mac_id != peer.mac_id);
-        hosting.members.push(Member {
-            mac_id: peer.mac_id.clone(),
-            name: waiting.hello.name,
-            chip: waiting.hello.chip,
-            memory_bytes: waiting.hello.memory_bytes,
-            power: waiting.hello.power,
-            address,
-            state: "joined".into(),
-            missed: 0,
-        });
+        hosting.include(&peer, hello);
     }
-    let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Json(json!({"joined": true, "secret": hex})))
+    Ok(Json(json!({"joined": true})))
 }
 
 /// The other Mac leaves (a member) or removes this one (the host): forget the membership.
@@ -1156,9 +1301,7 @@ async fn bye(
         }
         (left, removed)
     };
-    pool.members
-        .remove(&peer.mac_id)
-        .map_err(PoolError::internal)?;
+    pool.forget(&peer.mac_id)?;
     if left {
         pool.serve_again();
     }
@@ -1195,18 +1338,9 @@ async fn ended(
 async fn rejoin(
     State(pool): State<Arc<Pool>>,
     ConnectInfo(peer): ConnectInfo<tls::Peer>,
-    Json(hello): Json<Hello>,
+    Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
-    if hello.protocol != discovery::PROTOCOL {
-        return Err(PoolError::new(
-            StatusCode::CONFLICT,
-            "E063",
-            format!(
-                "{} runs another mrun version; update mrun on both Macs",
-                hello.name
-            ),
-        ));
-    }
+    let hello = read_hello(body)?;
     if pool
         .members
         .get(&peer.mac_id)
@@ -1218,34 +1352,21 @@ async fn rejoin(
             "this Mac is not a member of the pool",
         ));
     }
-    let address = Pool::member_address(&peer, hello.port);
-    let (name, waited, unencrypted) = {
+    let (answer, awaited) = {
         let mut inner = pool.inner();
         let hosting = inner.hosting.as_mut().ok_or_else(|| {
             PoolError::new(StatusCode::NOT_FOUND, "E061", "this Mac hosts no pool now")
         })?;
-        hosting.members.retain(|m| m.mac_id != peer.mac_id);
-        hosting.members.push(Member {
-            mac_id: peer.mac_id.clone(),
-            name: hello.name,
-            chip: hello.chip,
-            memory_bytes: hello.memory_bytes,
-            power: hello.power,
-            address,
-            state: "joined".into(),
-            missed: 0,
-        });
-        let waited = hosting.waiting_for.as_deref() == Some(peer.mac_id.as_str());
-        (hosting.name.clone(), waited, hosting.unencrypted)
+        hosting.include(&peer, hello);
+        (
+            json!({"pool": hosting.name, "unencrypted": hosting.unencrypted}),
+            hosting.awaits(&peer.mac_id),
+        )
     };
-    if waited {
+    if awaited {
         pool.serve_again();
     }
-    let identity = pool.identity()?;
-    Ok(Json(
-        json!({"pool": name, "host": pool.config.name, "host_id": identity.mac_id(),
-        "unencrypted": unencrypted}),
-    ))
+    Ok(Json(answer))
 }
 
 /// A member's heartbeat: its stage and power.
@@ -1258,88 +1379,98 @@ async fn heartbeat(State(pool): State<Arc<Pool>>) -> Json<Value> {
     Json(json!({"ok": true, "stage": stage, "power": crate::runtime::power::power_source()}))
 }
 
-/// Heartbeats missed in a row before a member counts as lost (026 FR-009: within 5 s).
+/// Heartbeats missed in a row before a member counts as lost (within 5 s; three
+/// beats and a wait take at most 4).
 const MISSES: u32 = 3;
 const BEAT: Duration = Duration::from_secs(1);
+const BEAT_WAIT: Duration = Duration::from_millis(900);
 
-/// The host's watch over its members while it hosts: a heartbeat each second; a member that
-/// misses [`MISSES`] is lost, the ring closes (requests on it fail at once) and the pool is
-/// degraded until it returns.
+/// The host's watch over its members while it hosts: a heartbeat each second to all at once; a
+/// member that misses [`MISSES`] is lost, the ring closes (requests on it fail at once) and the
+/// pool is degraded until it returns.
 async fn health(pool: Arc<Pool>) {
+    let mut beats = tokio::time::interval(BEAT);
     loop {
-        tokio::time::sleep(BEAT).await;
-        let members = {
-            let inner = pool.inner();
-            let Some(h) = inner.hosting.as_ref() else {
-                return;
-            };
-            h.members.clone()
-        };
-        for member in members {
-            let beat = match pool.client_for(&member.mac_id) {
-                Ok(client) => client
-                    .get(format!("https://{}/pool/v1/heartbeat", member.address))
-                    .timeout(Duration::from_millis(900))
-                    .send()
-                    .await
-                    .ok()
-                    .filter(|r| r.status().is_success()),
-                Err(_) => None,
-            };
-            let beat = match beat {
-                Some(r) => r.json::<Value>().await.ok(),
-                None => None,
-            };
-            let mut lost = None;
-            let mut back = false;
-            if let Some(h) = pool.inner().hosting.as_mut()
-                && let Some(m) = h.members.iter_mut().find(|m| m.mac_id == member.mac_id)
-            {
-                match &beat {
-                    Some(b) => {
-                        m.missed = 0;
-                        back = m.state == "lost"
-                            && h.waiting_for.as_deref() == Some(m.mac_id.as_str());
-                        if let Some(state) = b["stage"]["state"].as_str() {
-                            m.state = if state == "idle" {
-                                "joined".into()
-                            } else {
-                                state.into()
-                            };
-                        }
-                        if let Some(power) = b["power"].as_str() {
-                            m.power = power.into();
-                        }
-                        // Nothing served: a Mac back is all the pool waited for.
-                        if h.model.is_none() && h.members.iter().all(|m| m.state != "lost") {
-                            h.degraded = None;
-                        }
-                    }
-                    None => {
-                        m.missed += 1;
-                        if m.missed == MISSES {
-                            m.state = "lost".into();
-                            h.degraded = Some(format!("{} stopped answering", m.name));
-                            lost = Some(m.name.clone());
-                        }
-                    }
-                }
-            }
-            if let Some(name) = &lost {
-                #[cfg(feature = "engine")]
-                pool.close_ring(&format!("{name} stopped answering"));
-                #[cfg(not(feature = "engine"))]
-                let _ = name;
-                // The rest may still hold the model: serve it on them, else wait.
-                if pool.serves_pool() {
-                    pool.serve_again();
-                }
-            }
-            if back {
-                pool.serve_again();
-            }
+        beats.tick().await;
+        let members = pool
+            .inner()
+            .hosting
+            .as_ref()
+            .map(|h| h.members.clone())
+            .unwrap_or_default();
+        let answers =
+            futures_util::future::join_all(members.iter().map(|member| beat(&pool, member))).await;
+        for (member, answer) in members.iter().zip(answers) {
+            pool.heard(&member.mac_id, answer.as_ref());
         }
     }
+}
+
+/// One heartbeat of `member`: its answer in time.
+async fn beat(pool: &Pool, member: &Member) -> Option<Value> {
+    let client = pool.client_for(&member.mac_id).ok()?;
+    let answer = client
+        .get(format!("https://{}/pool/v1/heartbeat", member.address))
+        .timeout(BEAT_WAIT)
+        .send()
+        .await
+        .ok()?;
+    answer.error_for_status().ok()?.json().await.ok()
+}
+
+impl Pool {
+    /// Records a member's answer to a heartbeat, or a missed one.
+    fn heard(&self, mac_id: &str, beat: Option<&Value>) {
+        let mut lost = None;
+        let mut back = false;
+        if let Some(h) = self.inner().hosting.as_mut()
+            && let Some(at) = h.members.iter().position(|m| m.mac_id == mac_id)
+        {
+            let awaited = h.awaits(mac_id);
+            let m = &mut h.members[at];
+            if let Some(b) = beat {
+                m.missed = 0;
+                back = m.state == "lost" && awaited;
+                if let Some(state) = b["stage"]["state"].as_str() {
+                    m.state = if state == "idle" { "joined" } else { state }.into();
+                }
+                if let Some(power) = b["power"].as_str() {
+                    m.power = power.into();
+                }
+                // Nothing served: a Mac back is all the pool waited for.
+                if h.model.is_none() && h.members.iter().all(|m| m.state != "lost") {
+                    h.degraded = None;
+                }
+            } else {
+                m.missed += 1;
+                if m.missed == MISSES {
+                    m.state = "lost".into();
+                    let reason = format!("{} stopped answering", m.name);
+                    h.degraded = Some(reason.clone());
+                    lost = Some(reason);
+                }
+            }
+        }
+        if let Some(reason) = &lost {
+            #[cfg(feature = "engine")]
+            self.close_ring(reason);
+            #[cfg(not(feature = "engine"))]
+            let _ = reason;
+        }
+        // The rest may still hold the model: serve it on them, else wait.
+        if back || (lost.is_some() && self.serves_pool()) {
+            self.serve_again();
+        }
+    }
+}
+
+/// The address of `uri` (a path this port routes) on this Mac's own server. `None` when URL
+/// rules read another path in it: they resolve `..`, `%2e%2e` and `\`, which routing does not,
+/// and the rest of that server is for this Mac alone.
+fn own_url(port: u16, uri: &axum::http::Uri) -> Option<String> {
+    let url = format!("http://127.0.0.1:{port}{}", uri.path_and_query()?);
+    let parsed = reqwest::Url::parse(&url).ok()?;
+    (parsed.path() == uri.path()).then(|| parsed.into())
 }
 
 /// A member's API call: to this Mac's own server, naming the member.
@@ -1352,21 +1483,16 @@ async fn relay_in(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let (parts, body) = request.into_parts();
-    let path = parts
-        .uri
-        .path_and_query()
-        .map_or(parts.uri.path(), |p| p.as_str());
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap_or_default();
+    let Some(url) = own_url(port, &parts.uri) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     relay::forward(
-        &client,
+        &pool.local,
         parts.method,
-        format!("http://127.0.0.1:{port}{path}"),
+        url,
         &parts.headers,
         Some((MEMBER_HEADER, &peer.mac_id)),
-        axum::body::Body::new(body),
+        body,
     )
     .await
 }
@@ -1427,12 +1553,9 @@ async fn member_excerpt(
     let Some((port, _)) = pool.server() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap_or_default();
     let url = format!("http://127.0.0.1:{port}/mrun/requests/{id}/excerpt");
-    match client
+    match pool
+        .local
         .get(url)
         .header(MEMBER_HEADER, &peer.mac_id)
         .send()
@@ -1473,6 +1596,137 @@ mod tests {
         assert!(pool.summary().is_null());
         assert!(pool.identity.lock().unwrap().is_none());
         assert!(!vault.exists());
+    }
+
+    /// Routing sees one segment after `/v1/models/`; a URL parser may see its way out of it.
+    #[test]
+    fn a_relayed_path_is_the_one_that_was_routed() {
+        let own = |path: &str| own_url(8484, &path.parse().unwrap());
+        for path in [
+            "/v1/messages?beta=true",
+            "/v1/models/org%2Fname",
+            "/v1/models/a..b",
+        ] {
+            assert_eq!(own(path), Some(format!("http://127.0.0.1:8484{path}")));
+        }
+        for path in [
+            "/v1/../mrun/pool/remove",
+            "/v1/%2e%2e/mrun/pool/remove",
+            "/v1/.%2E/mrun/pool/remove",
+            "/v1/models/..",
+            "/v1/models/%2e%2E",
+            "/v1/models/..\\..\\mrun\\sessions",
+        ] {
+            assert_eq!(own(path), None, "{path}");
+        }
+    }
+
+    fn pool(home: &std::path::Path, name: &str) -> Arc<Pool> {
+        Pool::new(PoolConfig {
+            home: home.join(name),
+            vault: Vault::dir(home.join(name).join("keychain")),
+            port: 0,
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            announce: false,
+            name: name.into(),
+            chip: "test".into(),
+            memory_bytes: 0,
+        })
+    }
+
+    /// Asleep Macs accept nothing and refuse nothing: each heartbeat waits its whole time.
+    #[tokio::test]
+    async fn several_silent_members_are_all_lost_within_five_seconds() {
+        let home = tempfile::tempdir().unwrap();
+        let ben = pool(home.path(), "Ben's Mac");
+        ben.start(None, false).await.unwrap();
+        let mut silent = Vec::new();
+        for i in 0..4 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let certificate = pool(home.path(), &i.to_string())
+                .identity()
+                .unwrap()
+                .certificate;
+            let peer = tls::Peer {
+                mac_id: identity::mac_id(&certificate),
+                certificate,
+                addr: listener.local_addr().unwrap(),
+            };
+            let member = pool(home.path(), &i.to_string());
+            let membership = Membership {
+                mac_id: peer.mac_id.clone(),
+                name: i.to_string(),
+                chip: String::new(),
+                memory_bytes: 0,
+                role: Role::Host,
+                joined_at: String::new(),
+                address: None,
+            };
+            ben.members.add(membership, &peer.certificate).unwrap();
+            let hello = member.hello(peer.addr.port(), String::new());
+            ben.inner().hosting.as_mut().unwrap().include(&peer, hello);
+            silent.push(listener);
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(ben.live_members().len(), 0, "{}", ben.summary());
+        ben.leave().await.unwrap();
+    }
+
+    /// What changes while the pool loads its model is not dropped: it starts over after.
+    #[cfg(feature = "engine")]
+    #[tokio::test]
+    async fn a_mac_lost_or_back_during_a_load_makes_the_pool_serve_again() {
+        let home = tempfile::tempdir().unwrap();
+        let (ben, anna) = (pool(home.path(), "Ben"), pool(home.path(), "Anna"));
+        ben.start(None, false).await.unwrap();
+        let certificate = anna.identity().unwrap().certificate;
+        let peer = tls::Peer {
+            mac_id: identity::mac_id(&certificate),
+            certificate,
+            addr: "127.0.0.1:1".parse().unwrap(),
+        };
+        let change = |f: &dyn Fn(&mut Hosting)| f(ben.inner().hosting.as_mut().unwrap());
+        change(&|h| {
+            h._health.abort_all();
+            h.include(&peer, anna.hello(1, String::new()));
+            (h.model, h.replanning) = (Some("m".into()), true);
+        });
+        let again = || std::mem::take(&mut ben.inner().hosting.as_mut().unwrap().again);
+        for _ in 0..MISSES {
+            assert!(!again());
+            ben.heard(&peer.mac_id, None);
+        }
+        assert!(again(), "lost during the load");
+        // Back before the pool even waits for it.
+        ben.heard(&peer.mac_id, Some(&json!({"stage": {"state": "idle"}})));
+        assert!(again(), "back during the load");
+        ben.heard(&peer.mac_id, Some(&json!({"stage": {"state": "idle"}})));
+        assert!(!again(), "nothing changed");
+        ben.leave().await.unwrap();
+    }
+
+    /// A Mac without a model of its own says so again after lending its memory, instead of
+    /// loading for ever.
+    #[cfg(feature = "engine")]
+    #[test]
+    fn a_mac_without_a_model_says_so_again_after_the_pool() {
+        use crate::cli::serve::{Readiness, ServeArgs};
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+        let home = tempfile::tempdir().unwrap();
+        let anna = pool(home.path(), "Anna");
+        let none = crate::errors::CliError::new(crate::errors::Code::Internal, "no model");
+        let ready = Arc::new(tokio::sync::watch::channel(Readiness::Failed(none)).0);
+        let args = Arc::new(Wrap::parse_from(["mrun"]).serve);
+        anna.attach_server(1, Arc::default(), ready.clone(), args);
+        anna.drop_own_model();
+        assert!(matches!(*ready.borrow(), Readiness::Loading));
+        anna.restore_own_model();
+        assert!(matches!(&*ready.borrow(), Readiness::Failed(e) if e.message == "no model"));
     }
 
     #[test]

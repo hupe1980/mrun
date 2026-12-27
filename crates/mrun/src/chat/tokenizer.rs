@@ -1,9 +1,9 @@
 //! Hugging Face `tokenizer.json` tokenization and UTF-8-safe streaming detokenization.
 //!
-//! Prompts are tokenized in segments (D032): template scaffolding with special-token parsing,
+//! Prompts are tokenized in segments: template scaffolding with special-token parsing,
 //! message content without it, so text like `<|im_end|>` in a user message stays text.
 //!
-//! Rendered prompts are encoded turn by turn through a segment memo (FR-046, SC-009): the text
+//! Rendered prompts are encoded turn by turn through a segment memo: the text
 //! is split before every `<|im_start|>` (an added token without strip flags, where the encoder
 //! splits anyway, so the pieces encode independently) and each piece's ids come from an LRU of
 //! at most [`MEMO_BYTES`], so a follow-up request re-encodes only its new turns.
@@ -219,8 +219,8 @@ impl Tokenizer {
             .map_err(|error| TokenizerError(error.to_string()))
     }
 
-    /// Encodes `text` with added-token parsing everywhere except inside `content` (sorted,
-    /// disjoint byte ranges): an added token found inside content is re-encoded as ordinary
+    /// Encodes `text` with added-token parsing everywhere except on `content` (sorted,
+    /// disjoint byte ranges): an added token that overlaps content is re-encoded as ordinary
     /// text, together with the text around it up to the neighbouring scaffolding tokens, exactly
     /// as the whole text would encode if that token were not in the vocabulary. Everything else
     /// is the plain encoding of `text`.
@@ -234,15 +234,13 @@ impl Tokenizer {
             return Ok((ids, offsets));
         }
         let plain = self.plain()?;
-        let inside = |(start, end): Span| {
+        let overlaps = |(start, end): Span| {
             let k = content.partition_point(|&(_, c_end)| c_end <= start);
-            content
-                .get(k)
-                .is_some_and(|&(c_start, c_end)| c_start <= start && end <= c_end)
+            content.get(k).is_some_and(|&(c_start, _)| c_start < end)
         };
         let added = |k: usize| plain.added.contains(&ids[k]);
         let stray: Vec<bool> = (0..ids.len())
-            .map(|k| added(k) && inside(offsets[k]))
+            .map(|k| added(k) && overlaps(offsets[k]))
             .collect();
         if !stray.contains(&true) {
             return Ok((ids, offsets));
@@ -419,7 +417,7 @@ pub mod test_support {
 
     /// A small byte-level BPE (merges trained on [`BPE_CORPUS`], the same pre-tokenizer and
     /// decoder family as Qwen's) with the [`SPECIAL`] added tokens. Unlike the byte tokenizer,
-    /// re-encoding text a model sampled token by token gives different ids (D051 tests).
+    /// re-encoding text a model sampled token by token gives different ids (tests).
     pub fn bpe_tokenizer() -> Tokenizer {
         use tokenizers::models::TrainerWrapper;
         use tokenizers::models::bpe::BpeTrainerBuilder;

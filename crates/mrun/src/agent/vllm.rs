@@ -1,11 +1,12 @@
-//! Supervising vLLM inside the pod (013 FR-007): its command line (loopback only, a random
+//! Supervising vLLM inside the pod: its command line (loopback only, a random
 //! `--api-key`, prefix caching, the model's tool and reasoning parsers), its output (echoed to
 //! the agent's log and written in full to the log file, the last lines kept for `failed`), and
 //! its exit. vLLM's request logging (`--enable-log-requests`, `--enable-log-outputs`) stays off,
 //! so prompts and outputs never reach a log.
 
 use super::logfile::LogFile;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -97,7 +98,20 @@ impl VllmSpec {
 /// The last lines of a child's output, plus the last exception lines seen (the root cause of a
 /// failed start usually comes first and is followed by a long traceback).
 #[derive(Clone, Debug, Default)]
-pub struct LogRing(Arc<Mutex<(VecDeque<String>, Vec<String>)>>);
+pub struct LogRing(Arc<Mutex<Lines>>);
+
+#[derive(Debug, Default)]
+struct Lines {
+    last: VecDeque<String>,
+    errors: Vec<String>,
+    /// Hashes of the contents seen, and how many new ones there were: a loader that hangs repeats
+    /// its warnings, one that works says something else.
+    seen: HashSet<u64>,
+    news: u64,
+}
+
+/// Contents remembered before starting over (a load logs far fewer).
+const SEEN: usize = 4096;
 
 /// A line's content without vLLM's log prefix (`(EngineCore pid=N) ERROR 10-19 09:02:22
 /// [core.py:1510] `), so traceback frames inside log records look like plain traceback frames.
@@ -145,7 +159,20 @@ pub fn is_error_line(line: &str) -> bool {
 impl LogRing {
     pub fn push(&self, line: String) {
         let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (lines, errors) = &mut *guard;
+        let Lines {
+            last: lines,
+            errors,
+            seen,
+            news,
+        } = &mut *guard;
+        let mut hasher = DefaultHasher::new();
+        content(&line).hash(&mut hasher);
+        if seen.len() >= SEEN {
+            seen.clear();
+        }
+        if seen.insert(hasher.finish()) {
+            *news += 1;
+        }
         if is_error_line(&line) {
             if errors.len() == ERROR_LINES {
                 errors.remove(0);
@@ -158,10 +185,15 @@ impl LogRing {
         lines.push_back(line);
     }
 
+    /// How many lines said something new.
+    pub fn news(&self) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).news
+    }
+
     /// The last exception lines that have scrolled out of the tail, then the tail.
     pub fn tail(&self) -> Vec<String> {
         let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (lines, errors) = &*guard;
+        let (lines, errors) = (&guard.last, &guard.errors);
         let mut out: Vec<String> = errors
             .iter()
             .filter(|e| !lines.contains(e))
@@ -392,6 +424,21 @@ mod tests {
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         std::fs::write(dir.path().join("sub/b"), [0u8; 50]).unwrap();
         assert_eq!(dir_size(dir.path()), 150);
+    }
+
+    #[test]
+    fn only_a_line_that_says_something_new_is_news() {
+        let log = LogRing::default();
+        let warning = "No available shared memory broadcast block found in 60 seconds";
+        for minute in 10..20 {
+            log.push(format!(
+                "(EngineCore pid=7) INFO 10-19 09:{minute}:22 [shm_broadcast.py:681] {warning}"
+            ));
+        }
+        assert_eq!(log.news(), 1);
+        log.push("Loading safetensors checkpoint shards: 10%".into());
+        log.push("Loading safetensors checkpoint shards: 20%".into());
+        assert_eq!(log.news(), 3);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Truncation canary (D038).
+//! Truncation canary.
 //!
 //! A server that silently truncates a long prompt (a context window smaller than asked for,
 //! context shift, dropped messages) answers faster, so a truncated turn must never count. The

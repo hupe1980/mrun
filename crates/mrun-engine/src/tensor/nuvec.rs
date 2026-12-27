@@ -1,4 +1,4 @@
-//! The tensor surface of [`super`] on nuvec, the pure-Rust MLX port (D065), implemented on
+//! The tensor surface of [`super`] on nuvec, the pure-Rust MLX port, implemented on
 //! `nuvec::Array`.
 //!
 //! nuvec operations return arrays, not results: a failed operation gives a failed array that
@@ -8,12 +8,14 @@
 //! keeps them on its worker thread, whose default stream follows [`use_device`].
 
 use std::cell::RefCell;
-use std::ffi::CStr;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use ::nuvec as nv;
 use nv::{DType, ops};
+
+use crate::budget::{DeviceMemory, MemorySource};
+use crate::engine::{CudaGpu, NoCuda};
 
 /// A nuvec failure: nuvec's message.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -66,7 +68,13 @@ pub fn metal_available() -> bool {
     *AVAILABLE.get_or_init(nv::metal::is_available)
 }
 
-/// Requested decoder backend. Auto uses Metal when available and CPU otherwise.
+/// Whether this machine has a GPU nuvec can use: Metal, or CUDA on Linux (asked once).
+pub fn gpu_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| nv::default_device() != nv::Device::cpu())
+}
+
+/// Requested decoder backend. Auto uses the GPU when there is one and the CPU otherwise.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Backend {
     #[default]
@@ -77,6 +85,13 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// This machine's GPU backend.
+    pub const GPU: Self = if cfg!(target_os = "macos") {
+        Self::Metal
+    } else {
+        Self::Cuda
+    };
+
     /// Scope initialization so any load failure restores the worker's previous stream.
     pub(crate) fn load_worker<T, E: From<Error>>(
         self,
@@ -94,7 +109,7 @@ impl Backend {
             Self::Auto => nv::default_device(),
             Self::Cpu => resolve("cpu").map_err(Error::from)?,
             Self::Metal => resolve("metal").map_err(Error::from)?,
-            Self::Cuda => return Err(Error("CUDA decoder unavailable: device memory admission and decoder operations are not qualified".into()).into()),
+            Self::Cuda => resolve("cuda").map_err(Error::from)?,
         };
         let worker = nv::with_stream(target, load)?;
         nv::set_default_stream(nv::Stream::default_for(target));
@@ -105,6 +120,11 @@ impl Backend {
 /// Whether the active stream runs on a GPU.
 pub fn on_gpu() -> bool {
     nv::default_stream().device != nv::Device::cpu()
+}
+
+/// Whether the active stream runs on an NVIDIA GPU.
+pub fn on_cuda() -> bool {
+    on_gpu() && !metal_available()
 }
 
 /// Element types used by mrun.
@@ -243,10 +263,6 @@ impl Array {
         Self(nv::Array::from(value))
     }
 
-    pub fn scalar_i32(value: i32) -> Self {
-        Self(nv::Array::from(value))
-    }
-
     pub fn shape(&self) -> Vec<i32> {
         self.0.shape().to_vec()
     }
@@ -339,10 +355,6 @@ pub fn astype(a: &Array, dtype: Dtype) -> Result<Array> {
     ok(a.0.astype(dtype.raw()?))
 }
 
-pub fn contiguous(a: &Array) -> Result<Array> {
-    ok(a.0.contiguous())
-}
-
 fn check_bounds(start: &[i32], stop: &[i32]) -> Result<()> {
     if start.len() == stop.len() {
         Ok(())
@@ -407,7 +419,7 @@ pub fn zeros(shape: &[i32], dtype: Dtype) -> Result<Array> {
     ok(ops::zeros(shape, dtype.raw()?))
 }
 
-/// The ring between the engines of a Mac pool (026): this process is one rank and talks to its
+/// The ring between the engines of a Mac pool: this process is one rank and talks to its
 /// neighbours only, over nuvec's TCP ring with a pre-shared key (authenticated always, encrypted
 /// unless the pool's host chose otherwise).
 #[derive(Clone)]
@@ -829,7 +841,6 @@ pub fn categorical(logits: &Array, axis: i32, key: &Array) -> Result<Array> {
 pub mod fast {
     use super::*;
 
-    /// RMS normalization over the last axis, scaled by `weight` when given.
     /// Layer normalisation over the last axis (MLX `fast.layer_norm`).
     pub fn layer_norm(
         x: &Array,
@@ -845,21 +856,9 @@ pub mod fast {
         ))
     }
 
+    /// RMS normalization over the last axis, scaled by `weight` when given.
     pub fn rms_norm(x: &Array, weight: Option<&Array>, eps: f32) -> Result<Array> {
         ok(nv::fast::rms_norm(&x.0, weight.map(|w| &w.0), eps))
-    }
-
-    /// `x + residual` and its RMS norm in one kernel (nuvec-lm's residual fusion): returns the
-    /// sum (the residual stream) and the normalised sum, bit for bit equal to [`super::add`] then
-    /// [`rms_norm`] (nuvec asserts this with zero tolerance in F32, F16 and BF16).
-    pub fn add_rms_norm(
-        x: &Array,
-        residual: &Array,
-        weight: Option<&Array>,
-        eps: f32,
-    ) -> Result<(Array, Array)> {
-        let (h, y) = nv::fast::add_rms_norm(&x.0, &residual.0, weight.map(|w| &w.0), eps);
-        Ok((ok(h)?, ok(y)?))
     }
 
     /// mlx-lm's gated delta rule (`gated_delta_update` without mask): `q, k [B, T, Hk, Dk]`,
@@ -999,9 +998,9 @@ pub mod fast {
     }
 }
 
-/// Memory counters and limits (bytes) of nuvec's GPU allocator; zero and no-ops without Metal.
+/// Memory counters and limits (bytes) of nuvec's GPU allocator; zero and no-ops without a GPU.
 ///
-/// nuvec maps checkpoint weights instead of copying them; `active` and `peak` count those
+/// On Metal nuvec maps checkpoint weights instead of copying them; `active` and `peak` count those
 /// mappings (`*_with_mapped`), which is what MLX's active and peak memory mean (MLX copies every
 /// weight). The memory limit bounds the same sum and is a hard refusal in nuvec (a guideline in
 /// MLX): mrun sets it to its budget, which already includes the weights.
@@ -1030,10 +1029,66 @@ pub mod memory {
         memory::reset_peak_memory();
     }
 
+    /// Returns freed buffers to the system. On CUDA the cache keeps up to its limit, which the
+    /// scratch figure counts, unless [`Trim`] says that it is full of blocks nothing asks for.
     pub fn clear_cache() {
+        if let Some(stats) = memory::cuda_stats() {
+            let limit = memory::stats().cache_limit;
+            let full = stats.cached_bytes > limit / 8 * 7;
+            if TRIM.with_borrow_mut(|trim| trim.due(full, stats.system_allocations)) {
+                memory::set_cache_limit(limit / 2);
+                memory::set_cache_limit(limit);
+            }
+            return;
+        }
         // CPU streams on a Metal Mac also use the shared buffer allocator. Retaining
         // oversized free blocks here can exceed the transient bound on the next KV move.
         memory::clear_cache();
+    }
+
+    thread_local! {
+        static TRIM: std::cell::RefCell<Trim> = const { std::cell::RefCell::new(Trim::new()) };
+    }
+
+    /// When to halve nuvec's CUDA cache. At its limit nuvec waits for the GPU on every buffer it
+    /// frees, and gives back blocks that the next step allocates again: after a checkpoint went, each
+    /// later step of Qwen3.6 on an L40S took twice as long. Halving costs one wait and new
+    /// allocations, so it runs only while steps allocate, and ever more rarely when that goes on.
+    #[derive(Debug)]
+    struct Trim {
+        allocations: u64,
+        /// Looks until the next halving may run, and how many follow the one after it.
+        wait: u32,
+        next: u32,
+    }
+
+    impl Trim {
+        const fn new() -> Self {
+            Self {
+                allocations: 0,
+                wait: 0,
+                next: 1,
+            }
+        }
+
+        /// One look: `full`, and nuvec's count of driver allocations so far.
+        fn due(&mut self, full: bool, allocations: u64) -> bool {
+            let grew = std::mem::replace(&mut self.allocations, allocations) != allocations;
+            if !(full && grew) {
+                self.wait = self.wait.saturating_sub(1);
+                if self.wait == 0 {
+                    self.next = 1;
+                }
+                return false;
+            }
+            if self.wait > 0 {
+                self.wait -= 1;
+                return false;
+            }
+            self.wait = self.next;
+            self.next = (self.next * 2).min(256);
+            true
+        }
     }
 
     /// Sets the limit and returns the previous one.
@@ -1053,42 +1108,91 @@ pub mod memory {
     }
 }
 
-/// `(memory_size, max_recommended_working_set_size)` of the GPU, when there is one (Apple
-/// Silicon's GPU memory is the physical memory).
-pub fn device_memory() -> Option<(u64, u64)> {
-    let info = nv::metal::device_info()?;
-    Some((info.physical_memory, info.recommended_working_set))
+/// The GPU's memory now, with where the figures come from; `None` without a GPU.
+pub fn device_memory() -> Option<DeviceMemory> {
+    if let Some(info) = nv::metal::device_info() {
+        return (info.recommended_working_set > 0).then(|| DeviceMemory {
+            physical: info.physical_memory,
+            recommended_working_set: info.recommended_working_set,
+            available: crate::sysmem::available(),
+            source: MemorySource::Metal,
+        });
+    }
+    let info = nv::memory::cuda_device_info().ok()?;
+    // nuvec's allocator takes at most this share (its initial memory limit).
+    let limit = info.total_bytes / 20 * 19;
+    // The driver does not say whether the memory is shared. NVIDIA's arm64 machines share it.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let shared = DeviceMemory::read_linux().ok();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let shared = None;
+    Some(DeviceMemory::from_cuda(
+        info.total_bytes,
+        limit,
+        info.free_bytes,
+        shared,
+    ))
 }
 
-/// A string entry of the GPU's device info (`architecture`, `device_name`); `None` without
-/// Metal or for another key.
-pub fn gpu_info_string(key: &CStr) -> Option<String> {
-    let info = nv::metal::device_info()?;
-    match key.to_bytes() {
-        b"architecture" => Some(info.architecture.clone()),
-        b"device_name" => Some(info.name.clone()),
-        _ => None,
+/// The GPU's name (`Apple M4 Pro`, `NVIDIA GeForce RTX 4090`); `None` without a GPU.
+pub fn gpu_name() -> Option<String> {
+    match nv::metal::device_info() {
+        Some(info) => Some(info.name.clone()),
+        None => Some(nv::memory::cuda_device_info().ok()?.name),
     }
 }
 
-/// The numerics class of the active stream (FR-027, D044; 016 FR-008, FR-016): backend nuvec, whether
-/// nuvec runs its NAX kernels (they change the bits), and the GPU architecture (`cpu` without
-/// Metal). Metal properties are cached once.
+/// The NVIDIA GPU of a Linux build, or why it cannot be used; `None` on other systems.
+pub fn cuda() -> Option<std::result::Result<CudaGpu, NoCuda>> {
+    let report = nv::DeviceReport::cuda();
+    if !report.compiled() {
+        return None;
+    }
+    Some(match nv::memory::cuda_device_info() {
+        Ok(info) => Ok(CudaGpu {
+            name: info.name,
+            uuid: info.uuid,
+            driver: info.driver_release,
+        }),
+        Err(error) => Err(NoCuda {
+            absent: report.status == nv::BackendStatus::NoDevice,
+            reason: error.to_string(),
+        }),
+    })
+}
+
+/// The numerics class of the active stream: backend nuvec, whether
+/// nuvec runs its NAX kernels (they change the bits), and the GPU architecture (`applegpu_g16s`,
+/// `cuda-sm89`; `cpu` without a GPU). The GPU's properties are read once.
 pub fn numerics() -> crate::engine::Numerics {
-    let backend = nv::default_stream().device.backend();
-    if backend != "metal" {
-        return crate::engine::Numerics {
-            nax: false,
-            gpu_arch: backend.into(),
-        };
+    let class = |nax: bool, gpu_arch: Option<String>| crate::engine::Numerics {
+        nax,
+        gpu_arch: gpu_arch.unwrap_or_else(|| "cpu".into()),
+    };
+    if !on_gpu() {
+        return class(false, None);
     }
     static NUMERICS: OnceLock<crate::engine::Numerics> = OnceLock::new();
     NUMERICS
-        .get_or_init(|| crate::engine::Numerics {
-            nax: nv::metal::nax().is_active(),
-            gpu_arch: gpu_info_string(c"architecture").unwrap_or_else(|| "cpu".into()),
+        .get_or_init(|| match nv::metal::device_info() {
+            Some(info) => class(
+                nv::metal::nax().is_active(),
+                Some(info.architecture.clone()),
+            ),
+            None => class(
+                false,
+                Some(match nv::memory::cuda_device_info() {
+                    Ok(info) => cuda_arch(info.compute_capability),
+                    Err(_) => "cuda".into(),
+                }),
+            ),
         })
         .clone()
+}
+
+/// `cuda-sm89`: the compute capability, which selects the kernels.
+fn cuda_arch((major, minor): (u32, u32)) -> String {
+    format!("cuda-sm{major}{minor}")
 }
 
 /// Whether this GPU has NAX (M5 Neural Accelerators: GPU generation 17 or later), used or not
@@ -1099,8 +1203,9 @@ pub fn nax_available() -> bool {
         .is_some_and(|generation| generation >= 17)
 }
 
-/// The backend of this build (016 FR-008): nuvec, its version and its kernel mode (FR-009: a
-/// precompiled `nuvec.metallib`, or shader sources compiled at start).
+/// The backend of this build: nuvec, its version and its kernel mode (a
+/// precompiled `nuvec.metallib`, or shader sources compiled at start; the NVIDIA driver always
+/// compiles CUDA's).
 pub fn backend_info() -> crate::engine::BackendInfo {
     use crate::engine::Kernels;
     crate::engine::BackendInfo {
@@ -1108,6 +1213,7 @@ pub fn backend_info() -> crate::engine::BackendInfo {
         kernels: match nv::metal::METALLIB_MODE {
             nv::metal::MetallibMode::Precompiled => Kernels::Precompiled,
             nv::metal::MetallibMode::RuntimeSource => Kernels::Runtime,
+            _ if cfg!(target_os = "linux") => Kernels::Runtime,
             _ => Kernels::Unavailable,
         },
     }
@@ -1200,10 +1306,7 @@ mod tests {
         let a = Array::try_from_f32(&[1.0, 2.0, 3.0], &[3]).unwrap();
         let b = Array::try_from_f32(&[1.0, 2.0], &[2]).unwrap();
         let err = add(&a, &b).and_then(|c| c.eval().map(|()| c)).unwrap_err();
-        assert!(
-            err.0.contains("broadcast") || err.0.contains("shape"),
-            "{err}"
-        );
+        assert!(err.0.to_lowercase().contains("shape"), "{err}");
         assert_eq!(add(&a, &a).unwrap().to_vec_f32().unwrap(), [2.0, 4.0, 6.0]);
     }
 
@@ -1518,7 +1621,7 @@ mod tests {
         use crate::engine::Kernels;
         let info = backend_info();
         assert_eq!(info.version, nv::VERSION);
-        // FR-009: release builds set NUVEC_REQUIRE_METALLIB=1, which makes nuvec's build fail
+        // Release builds set NUVEC_REQUIRE_METALLIB=1, which makes nuvec's build fail
         // rather than fall back to runtime-compiled sources.
         if option_env!("NUVEC_REQUIRE_METALLIB") == Some("1") {
             assert_eq!(info.kernels, Kernels::Precompiled);
@@ -1526,6 +1629,16 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert_ne!(info.kernels, Kernels::Unavailable);
         }
+    }
+
+    #[test]
+    fn a_cuda_class_names_the_compute_capability() {
+        assert_eq!(cuda_arch((8, 9)), "cuda-sm89");
+        assert_eq!(cuda_arch((12, 0)), "cuda-sm120");
+        // Only a Linux build has CUDA to report on.
+        assert_eq!(cuda().is_some(), cfg!(target_os = "linux"));
+        assert_eq!(device_memory().is_some(), gpu_available());
+        assert_eq!(gpu_name().is_some(), gpu_available());
     }
 
     #[test]

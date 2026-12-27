@@ -1,4 +1,4 @@
-"""Greedy parity references from mlx-lm for `crates/mrun-engine/tests/conformance.rs` (SC-001).
+"""Greedy parity references from mlx-lm for `crates/mrun-engine/tests/conformance.rs`.
 
 Run with mlx-lm 0.32.0 on MLX 0.32.4 (the versions mrun pins), from the repository root:
 
