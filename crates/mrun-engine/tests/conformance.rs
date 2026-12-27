@@ -1,4 +1,4 @@
-//! Greedy parity with mlx-lm 0.32.0 on real models (SC-001, US4), against the references
+//! Greedy parity with mlx-lm 0.32.0 on real models, against the references
 //! `scripts/gen_reference.py` writes to `tests/reference/<model>.json`.
 //!
 //! ```text
@@ -14,7 +14,7 @@
 //! choice (Clarifications). The report names the first divergence and its margin. The engine's
 //! end tokens must include mlx-lm's set (extra ones may not occur in the references), and
 //! references from another numerics class
-//! (FR-027) are refused.
+//! are refused.
 
 #![cfg(feature = "engine")]
 
@@ -25,7 +25,7 @@ use serde::Deserialize;
 
 /// Tie margin (Clarifications).
 const TIE: f32 = 1e-3;
-/// A reference must hold at least this many prompts (SC-001; T072's minimum count).
+/// A reference must hold at least this many prompts.
 const MIN_PROMPTS: usize = 20;
 
 #[derive(Deserialize)]
@@ -77,7 +77,7 @@ fn greedy_output_matches_mlx_lm() {
         let reference: Reference = serde_json::from_str(&text).unwrap();
         assert!(
             reference.cases.len() >= MIN_PROMPTS,
-            "{name}: {} prompts, SC-001 needs {MIN_PROMPTS}",
+            "{name}: {} prompts, the test needs {MIN_PROMPTS}",
             reference.cases.len()
         );
         let mut engine = common::load_real(&dir);

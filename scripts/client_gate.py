@@ -37,9 +37,9 @@ if os.sep in MRUN:
 
 def client_args(client, prompt):
     if client == "opencode":
-        # A private server per run: the shared background service keeps the working directory
-        # it was started in and would edit files there instead of in the task's copy.
-        return ["run", "--standalone", "--format", "json", "--auto", prompt]
+        # `mrun launch` adds `--standalone` for OpenCode 2.x: the shared background service keeps
+        # the working directory it was started in and would edit files there.
+        return ["run", "--format", "json", "--auto", prompt]
     if client == "claude-code":
         tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(python3:*)", "Bash(ls:*)",
                  "Bash(cat:*)", "Bash(grep:*)"]

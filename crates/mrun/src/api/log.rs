@@ -1,11 +1,10 @@
-//! Server-log lines for what a request asks and mrun does not do (002 FR-022, D055): exactly two
+//! Server-log lines for what a request asks and mrun does not do: exactly two
 //! kinds, each carrying the field's JSON path and never content.
 //!
 //! - `ignored-field {path}`: accepted, changes nothing (unknown fields, `output_config.effort`,
 //!   `output_config.task_budget`);
-//! - `unenforced {path}`: asked for, not done (`strict` under `auto`, uncompilable schemas,
-//!   `budget_tokens`, thinking on a family without it, undeclared tools, raw history arguments,
-//!   rewritten content).
+//! - `unenforced {path}`: asked for, not done (uncompilable schemas, thinking on a family
+//!   without it, undeclared tools, raw history arguments).
 
 use crate::api::model::ApiKind;
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-  // A session as a skyline (025): one band per row, one column per request in time order, its
+  // A session as a skyline: one band per row, one column per request in time order, its
   // reused part solid and the computed cap light (amber when worth fixing), a wait strip under
   // each column, idle breaks between bursts. The listbox owns the keys; columns are its options,
   // named by their reuse sentence.

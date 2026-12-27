@@ -6,17 +6,47 @@
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
-  "@type": ["SoftwareApplication", "SoftwareSourceCode"],
-  "softwareVersion": "{{ config.extra.release }}",
-  "name": "mrun",
-  "description": {{ config.description | json_encode | safe }},
-  "url": "{{ config.base_url }}/",
-  "applicationCategory": "DeveloperApplication",
-  "operatingSystem": "macOS 15 or later on Apple Silicon",
-  "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
-  "codeRepository": "{{ config.extra.repo }}",
-  "programmingLanguage": "Rust",
-  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "name": "mrun",
+      "url": "{{ config.base_url }}/"
+    },
+    {
+      "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+      "softwareVersion": "{{ config.extra.release }}",
+      "name": "mrun",
+      "description": {{ config.description | json_encode | safe }},
+      "url": "{{ config.base_url }}/",
+      "image": "{{ get_url(path='og.png') }}",
+      "screenshot": "{{ get_url(path='screenshots/now.png') }}",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "macOS 15 or later on Apple Silicon, Linux",
+      "softwareRequirements": "Apple Silicon with 16 GB of memory, or an NVIDIA GPU (Ampere or newer) with driver 535 or newer",
+      "featureList": [
+        "Chat with local models in a window or the terminal",
+        "Claude Code, Codex and OpenCode with a local model",
+        "OpenAI Chat Completions, OpenAI Responses and Anthropic Messages APIs",
+        "Exact prompt cache across turns, subagents and tool calls"
+      ],
+      "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
+      "codeRepository": "{{ config.extra.repo }}",
+      "programmingLanguage": "Rust",
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {%- for item in config.extra.faq %}
+        {
+          "@type": "Question",
+          "name": {{ item.q | json_encode | safe }},
+          "acceptedAnswer": { "@type": "Answer", "text": {{ item.a | json_encode | safe }} }
+        }{% if not loop.last %},{% endif %}
+        {%- endfor %}
+      ]
+    }
+  ]
 }
 </script>
 {% endblock structured_data %}
@@ -25,14 +55,18 @@
 <section class="hero">
   <div class="wrap hero-grid">
     <div>
-      <p class="eyebrow">Apple Silicon · macOS 15+ · 16 GB or more</p>
+      <p class="eyebrow">Mac with Apple Silicon · Linux with NVIDIA GPU</p>
       <h1>Local AI for chat <span class="accent">and coding agents.</span></h1>
-      <p class="lead">Chat with a local model in the Mac app or terminal. Connect Claude Code, Codex and OpenCode to the same model and see which prompt tokens mrun reuses.</p>
+      <p class="lead">Run open models on your own computer. Chat in the app or terminal, or connect Claude Code, Codex and OpenCode. Each turn reads only what is new.</p>
       <div class="cta">
         <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
         <a class="button ghost" href="{{ config.extra.repo }}" rel="noopener">View on GitHub</a>
       </div>
-      <p class="status-pill"><span class="dot" aria-hidden="true"></span>{{ config.extra.release }} · <code>brew install hupe1980/tap/mrun</code></p>
+      <dl class="install">
+        <dt>Mac</dt><dd><code>brew install hupe1980/tap/mrun</code></dd>
+        <dt>Linux</dt><dd><code>cargo install mrun</code></dd>
+      </dl>
+      <p class="status-pill"><span class="dot" aria-hidden="true"></span>Version {{ config.extra.release }}</p>
     </div>
     <figure class="terminal" aria-label="Example terminal session">
       <div class="terminal-bar" aria-hidden="true"><span></span><span></span><span></span></div>
@@ -51,8 +85,8 @@
 
 <section class="section">
   <div class="wrap">
-    <h2 class="section-title">What happens on the next turn?</h2>
-    <p class="section-lead">When your agent sends the same instructions and history again, mrun can reuse the matching prefix and process only the remaining tokens.</p>
+    <h2 class="section-title">Built for long agent sessions</h2>
+    <p class="section-lead">A coding agent sends its whole history on every turn. mrun reuses the part it has already read and processes only the rest.</p>
     <div class="cards">
       <article class="card">
         <h3>Exact prefix cache</h3>
@@ -84,12 +118,12 @@
 
 <section class="section alt">
   <div class="wrap">
-    <h2 class="section-title">Inspect a session</h2>
-    <p class="section-lead">Open <code>mrun ui</code> to compare turn timings, check a prompt’s size or review skill instructions before sending.</p>
+    <h2 class="section-title">One window for chat and agents</h2>
+    <p class="section-lead">Open <code>mrun ui</code> to chat, see why a request was slow and connect your agents.</p>
     {%- set shots = [
       ["now.png", "Now: the memory budget, a prompt being read, and the reuse of recent requests"],
       ["chat-skill.png", "Chat with a local SKILL.md open for review"],
-      ["timing.png", "Timing details for a local request"],
+      ["sessions.png", "Sessions: every request of a coding agent, with what changed at a miss"],
       ["agents.png", "Agents: connect Claude Code, Codex or OpenCode"]
     ] %}
     <div class="shots">
@@ -123,7 +157,7 @@
       <div class="flow-arrow">↓</div>
       <div class="flow-node accent-border">Prefix cache · memory budget</div>
       <div class="flow-arrow">↓</div>
-      <div class="flow-node">nuvec on the Apple GPU</div>
+      <div class="flow-node">Apple GPU (Metal) · NVIDIA GPU (CUDA)</div>
     </div>
   </div>
 </section>
@@ -142,15 +176,28 @@
 
 <section class="section">
   <div class="wrap">
-    <h2 class="section-title">Compare session latency</h2>
-    <p class="section-lead"><code>mrun bench</code> replays real agent sessions against mrun and other local servers with their prompt caches enabled. Compare time to first useful output and total time for each turn.</p>
-    <a class="link-arrow" href="{{ get_url(path='@/docs/benchmarks.md') }}">How we benchmark</a>
+    <h2 class="section-title">Measure it yourself</h2>
+    <p class="section-lead"><code>mrun bench</code> replays real agent sessions against mrun and other local servers, each with its prompt cache on, and compares how long every turn takes.</p>
+    <a class="link-arrow" href="{{ get_url(path='@/docs/benchmarks.md') }}">Benchmarks</a>
+  </div>
+</section>
+
+<section class="section alt">
+  <div class="wrap">
+    <h2 class="section-title">Questions</h2>
+    <dl class="faq">
+      {%- for item in config.extra.faq %}
+      <dt>{{ item.q }}</dt>
+      <dd>{{ item.a }}</dd>
+      {%- endfor %}
+    </dl>
+    <a class="link-arrow" href="{{ get_url(path='@/docs/faq.md') }}">All questions</a>
   </div>
 </section>
 
 <section class="section">
   <div class="wrap final-cta">
-    <h2>Start with a model that fits your Mac.</h2>
+    <h2>Start with a model that fits your computer.</h2>
     <div class="cta">
       <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Read the docs</a>
       <a class="button ghost" href="{{ get_url(path='@/docs/models.md') }}">Find a model</a>

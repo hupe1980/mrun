@@ -1,5 +1,5 @@
 <script lang="ts">
-  // A download's real progress: bytes, percent, rate and time left (FR-012).
+  // A download's real progress: bytes, percent, rate and time left.
   import { bytes, seconds } from "../lib/format";
   import type { Job } from "../lib/types";
 

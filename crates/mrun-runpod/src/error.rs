@@ -5,13 +5,16 @@
 /// What went wrong talking to RunPod.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// 401 or 403: the key is wrong, revoked, or not allowed this call (a pod-scoped key gets
-    /// 403 from REST v1 `stop`).
+    /// 401 or 403: the key is wrong, revoked, or not allowed this call.
     #[error("RunPod refused the API key (HTTP {status})")]
     Unauthorized { status: u16 },
     /// 404: no such pod or volume.
     #[error("not found")]
     NotFound,
+    /// RunPod has no machine for the request right now: the GPU type is sold out (often despite
+    /// a stock label), or no host of it meets the pod's minimums. Nothing was created.
+    #[error("sold out: {message}")]
+    SoldOut { message: String },
     /// Another non-2xx answer, with the message from the body.
     #[error("RunPod answered HTTP {status}: {message}")]
     Api { status: u16, message: String },
@@ -35,22 +38,24 @@ impl Error {
         match status {
             401 | 403 => Self::Unauthorized { status },
             404 => Self::NotFound,
-            _ => Self::Api {
-                status,
-                message: message_of(body),
-            },
+            _ => {
+                let message = message_of(body);
+                if is_sold_out(&message) {
+                    Self::SoldOut { message }
+                } else {
+                    Self::Api { status, message }
+                }
+            }
         }
     }
 
-    /// RunPod has no machine for the request right now: the GPU type is sold out (often despite
-    /// a stock label), or no host of it meets the pod's minimums. A later try may succeed.
-    pub fn is_sold_out(&self) -> bool {
-        let Self::Api { message, .. } = self else {
-            return false;
-        };
-        let message = message.to_ascii_lowercase();
-        message.contains("no instances currently available")
-            || message.contains("does not have the resources")
+    /// Whether a create that ended with this error may still have created something: the answer
+    /// got lost, was unreadable, or came from a gateway in front of RunPod.
+    pub fn is_unconfirmed(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(_) | Self::Decode(_) | Self::Api { status: 500.., .. }
+        )
     }
 
     pub(crate) fn transport(error: &reqwest::Error) -> Self {
@@ -63,9 +68,35 @@ impl Error {
     }
 }
 
-/// The `error`/`message` field of a JSON body, else the first 240 characters of the text.
+/// RunPod reports a sold-out GPU only in the message.
+fn is_sold_out(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "no instances currently available",
+        "no longer any instances available",
+        "does not have the resources",
+    ]
+    .iter()
+    .any(|text| message.contains(text))
+}
+
+/// The `detail` (REST v2, RFC 9457, with its `errors`), `error` or `message` field of a JSON
+/// body, else the first 240 characters of the text.
 fn message_of(body: &str) -> String {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(detail) = value["detail"].as_str() {
+            let errors: Vec<&str> = value["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_str())
+                .collect();
+            return if errors.is_empty() {
+                detail.to_string()
+            } else {
+                format!("{detail} ({})", errors.join("; "))
+            };
+        }
         for key in ["error", "message"] {
             match &value[key] {
                 serde_json::Value::String(text) => return text.clone(),
@@ -118,16 +149,37 @@ mod tests {
             panic!()
         };
         assert_eq!(message, "boom");
+        let body = r#"{"title":"Unprocessable Entity","status":422,"detail":"Validation failed",
+            "errors":["additional properties 'x' not allowed"]}"#;
+        assert_eq!(
+            Error::from_status(422, body).to_string(),
+            "RunPod answered HTTP 422: Validation failed (additional properties 'x' not allowed)"
+        );
     }
 
     #[test]
     fn sold_out_is_told_apart_from_other_errors() {
-        let sold_out = Error::from_status(
-            500,
-            r#"{"error":"create pod: There are no instances currently available"}"#,
-        );
-        assert!(sold_out.is_sold_out());
-        assert!(!Error::from_status(500, r#"{"error":"boom"}"#).is_sold_out());
-        assert!(!Error::NotFound.is_sold_out());
+        for text in [
+            "create pod: There are no instances currently available",
+            "There are no longer any instances available with the requested specifications.",
+            "This machine does not have the resources to deploy your pod.",
+        ] {
+            let error = Error::from_status(500, &format!(r#"{{"error":"{text}"}}"#));
+            assert!(matches!(error, Error::SoldOut { .. }), "{text}");
+            assert!(!error.is_unconfirmed(), "nothing was created");
+        }
+        assert!(matches!(
+            Error::from_status(500, r#"{"error":"boom"}"#),
+            Error::Api { status: 500, .. }
+        ));
+    }
+
+    #[test]
+    fn a_lost_answer_may_have_created_a_pod_a_refusal_did_not() {
+        assert!(Error::Transport("timed out".into()).is_unconfirmed());
+        assert!(Error::Decode("eof".into()).is_unconfirmed());
+        assert!(Error::from_status(504, "gateway timeout").is_unconfirmed());
+        assert!(!Error::from_status(400, "bad input").is_unconfirmed());
+        assert!(!Error::from_status(401, "").is_unconfirmed());
     }
 }

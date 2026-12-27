@@ -1,4 +1,4 @@
-//! `PrefixStore` v2 on `ScriptedEngine` (003 US1–US4, D031): hits, appends, subagent switches that
+//! `PrefixStore` v2 on `ScriptedEngine`: hits, appends, subagent switches that
 //! keep the parent, the tiny-tail rule, edits, `--no-cache`, eviction that protects multi-turn
 //! conversations, and hybrid checkpoints.
 
@@ -284,14 +284,14 @@ fn hybrid_resumes_from_checkpoints_with_a_gap() {
     let (miss, _, _) = rig.run(&sub, 100);
     assert_eq!(miss.cached, 300, "the system checkpoint");
     // Position-bound state exists only where it was computed: the same prompt (a retry or a
-    // regeneration) resumes from the checkpoint at `P − 1` (D053).
+    // regeneration) resumes from the checkpoint at `P − 1`.
     let (miss, _, _) = rig.run(&p3, 100);
     assert_eq!(miss.cause, None, "{miss:?}");
     assert_eq!((miss.cached, miss.gap), (p3.len() - 1, 0));
 }
 
 /// Small deterministic generator (xorshift).
-/// `ScriptedEngine` under the shared mutation suite (SC-004, T024).
+/// `ScriptedEngine` under the shared mutation suite.
 struct ScriptedRig {
     engine: ScriptedEngine,
     store: PrefixStore,
@@ -435,7 +435,7 @@ fn a_cancelled_prefill_keeps_its_whole_chunks_for_the_retry() {
 #[test]
 fn an_80k_main_conversation_survives_subagents_and_titles_at_105k_capacity() {
     // Qwen3-Coder on a 48 GB Mac holds about 105K tokens: a subagent or a title request must not
-    // cost the main conversation (SC-002, structural part).
+    // cost the main conversation (structural part).
     let r_main = reply(40);
     let mut rig = Rig::new(
         ScriptedEngine::new(
@@ -555,7 +555,7 @@ fn lookup_stays_fast_at_100k_tokens() {
 
 #[test]
 fn a_multi_turn_parent_outlives_two_subagents_under_memory_pressure() {
-    // D031: plain LRU would evict the parent (used before both subagents); a conversation that
+    // Plain LRU would evict the parent (used before both subagents); a conversation that
     // ran two or more turns is protected while one-shot branches go first.
     let r1 = reply(20);
     let r2 = reply(20);
@@ -618,8 +618,8 @@ fn a_title_request_does_not_orphan_branches_it_cuts_below() {
 
 #[test]
 fn a_parent_stays_protected_across_repeated_round_trips() {
-    // H1 / D053: the turn count moves with the state through detach and attach, so the parent
-    // keeps its protection after any number of subagent round trips (SC-002, repeated). Memory
+    // The turn count moves with the state through detach and attach, so the parent
+    // keeps its protection after any number of subagent round trips (repeated). Memory
     // holds about two conversations: every second subagent must evict something, and it must
     // never be the parent.
     let main_replies: Vec<Vec<u32>> = (0..5).map(|_| reply(20)).collect();
@@ -689,7 +689,7 @@ fn eviction_keeps_the_whole_holder_chain_of_the_protected_path() {
 
 #[test]
 fn a_hybrid_resume_far_behind_the_match_reports_gap() {
-    // D053: a prompt contained in the trunk with no checkpoint near its end resumes far
+    // A prompt contained in the trunk with no checkpoint near its end resumes far
     // behind the match: cause `gap`, and the gap is unreused work.
     let mut rig = Rig::new(
         ScriptedEngine::new_hybrid(script(&[reply(5), reply(5)]), 10_000, 1_000),
@@ -742,7 +742,7 @@ fn three_user_turns() -> RenderedPrompt {
 
 #[test]
 fn checkpoint_budget_thins_by_gap_and_keeps_the_protected_marks() {
-    // D053: the budget (25 % of the state) holds three of five checkpoints: the unprotected ones
+    // The budget (25 % of the state) holds three of five checkpoints: the unprotected ones
     // go (smallest gap first); the anchor, the newest user message and the generation header
     // stay.
     let rb = 14_000;
@@ -774,7 +774,7 @@ fn the_protected_set_shrinks_to_fit_the_budget() {
     );
 }
 
-/// FR-015 (T016): a retried identical request resumes at `P − 1`, commits exactly its own
+/// A retried identical request resumes at `P − 1`, commits exactly its own
 /// prompt and reply (with their marks' checkpoints and forward schedule), and drops the state
 /// the first reply left beyond the prompt.
 #[test]
@@ -812,7 +812,7 @@ fn an_identical_retry_resumes_at_p_minus_1_and_commits_its_own_reply() {
     ));
 }
 
-/// T035: Anthropic tool results are tool marks (002 FR-037), so a long tool loop never fills
+/// Anthropic tool results are tool marks, so a long tool loop never fills
 /// the protected set; with the budget full of protected checkpoints, captures at unprotected
 /// marks (last tool result, `P − 1`) are skipped before they are taken.
 #[test]
@@ -866,7 +866,7 @@ fn tool_loops_keep_the_protected_set_and_skip_unaffordable_captures() {
     }
 }
 
-/// SC-007 on the position-bound profile: after ten tool turns an edit of the last user message
+/// On the position-bound profile, after ten tool turns an edit of the last user message
 /// resumes at its start; an identical retry at `P − 1`.
 #[test]
 fn hybrid_edits_and_retries_resume_at_their_marks() {
@@ -907,10 +907,36 @@ fn hybrid_edits_and_retries_resume_at_their_marks() {
     assert_eq!(edit.cause, Some(Cause::Diverged));
 }
 
-/// 021: a plain follow-up re-renders the earlier reply (templates drop empty think blocks and
-/// earlier reasoning; D051 splices only the current turn), so it diverges right after the
+/// Agents name their folder near the end of a long system prompt: the second session that leaves
+/// it there keeps a state before that point, also while other sessions come and go.
+#[test]
+fn hybrid_sessions_in_other_folders_share_the_system_prompt() {
+    let mut rig = Rig::new(
+        ScriptedEngine::new_hybrid(script(&vec![reply(6); 30]), 200_000, 1_000),
+        CacheMode::Cached,
+    );
+    let first = conv(&[(Role::System, 11_000, 1), (Role::User, 200, 2)]);
+    let folder = |at: usize, id: u32| {
+        let mut p = first.clone();
+        p.tokens[at] = 900_000 + id;
+        p
+    };
+    rig.run(&first, 10);
+    assert_eq!(rig.run(&folder(10_800, 1), 10).0.cached, 0);
+    for id in 2..6 {
+        let (miss, _, _) = rig.run(&folder(10_800 - id as usize, id), 10);
+        assert!(miss.cached >= 8_192 && miss.gap < 2_048 + 512, "{miss:?}");
+        rig.run(
+            &conv(&[(Role::System, 300, 50 + id), (Role::User, 900, 3)]),
+            10,
+        );
+    }
+}
+
+/// A plain follow-up re-renders the earlier reply (templates drop empty think blocks and
+/// earlier reasoning; splicing covers only the current turn), so it diverges right after the
 /// generation header. A hybrid resumes from the header's checkpoint, not the user message's
-/// start: the 7,981 unreused tokens of 020 R9.
+/// start: the 7,981 unreused tokens.
 #[test]
 fn a_hybrid_follow_up_resumes_at_the_earlier_generation_header() {
     let mut rig = Rig::new(
@@ -937,7 +963,7 @@ fn a_hybrid_follow_up_resumes_at_the_earlier_generation_header() {
     assert!(processed < 100, "{processed} tokens processed: {miss:?}");
 }
 
-/// SC-008 on `ScriptedEngine`: a pressure event raised during prefill is acted on at the next
+/// On `ScriptedEngine`, a pressure event raised during prefill is acted on at the next
 /// chunk end (branches shed) and the request's output and committed state are those of a run
 /// without it.
 #[test]

@@ -17,7 +17,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The window's page (018): its tests, and that the committed, embedded `ui/dist` is what the
+  # The window's page: its tests, and that the committed, embedded `ui/dist` is what the
   # sources build (Rust jobs embed `dist` as committed and need no Node).
   ui:
     name: UI (tests, built page matches sources)
@@ -39,7 +39,7 @@ jobs:
       - run: npm run build
       - name: The committed page is the built one
         run: git diff --exit-code -- dist
-      # 019 FR-018: every place, light and dark, on fixed data, for review (Chrome is on the image).
+      # Every place, light and dark, on fixed data, for review (Chrome is on the image).
       - name: Screenshots
         run: npm run shots
       - uses: actions/upload-artifact@v4
@@ -71,9 +71,29 @@ jobs:
       - name: Release tooling tests
         run: scripts/release/test.sh
 
+  linux-engine:
+    name: Linux with the engine (clippy, tests)
+    # CUDA is in every Linux build of the engine and opens the driver at run time. Hosted
+    # runners have no NVIDIA GPU: the suites run on the CPU here, on a GPU by hand
+    # (CONTRIBUTING.md).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace
+      - name: Doctor says why there is no GPU
+        run: |
+          MRUN_HOME="$(mktemp -d)" target/debug/mrun doctor | tee doctor.txt
+          grep -q 'no NVIDIA GPU is visible' doctor.txt
+
   package:
     name: Package (cargo package dry runs)
-    # Every crate must stay publishable (D026): no files outside the crate directories, complete
+    # Every crate must stay publishable: no files outside the crate directories, complete
     # `include` lists, path dependencies with versions. Verification builds without the engine.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -86,7 +106,7 @@ jobs:
 
   macos:
     name: macOS (clippy, build)
-    # The engine on nuvec (022). Hosted runners have no reliable Metal GPU: build and lint only;
+    # The engine on nuvec. Hosted runners have no reliable Metal GPU: build and lint only;
     # the GPU suites run on Apple hardware (CONTRIBUTING.md).
     runs-on: macos-15
     timeout-minutes: 60
@@ -104,7 +124,7 @@ jobs:
 
   macos-release:
     name: macOS (release build)
-    # The configuration the release workflow ships (022 R4): one arm64 archive for macOS 15 and
+    # The configuration the release workflow ships: one arm64 archive for macOS 15 and
     # later, built on an SDK >= 26.2 so nuvec's NAX kernels are compiled in (nuvec runs them only
     # where the OS and GPU allow). NAX_RUNNER (a repository variable) replaces `macos-26` when
     # GitHub's image has no SDK >= 26.2.

@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { here } from "../lib/machine";
   import { targetModel } from "../lib/context";
   // Agents, like Internet Accounts: each client, whether it is connected to this mrun, and one
   // button. Connect does exactly what `mrun connect <client> --write` does, Disconnect what
-  // `--restore` does, and both show the files they changed (FR-015).
+  // `--restore` does, and both show the files they changed.
   import { onMount, onDestroy } from "svelte";
   import ContextOptions from "../components/ContextOptions.svelte";
   import ActionMenu from "../components/ActionMenu.svelte";
@@ -18,7 +19,7 @@
 
   let { onError }: { onError: (message: string) => void } = $props();
 
-  // The last rows of this run show at once; the host refreshes them behind (019 US4).
+  // The last rows of this run show at once; the host refreshes them behind.
   const agents = $derived(live.agents);
   let changed = $state<Record<string, { path: string; change: string }[]>>({});
 
@@ -206,7 +207,7 @@
                   <strong>Check unavailable</strong> · Check the server and try again.
                 {:else if result}
                   <strong class:ready={result.state === "ready"}>{({ ready: "Ready", blocked: "Blocked", action_required: "Action needed", unknown: "Unknown" })[result.state]}</strong>
-                  · {n.title} · {result.destination === "local" ? "This Mac" : "Unverified destination"} · Port {port}
+                  · {n.title} · {result.destination === "local" ? `T${here.slice(1)}` : "Unverified destination"} · Port {port}
                   <p>{result.reason.replaceAll("_", " ")} · {result.model === "unknown" ? "Model unknown" : result.model}</p>
                   <p>{result.context_tokens === null ? "Context unknown" : `${result.context_tokens.toLocaleString()} tokens (${result.provenance})`} · {result.required_tokens.toLocaleString()} required</p>
                   <p>{result.action}</p>
@@ -233,7 +234,7 @@
   {/if}
 
   <!-- LM Studio's Developer tab, the mrun way: the live address and model in ready-to-paste
-       code for all three APIs (020 FR-007), and the settings for print-only apps (FR-008). -->
+       code for all three APIs, and the settings for print-only apps. -->
   <section class="card code" aria-labelledby="code-title">
     <h2 id="code-title" class="section-title">Your code</h2>
     <p class="lede">

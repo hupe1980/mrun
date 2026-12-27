@@ -58,6 +58,12 @@ pub fn error<A: Api>(error: &ApiError) -> Response {
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
     }
+    // The Anthropic and OpenAI SDKs and Claude Code obey it over the status.
+    if error.permanent {
+        response
+            .headers_mut()
+            .insert("x-should-retry", HeaderValue::from_static("false"));
+    }
     response
 }
 
@@ -68,7 +74,10 @@ pub fn ready(state: &ServerState) -> Result<Arc<Loaded>, ApiError> {
             Err(ApiError::new(ErrorKind::NotReady, "the model is loading").with_retry_after(5))
         }
         // A failed load is permanent: a server error, never overload that invites retries.
-        Readiness::Failed(error) => Err(ApiError::new(ErrorKind::Internal, error.clone())),
+        Readiness::Failed(error) => Err(ApiError {
+            permanent: true,
+            ..ApiError::new(ErrorKind::Internal, error.clone())
+        }),
     }
 }
 
@@ -94,14 +103,14 @@ pub fn parse(body: &Bytes) -> Result<Value, ApiError> {
         .map_err(|e| ApiError::invalid(format!("invalid JSON body: {e}"), "body"))
 }
 
-/// `x-mrun-ignore-eos: on` (FR-031).
+/// `x-mrun-ignore-eos: on`.
 fn ignore_eos(headers: &HeaderMap) -> bool {
     headers
         .get("x-mrun-ignore-eos")
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"on"))
 }
 
-/// A side request (011 FR-005): `x-claude-code-request-class` set to anything but `main`.
+/// A side request: `x-claude-code-request-class` set to anything but `main`.
 fn auxiliary(headers: &HeaderMap) -> bool {
     headers
         .get("x-claude-code-request-class")
@@ -139,9 +148,7 @@ pub async fn serve<A: Api>(
         }
         value
     });
-    let mut request = match parsed.and_then(|value| {
-        crate::api::decode::with_images(|| A::decode(&value, state.decode_options()))
-    }) {
+    let mut request = match parsed.and_then(|value| A::decode(&value, state.decode_options())) {
         Ok(request) => request,
         Err(e) => return rejected(&e),
     };
@@ -247,7 +254,7 @@ pub struct Meta {
     pub miss: Option<MissReport>,
     pub spliced: u32,
     pub warnings: Vec<Warning>,
-    /// Speculative decoding (006): drafted, accepted, verify passes, from the finish.
+    /// Speculative decoding: drafted, accepted, verify passes, from the finish.
     pub speculation: Option<[u32; 3]>,
 }
 
@@ -393,7 +400,7 @@ struct Streaming<E> {
     meta: Meta,
     keepalive: Duration,
     /// When the last bytes went out: a keepalive follows `keepalive` after them, whatever the
-    /// engine does (D033).
+    /// engine does.
     last_sent: Instant,
     done: bool,
 }

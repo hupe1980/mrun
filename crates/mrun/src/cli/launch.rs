@@ -1,5 +1,5 @@
 //! `mrun launch [client]`: starts a coding agent configured for the local server, for that
-//! process only (004 FR-005, D037). Without a server it offers, in one confirmation, to pull the
+//! process only. Without a server it offers, in one confirmation, to pull the
 //! model (this machine's default unless `--model` names one) and start the server; a loading
 //! server is waited for, and so is a `mrun cloud up` still starting its pod; a server with another
 //! model is offered a restart.
@@ -56,7 +56,7 @@ pub fn run(args: LaunchArgs) -> u8 {
 }
 
 fn launch(args: LaunchArgs) -> Result<u8, StartError> {
-    let client = pick_client(args.client, &Client::installed())?;
+    let client = pick_client(args.client, &Client::installed(), ask_client)?;
     if client == Client::Codex
         && let Some(conflict) = codex_conflict(&args.client_args)
     {
@@ -91,12 +91,6 @@ fn launch(args: LaunchArgs) -> Result<u8, StartError> {
         return Ok(0);
     }
     let binary = crate::cli::which(client.binary()).ok_or_else(|| client_missing(client))?;
-    for (path, text) in &setup.files {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| internal(&e))?;
-        }
-        std::fs::write(path, text).map_err(|e| internal(&e))?;
-    }
     if client == Client::ClaudeCode {
         check_claude_version(&binary);
     }
@@ -110,7 +104,11 @@ fn launch(args: LaunchArgs) -> Result<u8, StartError> {
     let mut command = Command::new(&binary);
     command
         .args(&setup.args)
-        .args(client_command_args(client, &args.client_args))
+        .args(client_command_args(
+            client,
+            &args.client_args,
+            has_shared_service(client, &binary),
+        ))
         .envs(setup.env.iter().map(|(k, v)| (k, v)));
     Ok(exec(command)?)
 }
@@ -119,10 +117,16 @@ fn launch(args: LaunchArgs) -> Result<u8, StartError> {
 /// background service started without mrun's `OPENCODE_CONFIG_CONTENT` (it keeps the user's own
 /// default model and working directory), so `launch` asks for a private server with
 /// `--standalone`: first for the UI, right after `run` for `run`; unchanged when the user chose a
-/// server (`--standalone`, `--server`) or another subcommand.
-fn client_command_args(client: Client, client_args: &[String]) -> Vec<String> {
+/// server (`--standalone`, `--server`) or another subcommand. OpenCode 1.x (`shared_service`
+/// false) always starts its own server and refuses the option.
+fn client_command_args(
+    client: Client,
+    client_args: &[String],
+    shared_service: bool,
+) -> Vec<String> {
     let mut out = client_args.to_vec();
     if client != Client::OpenCode
+        || !shared_service
         || out
             .iter()
             .any(|a| a == "--standalone" || a == "--server" || a.starts_with("--server="))
@@ -138,8 +142,13 @@ fn client_command_args(client: Client, client_args: &[String]) -> Vec<String> {
     out
 }
 
-/// The named client, else the only installed one.
-fn pick_client(named: Option<Client>, installed: &[Client]) -> Result<Client, CliError> {
+/// The named client, else the only installed one, else the one `ask` returns (`None` when nobody
+/// can answer).
+fn pick_client(
+    named: Option<Client>,
+    installed: &[Client],
+    ask: impl FnOnce(&[Client]) -> Option<Client>,
+) -> Result<Client, CliError> {
     if let Some(client) = named {
         return Ok(client);
     }
@@ -153,15 +162,41 @@ fn pick_client(named: Option<Client>, installed: &[Client]) -> Result<Client, Cl
             "install one, e.g. {}",
             Client::ClaudeCode.install_hint()
         ))),
-        many => Err(CliError::new(
-            Code::InvalidArguments,
-            format!(
-                "several coding agents are installed: {}",
-                many.iter().map(|c| c.name()).collect::<Vec<_>>().join(", ")
-            ),
-        )
-        .hint(format!("name one: mrun launch {}", many[0].name()))),
+        many => ask(many).ok_or_else(|| {
+            CliError::new(
+                Code::InvalidArguments,
+                format!(
+                    "several coding agents are installed: {}",
+                    many.iter().map(|c| c.name()).collect::<Vec<_>>().join(", ")
+                ),
+            )
+            .hint(format!("name one: mrun launch {}", many[0].name()))
+        }),
     }
+}
+
+/// Lets the user choose by number or name; `None` without a terminal or a valid answer.
+fn ask_client(clients: &[Client]) -> Option<Client> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    for (index, client) in clients.iter().enumerate() {
+        eprintln!("  {}  {}", index + 1, client.name());
+    }
+    eprint!("Start which one? [1-{}] ", clients.len());
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).ok()?;
+    chosen(clients, answer.trim())
+}
+
+fn chosen(clients: &[Client], answer: &str) -> Option<Client> {
+    clients
+        .iter()
+        .enumerate()
+        .find(|(index, client)| answer == (index + 1).to_string() || answer == client.name())
+        .map(|(_, client)| *client)
 }
 
 fn client_missing(client: Client) -> CliError {
@@ -206,7 +241,7 @@ fn ensure_server(args: &LaunchArgs, client: Client) -> Result<ServerInfo, StartE
             }
             let model = match &args.model {
                 Some(model) => model.clone(),
-                // The server it starts inherits `MRUN_BUDGET_GIB`; pick as it will (D060).
+                // The server it starts inherits `MRUN_BUDGET_GIB`; pick as it will.
                 None => hub::default_model(
                     &Ctx::from_env().with_budget(
                         std::env::var("MRUN_BUDGET_GIB")
@@ -393,7 +428,7 @@ fn start(args: &LaunchArgs, client: Client, model: &str, context: &str) -> Resul
             )),
             (None, None) => None,
         };
-        // D062: other processes may hold the memory the model needs; say so before anything
+        // Other processes may hold the memory the model needs; say so before anything
         // is downloaded or started.
         if let Some((_, weights, info)) = &estimate {
             hub::check_available(device, model, *weights, info)?;
@@ -423,7 +458,7 @@ fn start(args: &LaunchArgs, client: Client, model: &str, context: &str) -> Resul
         ),
     };
     let question = question.trim_start();
-    if !crate::cli::confirm(question, args.yes).unwrap_or(false) {
+    if !crate::cli::confirm(question, args.yes)? {
         return Err(no_server(args.port)
             .hint(format!(
                 "start one with 'mrun serve --detach --model {model}', or pass --yes"
@@ -443,7 +478,7 @@ fn detach(args: &LaunchArgs, model: &str) -> Result<(), StartError> {
     serve::start_detached(args.port, &child_args, model, &[])
 }
 
-/// D048/D055: `launch` refuses a model whose context on this Mac is below the client's minimum,
+/// `launch` refuses a model whose context on this Mac is below the client's minimum,
 /// naming the budget it would need. `model` is the served id or the name to start; `known`
 /// carries weights, model info and the budget when the caller has them, else the manifest of
 /// `model` is looked up.
@@ -470,7 +505,7 @@ fn check_min_context(
     };
     let hint = match needed {
         Some((needed, budget)) if budget > 0 => format!(
-            "{model} needs a memory budget of about {} for {minimum} tokens; this Mac's is {}. Use a smaller model (--model), or a Mac with more memory",
+            "{model} needs a memory budget of about {} for {minimum} tokens; this machine's is {}. Use a smaller model (--model), or a machine with more memory",
             human_bytes(needed),
             human_bytes(budget)
         ),
@@ -478,12 +513,12 @@ fn check_min_context(
             "{model} needs a memory budget of about {} for {minimum} tokens; use a smaller model (--model)",
             human_bytes(needed)
         ),
-        None => "use a smaller model (--model), or a Mac with more memory".into(),
+        None => "use a smaller model (--model), or a machine with more memory".into(),
     };
     Err(CliError::new(
         Code::DoesNotFit,
         format!(
-            "{model} leaves {context} tokens of context on this Mac; {} needs at least {minimum}",
+            "{model} leaves {context} tokens of context on this machine; {} needs at least {minimum}",
             client.name()
         ),
     )
@@ -493,10 +528,13 @@ fn check_min_context(
 fn fit_line(ctx: &Ctx, plan: &download::Plan) -> String {
     match ctx.device.map(|device| plan.fit(device)) {
         Some(fit) if fit.fits => {
-            format!("fits this Mac: up to {} tokens of context", fit.max_context)
+            format!(
+                "fits this machine: up to {} tokens of context",
+                fit.max_context
+            )
         }
         Some(fit) => format!(
-            "does NOT fit this Mac's memory budget of {}",
+            "does NOT fit this machine's memory budget of {}",
             human_bytes(fit.budget)
         ),
         None => "fit unknown (this machine's memory could not be read)".into(),
@@ -574,19 +612,18 @@ fn internal(error: &dyn std::fmt::Display) -> CliError {
 
 fn print_dry_run(client: Client, setup: &clients::Setup, client_args: &[String]) {
     for (key, value) in &setup.env {
-        println!("{key}={}", shell_quote(value));
-    }
-    for (path, _) in &setup.files {
-        println!("# writes {}", path.display());
+        println!("{key}={}", crate::util::shell_quote(value));
     }
     let mut command = vec![client.binary().to_string()];
-    let client_args = client_command_args(client, client_args);
+    let shared_service =
+        crate::cli::which(client.binary()).is_none_or(|b| has_shared_service(client, &b));
+    let client_args = client_command_args(client, client_args, shared_service);
     command.extend(
         setup
             .args
             .iter()
             .chain(&client_args)
-            .map(|a| shell_quote(a)),
+            .map(|a| crate::util::shell_quote(a)),
     );
     println!("{}", command.join(" "));
 }
@@ -648,12 +685,19 @@ fn codex_conflict(args: &[String]) -> Option<String> {
     None
 }
 
+/// `<binary> --version`; `None` when it does not answer with one.
+fn client_version(binary: &std::path::Path) -> Option<(u32, u32, u32)> {
+    let output = Command::new(binary).arg("--version").output().ok()?;
+    clients::parse_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Whether this OpenCode talks to a background service: 2.x, and any version that cannot be read.
+fn has_shared_service(client: Client, binary: &std::path::Path) -> bool {
+    client == Client::OpenCode && client_version(binary).is_none_or(|(major, ..)| major >= 2)
+}
+
 fn check_claude_version(binary: &std::path::Path) {
-    let Ok(output) = Command::new(binary).arg("--version").output() else {
-        return;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    if let Some(version) = clients::parse_version(&text)
+    if let Some(version) = client_version(binary)
         && version < clients::CLAUDE_CODE_MIN
     {
         let (a, b, c) = clients::CLAUDE_CODE_MIN;
@@ -675,19 +719,6 @@ fn exec(mut command: Command) -> Result<u8, CliError> {
 fn exec(mut command: Command) -> Result<u8, CliError> {
     let status = command.status().map_err(|e| internal(&e))?;
     Ok(status.code().unwrap_or(1) as u8)
-}
-
-/// Quotes a value for display as a shell word.
-fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@,+".contains(c))
-    {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
 }
 
 #[cfg(test)]
@@ -727,13 +758,17 @@ mod tests {
     #[test]
     fn the_only_installed_client_is_picked() {
         use Client::*;
-        assert_eq!(pick_client(Some(Codex), &[]).unwrap(), Codex);
-        assert_eq!(pick_client(None, &[OpenCode]).unwrap(), OpenCode);
-        let none = pick_client(None, &[]).unwrap_err();
+        assert_eq!(pick_client(Some(Codex), &[], |_| None).unwrap(), Codex);
+        assert_eq!(pick_client(None, &[OpenCode], |_| None).unwrap(), OpenCode);
+        let none = pick_client(None, &[], |_| None).unwrap_err();
         assert_eq!(none.code, Code::ClientMissing);
-        let many = pick_client(None, &[ClaudeCode, Codex]).unwrap_err();
+        let many = pick_client(None, &[ClaudeCode, Codex], |_| None).unwrap_err();
         assert_eq!(many.code, Code::InvalidArguments);
         assert!(many.message.contains("claude-code, codex"), "{many}");
+        let answer = |text| pick_client(None, &[ClaudeCode, Codex], |all| chosen(all, text));
+        assert_eq!(answer("2").unwrap(), Codex);
+        assert_eq!(answer("claude-code").unwrap(), ClaudeCode);
+        assert!(answer("3").is_err() && answer("").is_err());
     }
 
     #[test]
@@ -761,20 +796,9 @@ mod tests {
     }
 
     #[test]
-    fn values_are_quoted_for_the_shell() {
-        assert_eq!(
-            shell_quote("http://127.0.0.1:8484"),
-            "http://127.0.0.1:8484"
-        );
-        assert_eq!(shell_quote(""), "''");
-        assert_eq!(shell_quote("{\"a\": 1}"), "'{\"a\": 1}'");
-        assert_eq!(shell_quote("it's"), "'it'\\''s'");
-    }
-
-    #[test]
     fn opencode_gets_a_private_server_so_the_launch_config_applies() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let oc = |v: &[&str]| client_command_args(Client::OpenCode, &a(v));
+        let oc = |v: &[&str]| client_command_args(Client::OpenCode, &a(v), true);
         assert_eq!(oc(&[]), a(&["--standalone"]));
         assert_eq!(oc(&["--continue"]), a(&["--standalone", "--continue"]));
         assert_eq!(
@@ -784,7 +808,10 @@ mod tests {
         assert_eq!(oc(&["--standalone"]), a(&["--standalone"]));
         assert_eq!(oc(&["--server", "http://h"]), a(&["--server", "http://h"]));
         assert_eq!(oc(&["auth", "list"]), a(&["auth", "list"]));
-        let cc = client_command_args(Client::ClaudeCode, &a(&["-p", "x"]));
+        // OpenCode 1.x (npm's `latest`) knows no such option.
+        let one = client_command_args(Client::OpenCode, &a(&["run", "x"]), false);
+        assert_eq!(one, a(&["run", "x"]));
+        let cc = client_command_args(Client::ClaudeCode, &a(&["-p", "x"]), false);
         assert_eq!(cc, a(&["-p", "x"]));
     }
 }

@@ -1,15 +1,15 @@
-//! OpenAI Chat Completions (`POST /v1/chat/completions`): decoder and encoders (002 research
+//! OpenAI Chat Completions (`POST /v1/chat/completions`): decoder and encoders (research
 //! §1a).
 
 use crate::api::decode::{
-    DecodeOptions, arr, check_counts, function_tool, join_text_parts, obj, openai_image_url,
-    openai_tool_choice, openai_user_content, opt_bool, opt_f32, opt_str, opt_u32, raw_args,
-    response_format, stops, str_field, text_part, tool_image,
+    DecodeOptions, arr, check_counts, function_tool, join_text_parts, obj, openai_tool_choice,
+    openai_tool_content, openai_user_content, opt_bool, opt_f32, opt_seed, opt_str, opt_u32,
+    raw_args, response_format, stops, str_field, text_part,
 };
 use crate::api::handler::{Api, StreamEncode};
 use crate::api::model::{
     ApiError, ApiKind, AssistantPart, ChatRequest, ErrorKind, Finish, GenEvent, Message,
-    ReasoningCtl, ToolResult, Usage,
+    ReasoningCtl, Usage,
 };
 use crate::api::sse::{self, new_id};
 use serde_json::{Value, json};
@@ -63,26 +63,23 @@ pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiEr
         match role {
             "system" | "developer" => {
                 let text = text_content(&message["content"], &path)?;
-                if request.messages.is_empty() {
+                if text.trim().is_empty() {
+                    // An empty system message says nothing; some templates refuse it.
+                } else if request.messages.is_empty() {
                     request.system.push(text);
                 } else {
                     request.messages.push(Message::System(text));
                 }
             }
             "user" => {
-                let text = openai_user_content(&message["content"], &path, options, &["text"])?;
-                request.messages.push(Message::User(text));
+                openai_user_content(&message["content"], &path, options, &["text"])?
+                    .push_user(&mut request);
             }
             "assistant" => request.messages.push(assistant(message, &path)?),
             "tool" => {
                 let call_id = str_field(message, "tool_call_id", &path)?.to_string();
-                let (content, images_omitted) = tool_content(&message["content"], &path, options)?;
-                request.messages.push(Message::Tool(ToolResult {
-                    call_id,
-                    content,
-                    is_error: false,
-                    images_omitted,
-                }));
+                openai_tool_content(&message["content"], &format!("{path}.content"), options)?
+                    .push_result(&mut request, call_id, false);
             }
             other => {
                 return Err(ApiError::invalid(
@@ -126,7 +123,7 @@ pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiEr
     request.sampling.top_k = opt_u32(body, "top_k")?;
     request.sampling.min_p = opt_f32(body, "min_p")?;
     request.sampling.repetition_penalty = opt_f32(body, "repetition_penalty")?;
-    request.sampling.seed = body["seed"].as_u64();
+    request.sampling.seed = opt_seed(body, "seed")?;
     request.reasoning = openai_effort(opt_str(body, "reasoning_effort", "body")?);
     if let Some(thinking) = enable_thinking(&body["chat_template_kwargs"])? {
         request.reasoning = thinking;
@@ -140,7 +137,7 @@ pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiEr
 
 /// OpenAI `reasoning_effort` / Responses `reasoning.effort`: `none` and `minimal` mean off, any
 /// other level on (the level itself is not used). Absent means the model's own default, which is
-/// on for every thinking family (D063): OpenAI-API clients such as OpenCode never send the field,
+/// on for every thinking family: OpenAI-API clients such as OpenCode never send the field,
 /// and a thinking model without its reasoning writes markedly worse code. The template still
 /// renders thinking only where the family supports it.
 pub fn openai_effort(effort: Option<&str>) -> ReasoningCtl {
@@ -150,7 +147,7 @@ pub fn openai_effort(effort: Option<&str>) -> ReasoningCtl {
     }
 }
 
-/// `chat_template_kwargs.enable_thinking` (023), the switch vLLM and SGLang take for Qwen chat
+/// `chat_template_kwargs.enable_thinking`, the switch vLLM and SGLang take for Qwen chat
 /// templates: `false` turns thinking off and `true` on, over `reasoning_effort` (OpenCode adds
 /// `reasoning_effort: "low"` to the small-model requests it sends this with). Other keys are
 /// ignored: mrun renders its own templates.
@@ -179,40 +176,6 @@ fn text_content(content: &Value, path: &str) -> Result<String, ApiError> {
         |part| text_part(part, &["text"]),
         "only text content is supported",
     )
-}
-
-/// Tool message content: text parts joined, images replaced per FR-020.
-fn tool_content(
-    content: &Value,
-    path: &str,
-    options: DecodeOptions,
-) -> Result<(String, u32), ApiError> {
-    let Value::Array(parts) = content else {
-        return Ok((text_content(content, path)?, 0));
-    };
-    let mut text = String::new();
-    let mut images = 0;
-    for (j, part) in parts.iter().enumerate() {
-        match part["type"].as_str() {
-            Some("text") => text.push_str(part["text"].as_str().unwrap_or_default()),
-            Some("image_url") => {
-                let (part, omitted) = tool_image(
-                    options,
-                    openai_image_url(part),
-                    &format!("{path}.content[{j}]"),
-                )?;
-                text.push_str(&part);
-                images += u32::from(omitted);
-            }
-            _ => {
-                return Err(ApiError::invalid(
-                    "only text content is supported",
-                    format!("{path}.content[{j}]"),
-                ));
-            }
-        }
-    }
-    Ok((text, images))
 }
 
 fn assistant(message: &Value, path: &str) -> Result<Message, ApiError> {
@@ -410,8 +373,8 @@ impl StreamEncode for StreamEncoder {
         }
     }
 
-    /// A data event, not an SSE comment: OpenCode resets its timeout only on parsed events
-    /// (D047). An empty `choices` chunk, like OpenAI's usage chunk.
+    /// A data event, not an SSE comment: OpenCode resets its timeout only on parsed events.
+    /// An empty `choices` chunk, like OpenAI's usage chunk.
     fn keepalive(&mut self) -> String {
         let mut chunk = self.envelope(json!([]));
         if self.include_usage {
@@ -707,7 +670,7 @@ mod tests {
 
     #[test]
     fn absent_reasoning_effort_keeps_the_models_thinking_on() {
-        // D063: OpenCode and other OpenAI-API clients never send reasoning_effort.
+        // OpenCode and other OpenAI-API clients never send reasoning_effort.
         let on = |body| {
             decode(&body, DecodeOptions::default())
                 .unwrap()

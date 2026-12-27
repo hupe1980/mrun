@@ -14,8 +14,8 @@ pub(crate) const CALL_OPEN: &str = "<tool_call>";
 pub(crate) const CALL_CLOSE: &str = "</tool_call>";
 
 const TEXT_MARKERS: &[&str] = &[CALL_OPEN, THINK_OPEN, THINK_CLOSE];
-/// Text markers once output has begun: `<think>` opens reasoning only as the first output
-/// (FR-032); later it is text.
+/// Text markers once output has begun: `<think>` opens reasoning only as the first output;
+/// later it is text.
 const LATER_MARKERS: &[&str] = &[CALL_OPEN, THINK_CLOSE];
 const REASONING_MARKERS: &[&str] = &[THINK_CLOSE, CALL_OPEN];
 

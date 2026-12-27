@@ -28,7 +28,7 @@ fn main() -> ExitCode {
         eprintln!("{warning}");
     }
     // `mrun --version` prints the numerics class with its GPU half, which needs the Metal device,
-    // so it is not part of the constant clap prints for subcommands (008 T030).
+    // so it is not part of the constant clap prints for subcommands.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [flag] = args.as_slice()
         && (flag == "--version" || flag == "-V")
@@ -36,13 +36,13 @@ fn main() -> ExitCode {
         println!("mrun {}", mrun::cli::version::long());
         return ExitCode::SUCCESS;
     }
-    // The config file (017): its values become the flags' defaults, so clap resolves the order
+    // The config file: its values become the flags' defaults, so clap resolves the order
     // default < file < MRUN_* < flag. A file that cannot be used stops every command but
     // `mrun config`, which reports it.
     let base = mrun::cli::app::cli_command();
     let resolved = mrun::config::resolve(&base);
-    // `mrun config` reports a broken file itself, and `doctor` lists it as a failed check (017
-    // FR-009); every other command stops.
+    // `mrun config` reports a broken file itself, and `doctor` lists it as a failed check;
+    // every other command stops.
     let config_command = args
         .iter()
         .find(|a| !a.starts_with('-'))

@@ -177,6 +177,6 @@ fn hybrid_stop_falls_back_to_the_prompt_end_checkpoint() {
     );
     assert_eq!(text(&events), "reply");
     // Recurrent state cannot be cut inside the reply: back to the checkpoint at the prompt
-    // end − 1 (D053).
+    // end − 1.
     assert_eq!(session.live_tokens(), &prompt[..prompt.len() - 1]);
 }

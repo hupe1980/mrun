@@ -1,142 +1,34 @@
 +++
 title = "Benchmarks"
-description = "Replay a coding session on Apple Silicon, compare latency turn by turn and verify the measurements using public captures."
+description = "Measure time to first token, session time and speed of mrun and other local LLM servers with real coding-agent sessions."
 weight = 100
 +++
 
-`mrun bench` measures how long an agent waits for each reply. Use a public trace to compare settings on the same Mac. [See the measured results](#measured-results).
+`mrun bench` measures how long a coding agent waits for each reply. It replays recorded agent
+sessions against mrun and other local servers, each with its prompt cache on.
 
-## Inspect a trace before replay
-
-From the source checkout, count sessions and requests before choosing a replay workload. Inspection runs offline and skips request bodies. Limits are 8,192 files, 65,536 sessions per file and 128 MiB per line.
-
-```sh
-cargo build --locked -p mrun --no-default-features
-./target/debug/mrun bench inspect crates/mrun/bench/traces/
-./target/debug/mrun bench inspect crates/mrun/bench/traces/ --json
-```
-
-| Public corpus inspected 27 November 2026 | Sessions | Requests | Deepest recorded prompt | Auxiliary requests with an arrival offset |
-| --- | ---: | ---: | ---: | ---: |
-| Codex | 4 | 67 | 26,385 tokens | 0 |
-| OpenCode | 4 | 64 | 24,747 tokens | 0 |
-
-All 131 requests are main turns. The recordings cover serial sessions. A trace without recorded prompt lengths has an unknown maximum.
-
-## Compare a session with and without drafting
-
-Use a **public** JSONL fixture you have reviewed. Capture sends its requests to the local
-server. Use a fresh server dedicated to the run, with recording disabled. Do not use
-private recordings here. The comparison measures serial replay time and cannot assess
-whether an agent completed a task.
-
-In one terminal, start a model you have already pulled. Choose a memory cap that fits
-on this Mac and keep it fixed for both runs.
+## Run a benchmark
 
 ```sh
-mrun serve --model qwen3.5 --budget-gib 10 --lanes 1 --speculation off
+mrun bench --suite synthetic
+mrun bench --suite agent --trace ./traces/
+mrun bench --compare --trace ./traces/ \
+  --system mrun=http://127.0.0.1:8484 \
+  --system llama.cpp=http://127.0.0.1:9931,model=qwen3.6
+mrun bench --suite agent --compare --replies own --trace ./traces/
 ```
 
-In another terminal, freeze the comparison before sending the first request. Without
-`--out`, capture reads the trace and server status and prints the digest. The session
-number selects a conversation in order of first appearance.
+| Flag | Meaning |
+| --- | --- |
+| `--suite <SUITE>` | `agent`, `synthetic`, `cancel` or `all` (default) |
+| `--trace <FILE\|DIR>` | Agent trace; required for the agent suite (repeatable) |
+| `--system <SPEC>` | `NAME=URL[,apis=chat+messages+responses][,model=M][,profile=P]` (default: mrun at `http://127.0.0.1:8484`) |
+| `--compare` | Benchmark several systems one at a time (without `--system`: every bundled profile) |
+| `--replies <MODE>` | Whose replies the replayed history holds: `recorded` (default) or `own` ([own replies](#own-replies)) |
+| `--reps <N>` | Repetitions; raises the per-suite minimums |
+| `--out <DIR>` | Output directory (default `./mrun-bench/<timestamp>`) |
 
-```sh
-trace=crates/mrun/bench/traces/opencode.jsonl
-expected=$(mrun bench capture --public-trace "$trace" --session 1)
-mrun bench capture --public-trace "$trace" --session 1 --expect "$expected" --out plain.jsonl
-```
-
-Stop the dedicated server with Ctrl-C. Repeat the serve command with
-`--speculation lookup`. Once it is ready, run these commands in the second terminal.
-
-```sh
-mrun bench capture --public-trace "$trace" --session 1 --expect "$expected" --out drafted.jsonl &&
-  mrun bench pair plain.jsonl drafted.jsonl --expect "$expected"
-```
-
-Both captures require the original digest. A mismatch stops replay before any prompt
-is sent. Check the context capacity and byte budget on the new server. If they differ,
-restart with matching settings or start a new pair.
-
-The summary separates draft proposals, checks, acceptances, target rows and worker commits. Serial verification has no measured target batch and shows `n/a`.
-The table shows each turn's elapsed time and time to first useful output, measured
-when the replay client receives text or a complete tool call. A positive change means
-drafting was slower. The overall ratio divides summed plain request times by summed
-drafted request times. Status polling, tool work and time between requests are excluded.
-Use `--json` on `pair` for integer microseconds and null for unavailable observations.
-
-Capture uses greedy sampling and the recorded reply length. It rejects auxiliary
-traffic, arrival offsets, a busy or previously used server, partial replies and dropped
-verification rounds. Use the same binary and machine for both runs. The digest covers
-the selected workload, model content identity, reported runtime and numerical settings,
-cache policy, lanes, context, memory budget and turn count. Even the same requested
-context can result in different byte budgets. A mismatch or a run without any draft
-verification produces no ratio.
-
-Files contain counters, timings, verification histograms, an opaque run ID, control
-metadata and a completion checksum. No prompts, token IDs, paths, tool arguments or
-conversation names are exported. The checksum detects accidental corruption. It
-does not authenticate measurements from another person. The offline reader limits
-each file to 64 MiB and each line to 64 KiB. Existing output files are preserved.
-
-## Measured results
-
-**OpenCode session 1, 18 December 2026.** On the 48 GB M4 Pro, lookup drafting
-was slower on five of six turns. Turn three saved 368 ms, enough to leave the
-session 48 ms faster in total. This single fixed-length replay gives no reliable
-reason to change defaults. It measures neither edit quality nor concurrent traffic.
-
-| Serial replay | Total request time | Committed tokens |
-| --- | ---: | ---: |
-| [Drafting off](../../qualification/2026-12-18/replay/plain.jsonl) | 27.994 s | 550 |
-| [Lookup](../../qualification/2026-12-18/replay/drafted.jsonl) | 27.945 s | 550 |
-
-Lookup accepted 89 of 145 checked proposals. Both runs used the same release-mode
-candidate, Nuvec 0.21.0, four-bit qwen3.5, one lane, prefix caching, a 10 GiB
-budget and 90,534 tokens of capacity. Each started on a fresh server, plain first.
-Cache counts matched on every turn. An earlier attempt stopped on a control mismatch.
-Even a fixed byte cap can yield a slightly different capacity at startup.
-
-Recompute the comparison offline from the repository root.
-
-```sh
-dir=site/static/qualification/2026-12-18/replay
-mrun bench pair "$dir/plain.jsonl" "$dir/drafted.jsonl" \
-  --expect 5f54852c6bf3710e4c98de1a224f4487744f0f50133acb7ccc8f5f4a55357d7f
-```
-
-**Nuvec 0.21.0 candidate on the 48 GB M4 Pro, 18 December 2026.** The candidate followed the 0.16.0 build’s greedy tokens on 11 prompts per model, up to 256 tokens each. All 2,816 positions matched for qwen3.6 and all 2,719 for qwen3.5. Both used the same 24 GiB ceiling, macOS 27.2.1, four-bit weights and precompiled Metal kernels. A memory refusal before inference was retried with the original ceiling. The comparison covers both the dependency and mrun changes. It measures token agreement only. The qwen3.5 run does not establish performance or fit on a smaller Mac.
-
-[Agreement manifest](../../qualification/2026-12-18/agreement/manifest.json) · [Per-task counts](../../qualification/2026-12-18/agreement/observations/trials.jsonl)
-
-Separate 0.21.0 tests compared cached execution with fresh computation and speculative decoding with plain decoding. **Zero output differences** across the following cases.
-
-| Check | qwen3.6 · 24 GiB | qwen3.5 preview · 11 GiB |
-| --- | --- | --- |
-| Same-schedule cache | 10 cases, 7,329 reused tokens | 10 cases, 7,329 reused tokens |
-| DFlash | 4 cases, 302 accepted tokens | 4 cases, 342 accepted tokens |
-| Prompt lookup | 4 cases, 98 accepted tokens | 4 cases, 169 accepted tokens |
-
-[Exactness manifest](../../qualification/2026-12-18/exactness/manifest.json) · [Per-task counts](../../qualification/2026-12-18/exactness/observations/trials.jsonl). These runs establish numerical behavior for the tested cases. They provide no timing or client edit success rate. The preview remains informational.
-
-Recompute both decisions locally from the checkout.
-
-```sh
-for check in agreement exactness; do
-  dir="site/static/qualification/2026-12-18/$check"
-  python3 scripts/qualify.py report --manifest "$dir/manifest.json" \
-    --observations "$dir/observations" --out "benchmark-results/2026-12-18/$check"
-done
-```
-
-For client edit success, see the [client gate](@/docs/clients.md#client-gate).
-For trial collection, see the [contributor guide](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#client-gate).
-[Earlier measurements](https://github.com/hupe1980/mrun/blob/v0.9.0/site/content/docs/benchmarks.md) cover other builds and workloads.
-
-## Contributed results
-
-To share measurements from your Mac, include the chip, memory, model and benchmark settings. [Hardware report instructions](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#hardware-reports)
+Results are written as `result.json` (versioned schema) and `report.md`.
 
 ## Suites
 
@@ -149,16 +41,40 @@ To share measurements from your Mac, include the chip, memory, model and benchma
 Free memory, swap, power source, Low Power Mode and thermal state are recorded before each server
 runs.
 
-The source repository includes eight recorded conversations in two files. They are excluded from the binary and crate archive. [Replay inputs and attribution](https://github.com/hupe1980/mrun/tree/main/crates/mrun/bench/traces)
+The agent suite needs a trace. The repository has
+[recorded Codex and OpenCode sessions](https://github.com/hupe1980/mrun/tree/main/crates/mrun/bench/traces)
+to start with; you can also [record your own](#your-own-traces).
 
-The agent suite needs `--trace <FILE|DIR>` (a `.jsonl` trace or a
-directory of them, repeatable); `--suite all` without one skips it and says so in the report. See
-[Your own traces](#your-own-traces).
+## Results
+
+Tokens per second for one request on a Mac with M4 Pro and 48 GB, 4-bit models, without speculative decoding:
+
+| Model | Reads a prompt of 1,024 | 8,192 | 32,768 | Writes after 1,024 | 8,192 | 32,768 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.5-9B | 454 | 464 | 407 | 47 | 46 | 39 |
+| Qwen3.6-35B-A3B | 993 | 935 | 670 | 87 | 82 | 69 |
+
+[Speculative decoding](@/docs/how-it-works.md#speculative-decoding) helps most where a reply copies from
+the prompt, as edits do. On the same Mac, against plain decoding:
+
+| Reply | Qwen3.5-9B, DFlash drafter | Qwen3.6-35B-A3B, prompt lookup |
+| --- | ---: | ---: |
+| Code copied with one change | 2.12× | 1.36× |
+| New code | 1.19× | 0.94× |
+| Prose | 0.98× | 0.96× |
+| Short arithmetic answer | 1.78× | 0.93× |
+
+For speeds on an NVIDIA GPU, see [NVIDIA GPUs](@/docs/nvidia.md#tested-on). For how often each
+coding agent finishes its tasks, see the [client gate](@/docs/clients.md#client-gate).
+
+To add your computer, send a
+[hardware report](https://github.com/hupe1980/mrun/blob/main/CONTRIBUTING.md#hardware-reports).
 
 ## Method
 
-- **Same prompts for everyone.** Recorded requests are sent in order, unchanged except for the
-  output limit and streaming, so every server sees byte-identical prompts.
+- **Same prompts for everyone.** By default (`--replies recorded`) recorded requests are sent in
+  order, unchanged except for the output limit and streaming, so every server sees byte-identical
+  prompts. [Own replies](#own-replies) replay the session as a live agent would.
 - **Same work per turn.** In the timing pass each turn generates as many tokens as the recorded
   reply (ignoring end-of-sequence where the server supports it); time to first token is taken at
   the first content event, not at pings or keepalives.
@@ -171,8 +87,10 @@ directory of them, repeatable); `--suite all` without one skips it and says so i
   reports no prompt counts is marked unverified.
 - **Paired comparisons.** Comparisons use per-turn ratios over turns both servers completed (the
   same turn of the same trace), summarized by their geometric mean with a bootstrap 95 % interval
-  (2,000 resamples, fixed seed). The verdict is `mrun-faster` or `mrun-slower` when the interval
-  excludes 1, else `within-noise`. Synthetic cells compare medians.
+  (2,000 resamples, fixed seed). Whole conversations are resampled, because the turns of one
+  conversation are not independent. The verdict is `mrun-faster` or `mrun-slower` when the interval
+  excludes 1, `too-few` below five conversations, else `within-noise`. With several traces, the cell
+  `agent` pairs the turns of all of them. Synthetic cells compare medians.
 - **Each server in its best exact configuration.** Prompt cache enabled as documented, fastest
   lossless state; a lossy default such as 8-bit KV runs as an extra, labeled configuration. Caches
   are cleared before each repetition. Minimum repetitions: agent 3, synthetic 5, cancel 50
@@ -183,41 +101,41 @@ directory of them, repeatable); `--suite all` without one skips it and says so i
   server; lossy state formats are labeled.
 - **Losing cells are always reported.**
 
+### Own replies
+
+A recorded reply is text the server never generated, so no server can reuse its own work across a
+turn. With `--replies own` the next prompt carries the reply the server just gave, and the recorded
+tool results point at that server's call ids.
+
+- **Time to first token only.** Replies stop naturally, up to the client's own output limit (4,096
+  tokens when the recording named none). Lengths differ between servers, so there is no session time.
+- **Forced replies.** A reply that calls other tools than the recording, in another number or order,
+  or with arguments that are not a JSON object, cannot be followed by the recorded results. The
+  recorded reply takes its place and the report counts it as forced.
+- **Similar prompts only.** Turns are paired by position. A turn whose prompt size differs by more
+  than 10 % between mrun and the other server is left out of that pair and counted as drifted.
+- **Separate numbers.** One run uses one mode, named in the report and in `result.json`
+  (`method.replies`). Do not compare a run with own replies to one with recorded replies.
+
+Failed, cut-off and truncated turns still exclude their whole session. Each session is followed by
+one short request per turn for the truncation check, so a run takes longer.
+
 ## Profiles
 
-Profiles ship inside the binary and hold each server's start command, flags, context length and
-cache reset. Unverified profiles are reported but kept out of the headline summary.
+A profile holds a server's start command, flags, context length and cache reset. The profiles for
+llama.cpp, Ollama, oMLX and Splash follow the documentation and source of the release they name.
+Unverified profiles are reported but kept out of the headline summary.
 
 | Profile | Default URL | APIs | Note |
 | --- | --- | --- | --- |
 | `mrun` | `http://127.0.0.1:8484` | Chat, Messages, Responses | — |
-| `llama.cpp` | `http://127.0.0.1:9931` | Chat, Messages, Responses | One slot, GGUF weights |
-| `ollama` | `http://127.0.0.1:11434` | Chat, Messages, Responses | — |
+| `llama.cpp` | `http://127.0.0.1:9931` | Chat, Messages, Responses | 1.2.0, GGUF weights, one slot, MTP drafting; restart by hand between repetitions |
+| `ollama` | `http://127.0.0.1:11434` | Chat, Messages, Responses | 0.40.26, NVFP4 weights on its MLX runner, disk cache off so that a reset clears everything |
 | `mlx-lm` | `http://127.0.0.1:8080` | Chat | Synthetic suite only |
-| `omlx` | `http://127.0.0.1:8000` | Chat, Messages, Responses | RAM and SSD cache |
+| `omlx` | `http://127.0.0.1:8000` | Chat, Messages, Responses | 0.8.9, memory and SSD cache, DFlash drafting; restart by hand between repetitions |
 | `rapid-mlx` | `http://127.0.0.1:8000` | Chat, Messages | **Unverified**; agent suite over Messages |
-| `splash` | `http://127.0.0.1:8000` | Chat | **Unverified**. Runs once with its default 8-bit KV (labeled lossy) and once with bf16 KV |
-
-## Running it
-
-```sh
-mrun bench --suite synthetic
-mrun bench --suite agent --trace ./traces/
-mrun bench --compare --trace ./traces/ \
-  --system mrun=http://127.0.0.1:8484 \
-  --system llama.cpp=http://127.0.0.1:9931,model=qwen3.6
-```
-
-| Flag | Meaning |
-| --- | --- |
-| `--suite <SUITE>` | `agent`, `synthetic`, `cancel` or `all` (default) |
-| `--trace <FILE\|DIR>` | Agent trace; required for the agent suite (repeatable) |
-| `--system <SPEC>` | `NAME=URL[,apis=chat+messages+responses][,model=M][,profile=P]` (default: mrun at `http://127.0.0.1:8484`) |
-| `--compare` | Benchmark several systems one at a time (without `--system`: every bundled profile) |
-| `--reps <N>` | Repetitions; raises the per-suite minimums |
-| `--out <DIR>` | Output directory (default `./mrun-bench/<timestamp>`) |
-
-Results are written as `result.json` (versioned schema) and `report.md`.
+| `splash` | `http://127.0.0.1:8000` | Chat, Messages, Responses | 1.9.2 with bf16 KV, exact cached states and no INT8 prefill; restart by hand between repetitions |
+| `splash-int8` | `http://127.0.0.1:8000` | Chat, Messages, Responses | The same with its default 8-bit KV (labeled lossy) |
 
 ## Your own traces
 
@@ -225,24 +143,37 @@ Results are written as `result.json` (versioned schema) and `report.md`.
 <record.jsonl> --out <trace.jsonl>` turns a recording into a replayable trace (`--tokenizer` for
 exact token counts). Recordings contain your prompts and code and stay on your machine.
 
-## Verify a packed projection on Apple Silicon
-
-Check packed code order and bfloat16 conversion without downloading a model.
+Count a trace's sessions and requests before a long run:
 
 ```sh
-cargo test --locked -p mrun-engine --features engine --test worker packed_single_row_preserves_code_order
-cargo test --locked -p mrun-engine --features engine --test worker bf16_cast_preserves_subnormals
+mrun bench inspect ./traces/        # --json for scripts
 ```
 
-For a real matrix, use the [pinned Qwen3 0.6B four-bit snapshot](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit/tree/73e3e38d981303bc594367cd910ea6eb48349da8).
-The test reads an existing local file. It checks the revision directory and file SHA-256 before loading the first layer’s key projection.
+## Compare two settings
+
+`bench capture` and `bench pair` replay one session under two settings of the same server and
+compare it turn by turn. This example compares [speculative decoding](@/docs/how-it-works.md#speculative-decoding)
+off and on. Start a fresh server for each run, with the same memory budget:
 
 ```sh
-export QWEN3_TEST_SNAPSHOT="$HOME/.cache/huggingface/hub/models--mlx-community--Qwen3-0.6B-4bit/snapshots/73e3e38d981303bc594367cd910ea6eb48349da8"
-NUVEC_PROFILE=1 cargo test --locked -p mrun-engine --features engine \
-  --test worker pinned_qwen3_projection -- --ignored --nocapture
+mrun serve --model qwen3.5 --budget-gib 10 --lanes 1 --speculation off
 ```
 
-Run it alone because profiling and memory counters are shared across threads. The single-token CPU float32 control checks 1,024 outputs twice and requires less than 4 MiB of additional allocator space. The eight-token control checks 8,192 values twice per precision on CPU and Metal. The test requires two packed Metal kernel launches per precision and checks that additional allocator usage peaks within 16 MiB after input setup. The file, host data and model loading are outside that measurement.
+In a second terminal, print the digest of the workload and settings, then replay:
 
-Float32 results should agree exactly. With bfloat16, the CPU reference rounds the product before adding the bias. The Metal reference rounds after addition. Compare each result with its own reference. This check covers a single matrix and gives no decoder throughput or CUDA support verdict.
+```sh
+trace=opencode.jsonl
+digest=$(mrun bench capture --public-trace "$trace" --session 1)
+mrun bench capture --public-trace "$trace" --session 1 --expect "$digest" --out off.jsonl
+```
+
+Restart the server with `--speculation lookup`, then replay again and compare:
+
+```sh
+mrun bench capture --public-trace "$trace" --session 1 --expect "$digest" --out lookup.jsonl
+mrun bench pair off.jsonl lookup.jsonl --expect "$digest"
+```
+
+The table shows each turn's time and its time to first useful output. A capture stops before the
+first prompt when the model, context, budget or other settings differ from the digest. Its file holds
+counters and timings, no prompts or paths.

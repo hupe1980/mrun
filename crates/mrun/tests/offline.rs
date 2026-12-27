@@ -1,4 +1,4 @@
-//! FR-024: every command except `pull` works with the network denied. The hub endpoint and
+//! Every command except `pull` works with the network denied. The hub endpoint and
 //! every proxy point at a closed port, a model is pulled into the cache beforehand, and a
 //! server runs in-process; each command must succeed (and `pull` must fail fast with E050).
 

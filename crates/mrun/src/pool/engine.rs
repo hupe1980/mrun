@@ -1,4 +1,4 @@
-//! The pipeline across the pool's Macs (026 R3): the host's [`PoolEngine`] and every other
+//! The pipeline across the pool's Macs: the host's [`PoolEngine`] and every other
 //! Mac's [`serve_stage`] loop, over the ring.
 //!
 //! The host runs the embeddings, its layers and the head; each stage runs its layers. Every
@@ -17,6 +17,7 @@ use mrun_engine::{
     CancelToken, Checkpoint, CheckpointId, Engine, EngineError, MemoryBudget, ModelInfo,
     NuvecEngine, Pipe, Sampling, Segment, SegmentId, Step, TokenMask,
 };
+use std::sync::mpsc::RecvTimeoutError;
 
 /// How long one transfer on the ring may wait without progress. Long: a stage may compute a
 /// large prefill chunk for many seconds without sending. A Mac gone without closing is found by
@@ -26,13 +27,34 @@ pub const RING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 
 /// Connects rank `rank` of the ring over `nodes` with the pool's `secret`: always authenticated,
 /// and encrypted unless the pool is `unencrypted`, its host's choice (constitution IV). The host
 /// passes the mode to every stage, so all ranks agree.
+///
+/// [`RING_TIMEOUT`] also bounds nuvec's wait for the other ranks, a day too long when one never
+/// comes; so this returns once `give_up` says so, and leaves that wait to its own thread.
 pub fn connect(
     nodes: &[Vec<String>],
     rank: usize,
     secret: &[u8; 32],
     unencrypted: bool,
+    give_up: impl Fn() -> bool,
 ) -> Result<Pipe, String> {
-    Pipe::connect(nodes, rank, secret, !unencrypted, RING_TIMEOUT).map_err(|e| e.to_string())
+    let (nodes, secret) = (nodes.to_vec(), *secret);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(Pipe::connect(
+            &nodes,
+            rank,
+            &secret,
+            !unencrypted,
+            RING_TIMEOUT,
+        ));
+    });
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(pipe) => return pipe.map_err(|e| e.to_string()),
+            Err(RecvTimeoutError::Timeout) if !give_up() => {}
+            Err(_) => return Err("the ring between the Macs did not form".into()),
+        }
+    }
 }
 
 const OP_WORDS: usize = 4;
@@ -485,6 +507,14 @@ mod tests {
         assert_eq!(ring([true, true]), Ok(vec![1, 2, 3, 4]));
         let e = ring([true, false]).unwrap_err();
         assert!(e.contains("does not encrypt"), "{e}");
+    }
+
+    #[test]
+    fn a_ring_whose_other_end_never_comes_is_given_up() {
+        let start = std::time::Instant::now();
+        let give_up = || start.elapsed() > std::time::Duration::from_millis(300);
+        let e = connect(&ports(), 0, &[7; 32], false, give_up).unwrap_err();
+        assert!(e.contains("did not form"), "{e}");
     }
 
     #[test]

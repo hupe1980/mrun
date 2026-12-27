@@ -1,29 +1,32 @@
-# llama.cpp server (llama-server) on its default port 9931: prompt cache reuse on, one slot and
-# mrun's context length. `release` is the build the flags were checked against.
-# Verified 2026-10-17 on the M4 Pro (T022): Homebrew llama.cpp 0.7.0 (build 11669) serves Chat,
-# Messages and Responses, `ignore_eos` in the body; bartowski/Qwen_Qwen3.6-35B-A3B-GGUF Q4_K_M carries
-# the model's MTP (nextn) tensors, so its own MTP speculation runs (`--spec-type draft-mtp`,
-# draft acceptance about 0.8 on a code prompt).
+# llama.cpp server (llama-server) on its default port 9931, one slot and mrun's context length.
+# Checked 2026-12-27 against the docs and source of v1.2.0, the latest stable release and the one
+# Homebrew ships; not run on that release (the last run was 0.7.0, b11669, 2026-10-17):
+# https://github.com/ggml-org/llama.cpp/blob/v1.2.0/tools/server/README.md
+# https://github.com/ggml-org/llama.cpp/blob/v1.2.0/docs/speculative.md
+# - Reuse stays exact: `--cache-reuse` moves cached KV to other positions, which is approximate, so
+#   it is left at its default (off). Context checkpoints and the RAM prompt cache restore states.
+# - `POST /slots/0?action=erase` needs `--slot-save-path` and leaves the RAM prompt cache filled, so
+#   only a restart clears everything.
+# - bartowski/Qwen_Qwen3.6-35B-A3B-GGUF Q4_K_M carries the model's MTP tensors (seen in the run of
+#   2026-10-17). `draft-dflash2` also exists but needs a drafter converted to GGUF by hand; the docs
+#   do not say which of the two is faster.
 name = "llama.cpp"
-release = "0.7.0 (b11669)"
+release = "1.2.0"
 url = "http://127.0.0.1:9931"
 apis = ["chat", "messages", "responses"]
 health = "/health"
 version_path = "/props"
 version_pointer = "/build_info"
 ignore_eos = "body"
-flags = ["-c {context}", "-np 1", "--ctx-checkpoints 32", "--cache-reuse 256", "--cache-ram 8192", "-fa on", "--jinja", "--spec-type draft-mtp"]
+flags = ["-c {context}", "-np 1", "--ctx-checkpoints 32", "--cache-ram 8192", "-fa on", "--jinja", "--spec-type draft-mtp"]
 # Lossless: drafts are verified by the target model.
 speculation = "mtp"
 lanes = 1
-start = "llama-server -m Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf --port 9931 -c {context} -np 1 --ctx-checkpoints 32 --cache-reuse 256 --cache-ram 8192 -fa on --jinja --spec-type draft-mtp (best exact configuration: context checkpoints and RAM prompt cache on, f16 KV, its MTP speculation on)"
+start = "llama-server -m Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf --port 9931 -c {context} -np 1 --ctx-checkpoints 32 --cache-ram 8192 -fa on --jinja --spec-type draft-mtp (best exact configuration: context checkpoints and RAM prompt cache on, f16 KV, its MTP speculation on)"
+manual_reset = "Restart llama-server"
 
 [model]
 name = "Qwen_Qwen3.6-35B-A3B-Q4_K_M"
 format = "gguf"
 bits_per_weight = 4.96
 kv_format = "f16"
-
-[[reset]]
-method = "POST"
-path = "/slots/0?action=erase"

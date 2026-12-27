@@ -1,4 +1,4 @@
-//! Session replay (025): finished requests grouped into sessions and rows from the prompts they
+//! Session replay: finished requests grouped into sessions and rows from the prompts they
 //! share, kept in memory (the last [`HISTORY`]), served at `GET /mrun/sessions` (counters, no
 //! text) and `GET /mrun/requests/{id}/excerpt` (the text around a divergence, decoded on request).
 //!
@@ -128,7 +128,7 @@ fn agent(client: &str) -> bool {
     matches!(client, "claude-cli" | "opencode") || client.starts_with("codex")
 }
 
-/// Whether a miss is worth fixing: the page's `tone() == "attention"` rule (019).
+/// Whether a miss is worth fixing: the page's `tone() == "attention"` rule.
 pub fn worth_fixing(cause: Option<Cause>, message: Option<MessageRef>, unreused: u32) -> bool {
     match cause {
         Some(Cause::Evicted | Cause::Disabled) => true,
@@ -144,7 +144,7 @@ pub fn worth_fixing(cause: Option<Cause>, message: Option<MessageRef>, unreused:
 /// What the run path hands over for a finished request.
 #[derive(Debug)]
 pub struct Finished {
-    /// The pool member that sent the request (026), `None` from this Mac.
+    /// The pool member that sent the request, `None` from this Mac.
     pub member: Option<String>,
     pub client: String,
     pub fingerprint: Fingerprint,
@@ -261,7 +261,7 @@ impl History {
     }
 
     /// The excerpt of request `id` for `member` (`None`: this Mac): a request's text is shown
-    /// only to the Mac that sent it (026 FR-010).
+    /// only to the Mac that sent it.
     pub fn excerpt(&self, id: u64, member: Option<&str>) -> Option<(Value, Arc<Excerpt>)> {
         let kept = self.kept.iter().find(|k| k.id == id)?;
         if kept.record["member"].as_str() != member {
@@ -276,7 +276,7 @@ impl History {
         self.json_filtered(since, now_ms, None)
     }
 
-    /// The sessions and records of one pool member only (026: what its Mac shows).
+    /// The sessions and records of one pool member only (what its Mac shows).
     pub fn json_for(&self, member: Option<&str>, now_ms: u64) -> Value {
         self.json_filtered(None, now_ms, Some(member))
     }

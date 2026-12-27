@@ -1,6 +1,7 @@
 <script lang="ts">
-  // ⌘K: every place and every action by name, like Spotlight for the window (FR-003). ⌘L opens
+  // ⌘K: every place and every action by name, like Spotlight for the window. ⌘L opens
   // it filtered to models (the model picker).
+  import { modal } from "../lib/modal";
   import { tick } from "svelte";
   import Symbol from "./Symbol.svelte";
 
@@ -33,14 +34,11 @@
         onclose();
         c.run();
       }
-    } else if (e.key === "Escape") {
-      onclose();
     }
   }
 </script>
 
-<div class="scrim" role="presentation" onclick={onclose}></div>
-<div class="palette glass" role="dialog" aria-modal="true" aria-label="Command palette">
+<dialog class="palette glass" use:modal={onclose} aria-label="Command palette">
   <div class="field">
     <Symbol name="search" size={16} />
     <input bind:this={input} bind:value={q} oninput={() => (index = 0)} onkeydown={key} placeholder="Search actions, places and models" aria-label="Search" role="combobox" aria-expanded="true" aria-controls="palette-list" />
@@ -56,17 +54,11 @@
       <li class="none">No matches</li>
     {/each}
   </ul>
-</div>
+</dialog>
 
 <style>
-  .scrim {
-    position: fixed;
-    inset: 0;
-    z-index: 70;
-  }
   .palette {
     position: fixed;
-    z-index: 71;
     left: 50%;
     top: 18%;
     transform: translateX(-50%);

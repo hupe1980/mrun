@@ -1,4 +1,4 @@
-//! Safetensors files laid out for mapping (spec 022 R1): MLX writes the header unpadded, so the
+//! Safetensors files laid out for mapping: MLX writes the header unpadded, so the
 //! data starts at an odd offset and no tensor sits on its element size; nuvec then copies the
 //! weights instead of mapping them. Padding the JSON header with spaces (0x20, which the format
 //! allows) so that `8 + header length` is a multiple of [`ALIGN`] aligns every tensor of the
@@ -108,11 +108,7 @@ pub fn original_bytes(path: &Path, pad: u32, mut each: impl FnMut(&[u8])) -> io:
 pub fn original_sha256(path: &Path, pad: u32) -> io::Result<String> {
     let mut hasher = Sha256::new();
     original_bytes(path, pad, |chunk| hasher.update(chunk))?;
-    Ok(hex(&hasher.finalize()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    Ok(crate::util::hex(&hasher.finalize()))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -133,7 +129,7 @@ mod tests {
     }
 
     fn sha(bytes: &[u8]) -> String {
-        hex(&Sha256::digest(bytes))
+        crate::util::hex(&Sha256::digest(bytes))
     }
 
     #[test]

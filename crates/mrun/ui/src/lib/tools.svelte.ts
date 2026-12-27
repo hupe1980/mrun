@@ -1,4 +1,4 @@
-// Tools in mrun's chats (028): the servers of ~/.mrun/mcp.json, shared by Chat and Settings ›
+// Tools in mrun's chats: the servers of ~/.mrun/mcp.json, shared by Chat and Settings ›
 // Tools, and how a call reads as a sentence on its card ("Run cargo test", "Edit src/a.rs").
 
 import { countTokens, host, type BrowserReach, type SearchProvider } from "./api";
@@ -11,7 +11,7 @@ class Tools {
   /** Prompt tokens of each server's tool definitions, for one model. */
   tokens = $state<Record<string, number>>({});
   private countedFor = "";
-  /** Remote hosts the current chat sends tool calls to (the privacy line, FR-008). */
+  /** Remote hosts the current chat sends tool calls to (the privacy line). */
   hosts = $state<string[]>([]);
 
   /** Lists the servers; `start` also starts them for their tools (first open, Refresh). */
@@ -84,7 +84,7 @@ class Tools {
     return null;
   }
 
-  /** Counts each server's definitions with the served model's tokenizer (FR-007). */
+  /** Counts each server's definitions with the served model's tokenizer. */
   async count(model: string) {
     if (!this.list || this.countedFor === model) return;
     this.countedFor = model;
@@ -113,7 +113,7 @@ export function browserReach(command: string): string {
   return `Uses only ${sites.join(", ")} · sandboxed`;
 }
 
-/** The service mrun's `search` sends queries to, from its command line (029). */
+/** The service mrun's `search` sends queries to, from its command line. */
 export function serviceHost(server: McpServer | undefined): string | undefined {
   const cmd = server?.command ?? "";
   if (!cmd.startsWith("mrun mcp serve search")) return undefined;

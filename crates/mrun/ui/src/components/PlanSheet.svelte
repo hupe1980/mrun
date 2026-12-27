@@ -1,7 +1,8 @@
 <script lang="ts">
-  // The plan before anything loads (026 US2): the same ring, each Mac's arc labelled with its
+  // The plan before anything loads: the same ring, each Mac's arc labelled with its
   // layers and memory; the context the pool leaves, the speed for these links, who sets the pace,
   // where prompts go, and the command. Start loads every part at once.
+  import { modal } from "../lib/modal";
   import { host } from "../lib/api";
   import { copyText } from "../lib/clipboard";
   import { bytes, context } from "../lib/format";
@@ -52,15 +53,9 @@
     copied = await copyText(text);
     setTimeout(() => (copied = false), 1500);
   }
-  function key(e: KeyboardEvent) {
-    if (e.key === "Escape" && !busy) onclose();
-  }
 </script>
 
-<svelte:window onkeydown={key} />
-
-<div class="scrim" role="presentation" onclick={() => !busy && onclose()}></div>
-<div class="sheet glass" role="dialog" aria-modal="true" aria-labelledby="plan-title">
+<dialog class="sheet glass" use:modal={() => !busy && onclose()} aria-labelledby="plan-title">
   <header>
     <h1 id="plan-title">{plan.model} on {plan.stages.length} Macs</h1>
     <button class="icon" onclick={onclose} aria-label="Close" disabled={busy}><Symbol name="xmark" size={13} /></button>
@@ -101,20 +96,11 @@
     <button class="btn large" onclick={onclose} disabled={busy}>Cancel</button>
     <button class="btn primary large" onclick={onstart} disabled={!plan.fits || busy}>{busy ? "Loading on every Mac…" : "Start"}</button>
   </footer>
-</div>
+</dialog>
 
 <style>
-  .scrim {
-    position: fixed;
-    inset: 0;
-    max-width: none !important;
-    margin: 0 !important;
-    z-index: 50;
-    background: rgba(0, 0, 0, 0.22);
-  }
   .sheet {
     position: fixed;
-    z-index: 51;
     left: 50%;
     top: 50%;
     transform: translate(-50%, -50%);

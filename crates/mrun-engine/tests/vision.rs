@@ -1,4 +1,4 @@
-//! 009 SC-001: mrun's vision tower against mlx-vlm 0.7.12 on the same patches.
+//! Mrun's vision tower against mlx-vlm 0.7.12 on the same patches.
 //!
 //! `MRUN_VISION_REFS="<model dir>=<reference.safetensors>,…"` (references from
 //! `scripts/gen_vision_reference.py`); without it the test is skipped.
@@ -61,7 +61,7 @@ fn the_tower_matches_mlx_vlm() {
         eprintln!("{dir}: cosine {cosine:.6}, max abs diff {worst:.4} (scale {scale:.2})");
         // bf16 over 27 blocks of different kernels: the embedding matches exactly and block 1
         // to 0.99999; the drift that remains is rounding (0.99954 on Qwen3.6, 0.99840 on
-        // Qwen3.5, whose last block has activations above 1,000).
+        // Qwen3.5, whose last block has activations above 1).
         assert!(cosine >= 0.998, "{dir}: cosine {cosine}");
         assert!(
             worst <= scale / 8.0,
@@ -118,7 +118,7 @@ fn stages_against_mlx_vlm() {
     }
 }
 
-/// 009 SC-002: encoding a Claude-size screenshot (1,568 × 992 → 31 × 49 tokens) and the cap.
+/// Encoding a Claude-size screenshot (1,568 × 992 → 31 × 49 tokens) and the cap.
 #[test]
 #[ignore = "timing on the target Mac: MRUN_VISION_REFS (model dirs)"]
 fn encoding_time() {

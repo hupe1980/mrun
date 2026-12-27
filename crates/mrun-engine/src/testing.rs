@@ -149,7 +149,7 @@ pub fn write_tiny_qwen3_with(dir: &Path, shape: TinyQwen3) -> Result<(), tensor:
     tensor::save_safetensors(&dir.join("model.safetensors"), &refs)
 }
 
-/// Writes a tiny random-weight DFlash drafter (030) for a target of width `hidden` and `vocab`
+/// Writes a tiny random-weight DFlash drafter for a target of width `hidden` and `vocab`
 /// rows that reads the target layers `taps`: 2 layers (a sliding one with window 8, then full
 /// attention), f32, mask token `vocab − 1`.
 pub fn write_tiny_dflash(
@@ -267,7 +267,7 @@ pub fn load_cpu(dir: &Path, budget: Option<u64>) -> Result<NuvecEngine, NuvecLoa
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
                 available: None,
-                estimated: false,
+                source: crate::budget::MemorySource::Metal,
             }),
             overrides: Overrides {
                 budget,

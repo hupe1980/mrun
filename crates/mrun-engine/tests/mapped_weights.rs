@@ -1,4 +1,4 @@
-//! Mapped weights (spec 022 FR-011, SC-002): nuvec maps a safetensors file whose tensors sit on
+//! Mapped weights: nuvec maps a safetensors file whose tensors sit on
 //! their element size and copies one whose data starts off it, as MLX's unpadded headers leave
 //! every mlx-community checkpoint. The same tiny model is loaded on the GPU as committed (MLX's
 //! layout) and with its header padded with spaces (what `mrun pull` writes): the copied load
@@ -39,7 +39,7 @@ fn allocated_after_load(dir: &Path) -> u64 {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
                 available: None,
-                estimated: false,
+                source: mrun_engine::budget::MemorySource::Metal,
             }),
             ..LoadOptions::default()
         },

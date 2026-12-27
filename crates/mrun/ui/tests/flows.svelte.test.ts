@@ -31,8 +31,8 @@ function stubFetch(routes: Record<string, unknown>) {
 
 afterEach(() => vi.unstubAllGlobals());
 
-describe("chat (US2)", () => {
-  it("asks once whether to keep chats, and the answer becomes the setting (FR-010)", async () => {
+describe("chat", () => {
+  it("asks once whether to keep chats, and the answer becomes the setting", async () => {
     const calls = stubFetch({ "/app/state": app(true), "/app/prefs": app(true).prefs, "/v1/models": { defaults: { temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0 }, thinking: true } });
     live.app = app(null);
     live.status = { model: { id: "qwen3.6" }, requests: [] } as any;
@@ -69,7 +69,7 @@ describe("chat (US2)", () => {
   });
 });
 
-describe("first run (US3 AS1, FR-014)", () => {
+describe("first run", () => {
   it("offers the best model already chosen, with the terminal's commands one click away", async () => {
     const entry: ModelEntry = { name: "qwen3.6", alias: "qwen3.6", repo: "r", revision: "x", size: 20 * gib, pulled: false, fit: "fits", verdict: "Fits with 262144 tokens.", max_context: 262144, recommended: true, preview: false, serving: false };
     live.models = [entry];
@@ -85,7 +85,7 @@ describe("first run (US3 AS1, FR-014)", () => {
   });
 });
 
-describe("agents (US4)", () => {
+describe("agents", () => {
   it("shows install and connection state and the refusal reason", async () => {
     stubFetch({
       "/app/agents": [
@@ -106,8 +106,8 @@ describe("agents (US4)", () => {
   });
 });
 
-describe("edit and resend (019 US1)", () => {
-  it("cuts the chat at the edited question and asks again (FR-003, SC-002)", async () => {
+describe("edit and resend", () => {
+  it("cuts the chat at the edited question and asks again", async () => {
     const bodies: any[] = [];
     const sse = (text: string) =>
       [
@@ -152,7 +152,7 @@ describe("edit and resend (019 US1)", () => {
   });
 });
 
-describe("files in the chat (020 US1)", () => {
+describe("files in the chat", () => {
   function server(capacity: number) {
     const bodies: any[] = [];
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
@@ -179,7 +179,7 @@ describe("files in the chat (020 US1)", () => {
     target.dispatchEvent(event);
   };
 
-  it("estimates a dropped file locally and sends it fenced before the question (FR-001–FR-004)", async () => {
+  it("estimates a dropped file locally and sends it fenced before the question", async () => {
     const bodies = server(100_000);
     const { target } = render(Chat, { active: true });
     drop(target.querySelector("section.conversation")!, [new File(["fn main() {}\n"], "main.rs")]);
@@ -198,7 +198,7 @@ describe("files in the chat (020 US1)", () => {
     expect(await violations()).toEqual([]);
   });
 
-  it("keeps a large file for review and refuses an unsupported image (FR-003, SC-003)", async () => {
+  it("keeps a large file for review and refuses an unsupported image", async () => {
     server(50);
     const { target } = render(Chat, { active: true });
     drop(target.querySelector("section.conversation")!, [new File(["x".repeat(4000)], "big.log"), new File([new Uint8Array([1])], "a.png", { type: "image/png" })]);
@@ -209,7 +209,7 @@ describe("files in the chat (020 US1)", () => {
   });
 });
 
-describe("add a model and your code (020 US2, US3)", () => {
+describe("add a model and your code", () => {
   it("shows the CLI's plan before Download, and refuses other input without a request", async () => {
     const calls = stubFetch({
       "/app/plan": { event: "plan", model: "org/coder", repo: "org/coder", revision: "abcdef123", files: 4, bytes: 17 * gib, fit: "fits", verdict: "Fits with 98,304 tokens.", family: "qwen3_moe" },
@@ -236,7 +236,7 @@ describe("add a model and your code (020 US2, US3)", () => {
     expect(await violations()).toEqual([]);
   });
 
-  it("gives code for all three APIs on the live port (FR-007)", async () => {
+  it("gives code for all three APIs on the live port", async () => {
     stubFetch({ "/app/agents": [], "/app/apps": [{ client: "zed", blocks: [{ path: "~/.config/zed/settings.json", note: "merge", text: "{}" }] }] });
     live.app = { ...app(true), server: { port: 9191, running: true, started_by: "ui" } };
     live.status = { model: { id: "qwen3.6" }, requests: [] } as any;
@@ -279,6 +279,32 @@ describe("places keep their state", () => {
     await destroy();
   });
 
+  it("quitting with a rented GPU asks, and can end its billing first", async () => {
+    const { default: App } = await import("../src/App.svelte");
+    const status = { model: { id: "qwen3.6" }, requests: [], pod: { id: "p1", gpu: "NVIDIA L40S", cost_per_hr: 0.86, reachable: true } };
+    const calls = stubFetch({ "/app/state": app(true), "/app/actions": { job: { id: "1", kind: "cloud-down", target: "", state: "done", progress: null, error: null } }, "/mrun/status": status, "/mrun/sessions": { kept: 0, dropped: 0, remote: true, sessions: [], requests: [] }, "/v1/models": { defaults: {}, thinking: true }, "/app/models": [], "/app/agents": [], "/app/apps": [], "/app/chats": [] });
+    live.app = app(true);
+    live.status = status as any;
+    live.reachable = true;
+    live.models = [];
+    sessionStorage.setItem("mrun.token", "0".repeat(64));
+    const { target, destroy } = render(App, {});
+    await settle();
+    const quit = async (answer: string) => {
+      window.dispatchEvent(new CustomEvent("mrun:menu", { detail: { item: "quit" } }));
+      await settle();
+      expect(target.querySelector("dialog")?.textContent).toContain("Quit while the pod runs?");
+      [...target.querySelectorAll<HTMLButtonElement>("dialog button")].find((b) => b.textContent?.trim() === answer)!.click();
+      await settle(12);
+    };
+    const posted = () => calls.filter((c) => c.startsWith("POST /app/")).map((c) => c.slice(10));
+    await quit("Cancel");
+    expect(posted()).toEqual([]);
+    await quit("Stop Pod and Quit");
+    await vi.waitFor(() => expect(posted()).toEqual(["actions", "quit"]));
+    await destroy();
+  });
+
   it("stops polling and releases the visibility listener on teardown", () => {
     vi.useFakeTimers();
     const tick = vi.spyOn(live, "tick").mockResolvedValue(undefined);
@@ -299,8 +325,8 @@ describe("places keep their state", () => {
   });
 });
 
-describe("tools in the chat (028 US1)", () => {
-  it("runs a call only after Allow, sends Deny back as an error, and Always stops asking (SC-001)", async () => {
+describe("tools in the chat", () => {
+  it("runs a call only after Allow, sends Deny back as an error, and Always stops asking", async () => {
     const bodies: any[] = [];
     const calls: any[] = [];
     let n = 0;
@@ -405,7 +431,73 @@ describe("tools in the chat (028 US1)", () => {
   });
 });
 
-describe("Settings › Tools (028 US2, US4)", () => {
+describe("a tool's screenshot (028)", () => {
+  const frame = (e: object) => `event: x\ndata: ${JSON.stringify(e)}`;
+  const call = [
+    frame({ type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 0 } } }),
+    frame({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "browser__browser_screenshot", input: {} } }),
+    frame({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } }),
+    "",
+  ].join("\n\n");
+  const answer = [frame({ type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 0 } } }), frame({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "A red page." } }), frame({ type: "message_delta", delta: { stop_reason: "end_turn" } }), ""].join("\n\n");
+  const list = { path: "/x/mcp.json", errors: [], servers: [{ name: "browser", kind: "stdio", command: "mrun mcp serve browser", sandbox: false, tools: [{ name: "browser_screenshot", qualified: "browser__browser_screenshot", description: "", input_schema: {} }] }] };
+
+  it.each([["text", "image"], ["text"]])("reaches a model that reads %s %s, and shows on the card", async (...modalities) => {
+    document.body.innerHTML = "";
+    const bodies: any[] = [];
+    const urls: string[] = [];
+    const { tools } = await import("../src/lib/tools.svelte");
+    tools.list = null;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      urls.push(url);
+      const ok = (b: unknown, t = "application/json") => new Response(typeof b === "string" ? b : JSON.stringify(b), { status: 200, headers: { "content-type": t } });
+      if (url.startsWith("/app/state")) return ok(app(false));
+      if (url.startsWith("/v1/messages/count_tokens")) return ok({ input_tokens: 1 });
+      if (url.startsWith("/v1/messages")) return bodies.push(JSON.parse(String(init?.body))), ok(bodies.length === 1 ? call : answer, "text/event-stream");
+      if (url.startsWith("/app/mcp/call")) return ok({ text: "the page", is_error: false, images: [{ media: "image/png", data: "iVBORw0KGgo=" }] });
+      if (url.startsWith("/app/mcp")) return ok(list);
+      return ok({ defaults: {}, input_modalities: modalities });
+    });
+    live.app = app(false);
+    live.status = { model: { id: "qwen3.6" }, requests: [] } as any;
+    live.reachable = true;
+    const { target } = render(Chat, { active: true });
+    const until = async (ok: () => boolean) => {
+      for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 0));
+      flushSync();
+    };
+    const button = (label: string) => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
+    target.querySelector<HTMLButtonElement>("button[aria-label^=Tools]")!.click();
+    const on = "[aria-label='Tools for this chat'] input[role=switch]:not([disabled])";
+    await until(() => Boolean(document.querySelector(on)));
+    document.querySelector<HTMLInputElement>(on)!.click();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    flushSync();
+    const composer = target.querySelector<HTMLTextAreaElement>("textarea[aria-label=Message]")!;
+    composer.value = "look";
+    composer.dispatchEvent(new Event("input"));
+    composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await until(() => Boolean(button("Allow")));
+    expect(target.querySelector(".card img")).toBeNull();
+    button("Allow")!.click();
+    await until(() => target.textContent!.includes("A red page."));
+
+    const sees = modalities.includes("image");
+    expect(bodies[1].messages.at(-1).content[0].content).toEqual(
+      sees
+        ? [{ type: "text", text: "the page" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } }]
+        : "the page\n[1 image not sent: the model reads no images]",
+    );
+    const image = target.querySelector<HTMLImageElement>(".card img")!;
+    expect(image.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+    expect(image.alt).toBe("Image 1 of 1 from browser");
+    expect(target.textContent!.includes("The served model reads no images")).toBe(!sees);
+    expect(urls.every((u) => u.startsWith("/"))).toBe(true);
+    expect(await violations()).toEqual([]);
+  });
+});
+
+describe("Settings › Tools", () => {
   it("lists each server with its sandbox and tools, never a secret, and adds mrun's own tools", async () => {
     const { default: Settings } = await import("../src/places/Settings.svelte");
     const { tools } = await import("../src/lib/tools.svelte");

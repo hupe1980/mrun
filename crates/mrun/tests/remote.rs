@@ -1,4 +1,4 @@
-//! Remote GPU mode (013) on loopback: the agent with its stub upstream, the local relay in
+//! Remote GPU mode on loopback: the agent with its stub upstream, the local relay in
 //! front of it, and a mock RunPod v2 endpoint for self-stop. No network.
 
 use axum::Router;
@@ -36,6 +36,7 @@ fn config(stopper: Stopper) -> AgentConfig {
         stopper,
         tick: Duration::from_millis(50),
         load_timeout: Duration::from_secs(60),
+        load_stall: Duration::from_secs(60),
         log_path: None,
         log_max_bytes: mrun::agent::logfile::MAX_BYTES,
     }
@@ -479,9 +480,9 @@ fn runpod_stopper(base: &str) -> Stopper {
     let client = mrun_runpod::Client::with_endpoints(
         mrun_runpod::ApiKey::new("pod-scoped-key"),
         mrun_runpod::Endpoints {
-            rest: format!("{base}/v1"),
             graphql: format!("{base}/graphql"),
             v2: format!("{base}/v2"),
+            ..mrun_runpod::Endpoints::default()
         },
     )
     .unwrap();
@@ -732,4 +733,45 @@ async fn a_failed_agent_reaches_clients_with_its_reason_and_the_relay_saves_the_
         text.contains("the remote model failed to start: cannot start vllm"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn a_prompt_too_long_for_vllm_reaches_clients_as_the_error_they_compact_on() {
+    use mrun::api::model::ApiKind;
+    use mrun::remote::forward::{Options, Upstream, forward};
+    let app = Router::new().fallback(|| async {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": {"message": "This model's maximum context length is 65536 tokens. However, your request has 70000 input tokens.", "type": "BadRequestError"}})),
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let upstream = Upstream::new(&base, TOKEN.into(), None).unwrap();
+    const MESSAGE: &str = "prompt is too long: 70000 tokens > 65536 maximum";
+    for (api, code) in [
+        (ApiKind::Messages, false),
+        (ApiKind::Chat, true),
+        (ApiKind::Responses, true),
+    ] {
+        for stream in [false, true] {
+            let options = Options {
+                api: Some(api),
+                stream,
+                keepalive: Duration::from_secs(10),
+                ..Options::default()
+            };
+            let method = reqwest::Method::POST;
+            let response = forward(&upstream, method, "/v1/x", None, options).await;
+            assert_eq!(response.status(), if stream { 200 } else { 400 });
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains(MESSAGE), "{api:?} {text}");
+            assert_eq!(text.contains("context_length_exceeded"), code, "{text}");
+        }
+    }
+    server.abort();
 }

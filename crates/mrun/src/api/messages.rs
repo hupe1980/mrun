@@ -1,18 +1,19 @@
 //! Anthropic Messages (`POST /v1/messages`, `POST /v1/messages/count_tokens`): decoder and
-//! encoders (002 research §1b).
+//! encoders (research §1b).
 //!
 //! Tool calls are buffered per call (the parser's `buffer_args`), so a call whose arguments do
-//! not parse can still become a plain text block instead of a broken `tool_use` (FR-004).
+//! not parse can still become a plain text block instead of a broken `tool_use`.
 
 use crate::api::decode::{
-    DecodeOptions, ImageSource, arr, check_counts, check_schema, declared, function_tool,
+    Content, DecodeOptions, ImageSource, arr, check_counts, check_schema, declared, function_tool,
     ignore_unknown, join_text_parts, obj, opt_bool, opt_f32, opt_str, opt_u32, raw_args, stops,
-    str_field, text_part, tool_image, user_image,
+    str_field, text_part,
 };
 use crate::api::handler::{self, Api, StreamEncode};
+use crate::api::log;
 use crate::api::model::{
     ApiError, ApiKind, AssistantPart, ChatRequest, ErrorKind, Finish, GenEvent, Message,
-    ReasoningCtl, ResponseFormat, ToolChoice, ToolDef, ToolResult, Usage,
+    ReasoningCtl, ResponseFormat, ToolChoice, ToolDef, Usage,
 };
 use crate::api::sse::{self, new_id};
 use crate::chat::reasoning;
@@ -23,7 +24,7 @@ use axum::extract::rejection::BytesRejection;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
-/// Top-level fields mrun reads or knowingly ignores (Claude Code's included, D055).
+/// Top-level fields mrun reads or knowingly ignores (Claude Code's included).
 pub const KNOWN: &[&str] = &[
     "model",
     "messages",
@@ -46,7 +47,7 @@ pub const KNOWN: &[&str] = &[
     "container",
 ];
 /// `output_config` fields: `format` is enforced; `effort` and `task_budget` are accepted and
-/// ignored (D047).
+/// ignored.
 pub const KNOWN_OUTPUT_CONFIG: &[&str] = &["format"];
 
 pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiError> {
@@ -62,7 +63,7 @@ pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiEr
 
 fn decode_fields(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiError> {
     obj(body, "body")?;
-    // Server-executed features (FR-029): mrun runs nothing on the client's behalf.
+    // Server-executed features: mrun runs nothing on the client's behalf.
     for field in ["mcp_servers", "container"] {
         if !body[field].is_null() {
             return Err(ApiError::invalid(
@@ -80,10 +81,14 @@ fn decode_fields(body: &Value, options: DecodeOptions) -> Result<ChatRequest, Ap
         .to_string();
     match &body["system"] {
         Value::Null => {}
+        Value::String(s) if s.trim().is_empty() => {}
         Value::String(s) => request.system.push(normalize_billing_nonce(s)),
         Value::Array(blocks) => {
             for (i, block) in blocks.iter().enumerate() {
                 let text = str_field(block, "text", &format!("system[{i}]"))?;
+                if text.trim().is_empty() {
+                    continue;
+                }
                 request.system.push(if i == 0 {
                     normalize_billing_nonce(text)
                 } else {
@@ -134,19 +139,16 @@ fn decode_fields(body: &Value, options: DecodeOptions) -> Result<ChatRequest, Ap
         let path = format!("messages[{i}]");
         obj(message, &path)?;
         match str_field(message, "role", &path)? {
-            "user" => user(
-                &message["content"],
-                &path,
-                options,
-                &request.tools,
-                &mut request.messages,
-            )?,
+            "user" => user(&message["content"], &path, options, &mut request)?,
             "assistant" => request
                 .messages
                 .push(assistant(&message["content"], &path)?),
             "system" => {
                 let text = blocks_text(&message["content"], &path)?;
-                request.messages.push(Message::System(text));
+                // Claude Code sends empty ones to carry settings mrun does not use.
+                if !text.trim().is_empty() {
+                    request.messages.push(Message::System(text));
+                }
             }
             other => {
                 return Err(ApiError::invalid(
@@ -157,6 +159,9 @@ fn decode_fields(body: &Value, options: DecodeOptions) -> Result<ChatRequest, Ap
         }
     }
     request.label_new(messages.len().saturating_sub(1) as u32);
+    if request.messages.is_empty() {
+        return Err(ApiError::invalid("messages has no content", "messages"));
+    }
     request.prefill = matches!(request.messages.last(), Some(Message::Assistant(_)));
 
     let choice = &body["tool_choice"];
@@ -183,11 +188,7 @@ fn decode_fields(body: &Value, options: DecodeOptions) -> Result<ChatRequest, Ap
     if let Some(format) = body["output_config"].get("format").filter(|f| !f.is_null()) {
         let schema = format.get("schema").cloned().unwrap_or(Value::Null);
         check_schema(&schema, "output_config.format.schema")?;
-        request.response_format = ResponseFormat::JsonSchema {
-            name: "output".into(),
-            schema,
-            strict: true,
-        };
+        request.response_format = ResponseFormat::JsonSchema(schema);
     }
     // Anthropic requires `max_tokens`; a missing one gets the server default (leniency).
     request.max_output_tokens = opt_u32(body, "max_tokens")?;
@@ -200,7 +201,7 @@ fn decode_fields(body: &Value, options: DecodeOptions) -> Result<ChatRequest, Ap
     Ok(request)
 }
 
-/// FR-025: Claude Code's attribution block carries a per-request nonce (`cch=`) that would
+/// Claude Code's attribution block carries a per-request nonce (`cch=`) that would
 /// defeat all prefix reuse. Its value is replaced by zeros of the same length; nothing else
 /// changes, and only a leading system text starting with the attribution header qualifies.
 pub fn normalize_billing_nonce(text: &str) -> String {
@@ -223,7 +224,7 @@ pub fn normalize_billing_nonce(text: &str) -> String {
     out
 }
 
-/// `thinking`: enabled (with a budget, not enforced) or adaptive turn reasoning on; disabled or
+/// `thinking`: enabled (with a budget) or adaptive turn reasoning on; disabled or
 /// absent off.
 fn thinking(body: &Value) -> ReasoningCtl {
     match body["thinking"]["type"].as_str() {
@@ -247,6 +248,53 @@ fn blocks_text(content: &Value, path: &str) -> Result<String, ApiError> {
     )
 }
 
+/// Stands for a document mrun cannot read, so that the session goes on.
+const DOCUMENT_PLACEHOLDER: &str = "[document omitted: mrun reads text documents only. For a PDF or another file, extract its text with a tool.]";
+
+/// Adds a document, search result or upload to `content` as text; `false`: another block.
+fn attachment(
+    block: &Value,
+    path: &str,
+    options: DecodeOptions,
+    content: &mut Content,
+) -> Result<bool, ApiError> {
+    let kind = block["type"].as_str().unwrap_or_default();
+    if !["document", "search_result", "container_upload"].contains(&kind) {
+        return Ok(false);
+    }
+    let source = &block["source"];
+    // A search result's source is its address.
+    for text in [&block["title"], source, &block["context"]] {
+        if let Some(text) = text.as_str().filter(|t| !t.is_empty()) {
+            content.line(text);
+        }
+    }
+    let body = match kind {
+        "search_result" => &block["content"],
+        _ if source["type"] == "content" => &source["content"],
+        _ if source["type"] == "text" => &source["data"],
+        _ => &Value::Null,
+    };
+    match body {
+        Value::String(text) => content.line(text),
+        Value::Array(parts) => {
+            for (k, part) in parts.iter().enumerate() {
+                if part["type"] == "image" {
+                    let source = ImageSource::anthropic(&part["source"]);
+                    content.tool_image(options, source, &format!("{path}.content[{k}]"))?;
+                } else {
+                    content.line(part["text"].as_str().unwrap_or_default());
+                }
+            }
+        }
+        _ => {
+            log::ignored_field(&format!("{path}.source"));
+            content.line(DOCUMENT_PLACEHOLDER);
+        }
+    }
+    Ok(true)
+}
+
 /// A user message: tool results become tool messages in order; text around them stays user
 /// text at its position. Adjacent text blocks are joined with a newline, as llama.cpp joins
 /// typed text parts (Claude Code sends `<system-reminder>` blocks before the prompt).
@@ -254,88 +302,76 @@ fn user(
     content: &Value,
     path: &str,
     options: DecodeOptions,
-    tools: &[ToolDef],
-    out: &mut Vec<Message>,
+    request: &mut ChatRequest,
 ) -> Result<(), ApiError> {
     let Value::Array(blocks) = content else {
-        out.push(Message::User(blocks_text(content, path)?));
+        Content::of(blocks_text(content, path)?).push_user(request);
         return Ok(());
     };
-    let mut text = String::new();
+    let mut out = Content::default();
     for (j, block) in blocks.iter().enumerate() {
         let bpath = format!("{path}.content[{j}]");
         match block["type"].as_str() {
             Some("text") => {
-                if !text.is_empty() {
-                    text.push('\n');
+                if !out.is_empty() {
+                    out.text.push('\n');
                 }
-                text.push_str(block["text"].as_str().unwrap_or_default());
+                out.text
+                    .push_str(block["text"].as_str().unwrap_or_default());
             }
             Some("image") => {
-                text.push_str(&user_image(
-                    options,
-                    ImageSource::anthropic(&block["source"]),
-                    &bpath,
-                )?);
+                out.user_image(options, ImageSource::anthropic(&block["source"]), &bpath)?;
             }
             Some("tool_result") => {
-                if !text.is_empty() {
-                    out.push(Message::User(std::mem::take(&mut text)));
+                if !out.is_empty() {
+                    std::mem::take(&mut out).push_user(request);
                 }
-                out.push(Message::Tool(tool_result(block, &bpath, options, tools)?));
+                let call_id = str_field(block, "tool_use_id", &bpath)?.to_string();
+                let is_error = block["is_error"].as_bool().unwrap_or(false);
+                tool_result(&block["content"], &bpath, options, &request.tools)?
+                    .push_result(request, call_id, is_error);
             }
+            _ if attachment(block, &bpath, options, &mut out)? => {}
             _ => {
-                return Err(ApiError::invalid(
-                    "only text, image and tool_result blocks are supported in user messages",
-                    bpath,
-                ));
+                return Err(ApiError::invalid("unsupported user content block", bpath));
             }
         }
     }
-    if !text.is_empty() {
-        out.push(Message::User(text));
+    if !out.is_empty() {
+        out.push_user(request);
     }
     Ok(())
 }
 
 fn tool_result(
-    block: &Value,
+    content: &Value,
     path: &str,
     options: DecodeOptions,
     tools: &[ToolDef],
-) -> Result<ToolResult, ApiError> {
-    let call_id = str_field(block, "tool_use_id", path)?.to_string();
-    let mut content = String::new();
-    let mut images_omitted = 0;
-    match &block["content"] {
+) -> Result<Content, ApiError> {
+    let mut out = Content::default();
+    match content {
         Value::Null => {}
-        Value::String(s) => content.push_str(s),
+        Value::String(s) => out.text.push_str(s),
         Value::Array(parts) => {
             for (k, part) in parts.iter().enumerate() {
                 let ppath = format!("{path}.content[{k}]");
                 match part["type"].as_str() {
-                    Some("text") => content.push_str(part["text"].as_str().unwrap_or_default()),
+                    Some("text") => out.text.push_str(part["text"].as_str().unwrap_or_default()),
                     Some("image") => {
-                        let (text, omitted) =
-                            tool_image(options, ImageSource::anthropic(&part["source"]), &ppath)?;
-                        content.push_str(&text);
-                        images_omitted += u32::from(omitted);
+                        out.tool_image(options, ImageSource::anthropic(&part["source"]), &ppath)?;
                     }
-                    // A tool search result (FR-028): the referenced tool's definition is
+                    // A tool search result: the referenced tool's definition is
                     // rendered here, so the tools region and the cached prefix stay unchanged.
                     Some("tool_reference") => {
                         let name = str_field(part, "tool_name", &ppath)?;
-                        let tool = tools.iter().find(|t| t.name == name).ok_or_else(|| {
-                            ApiError::invalid(
-                                format!("Tool reference '{name}' not found in available tools"),
-                                &ppath,
-                            )
-                        })?;
-                        if !content.is_empty() && !content.ends_with('\n') {
-                            content.push('\n');
+                        match tools.iter().find(|t| t.name == name) {
+                            Some(tool) => out.line(&tool.definition().to_string()),
+                            // Its server went away since: the history must stay usable.
+                            None => out.line(&format!("[tool '{name}' is no longer available]")),
                         }
-                        content.push_str(&tool.definition().to_string());
                     }
+                    _ if attachment(part, &ppath, options, &mut out)? => {}
                     _ => {
                         return Err(ApiError::invalid(
                             "unsupported tool_result content block",
@@ -352,12 +388,7 @@ fn tool_result(
             ));
         }
     }
-    Ok(ToolResult {
-        call_id,
-        content,
-        is_error: block["is_error"].as_bool().unwrap_or(false),
-        images_omitted,
-    })
+    Ok(out)
 }
 
 fn assistant(content: &Value, path: &str) -> Result<Message, ApiError> {
@@ -373,7 +404,7 @@ fn assistant(content: &Value, path: &str) -> Result<Message, ApiError> {
             Some("text") => parts.push(AssistantPart::Text(
                 block["text"].as_str().unwrap_or_default().to_string(),
             )),
-            // Any signature is accepted and never checked (FR-016).
+            // Any signature is accepted and never checked.
             Some("thinking") => parts.push(AssistantPart::Reasoning(
                 block["thinking"].as_str().unwrap_or_default().to_string(),
             )),
@@ -383,12 +414,14 @@ fn assistant(content: &Value, path: &str) -> Result<Message, ApiError> {
                 name: str_field(block, "name", &bpath)?.to_string(),
                 raw_args: raw_args(&block["input"]),
             }),
-            _ => {
-                return Err(ApiError::invalid(
-                    "unsupported assistant content block",
-                    bpath,
-                ));
-            }
+            // Anthropic's summary of what came before it.
+            Some("compaction") => parts.push(AssistantPart::Text(
+                block["content"].as_str().unwrap_or_default().to_string(),
+            )),
+            // What another server ran or marked (`server_tool_use`, `web_search_tool_result`,
+            // `mcp_tool_use`): a session that moved here goes on without it.
+            Some(_) => log::ignored_field(&bpath),
+            None => return Err(ApiError::invalid("content block has no type", bpath)),
         }
     }
     Ok(Message::Assistant(parts))
@@ -521,7 +554,7 @@ impl StreamEncoder {
         ));
     }
 
-    /// `tool_use` only when a call was shown as one (FR-004).
+    /// `tool_use` only when a call was shown as one.
     fn stop_reason(&self, reason: Finish) -> &'static str {
         if reason == Finish::ToolCalls && self.valid_calls == 0 {
             stop_reason(Finish::Stop)
@@ -575,7 +608,7 @@ impl StreamEncode for StreamEncoder {
                     return frames;
                 };
                 if !*valid {
-                    // FR-004: an unparseable call is shown as text, never as a broken tool_use.
+                    // An unparseable call is shown as text, never as a broken tool_use.
                     self.text(raw_args, &mut frames);
                     return frames;
                 }
@@ -692,8 +725,7 @@ pub async fn prompt_fit(
     let result = async {
         let body = handler::parse(&handler::body(bytes)?)?;
         // Draft metadata must not populate the ordinary ignored-field log.
-        let request =
-            crate::api::decode::with_images(|| decode_fields(&body, state.decode_options()))?;
+        let request = decode_fields(&body, state.decode_options())?;
         let loaded = handler::accepting(&state)?;
         request.sampling.resolve_valid(loaded.defaults)?;
         let requested = request
@@ -726,7 +758,7 @@ pub async fn count_tokens(
 ) -> Response {
     let result = async {
         let body = handler::parse(&handler::body(bytes)?)?;
-        let request = crate::api::decode::with_images(|| decode(&body, state.decode_options()))?;
+        let request = decode(&body, state.decode_options())?;
         let loaded = handler::ready(&state)?;
         let prepared = crate::api::run::prepare(&loaded, &request).await?;
         Ok::<_, ApiError>(prepared.rendered.prompt.len())
@@ -744,6 +776,113 @@ mod tests {
 
     fn decode_ok(body: Value) -> ChatRequest {
         decode(&body, DecodeOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn documents_and_search_results_are_text() {
+        let pdf = json!({"type": "document", "title": "a.pdf",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}});
+        let request = decode_ok(json!({"messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "read"},
+                {"type": "document", "title": "notes.txt", "context": "from disk",
+                 "source": {"type": "text", "media_type": "text/plain", "data": "line"}},
+                {"type": "search_result", "title": "T", "source": "https://x.example",
+                 "content": [{"type": "text", "text": "found"}]},
+                pdf]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [pdf]}]}]}));
+        assert_eq!(
+            request.messages[0],
+            Message::user_text(format!(
+                "read\nnotes.txt\nfrom disk\nline\nT\nhttps://x.example\nfound\na.pdf\n{DOCUMENT_PLACEHOLDER}"
+            ))
+        );
+        let Message::Tool(result) = &request.messages[2] else {
+            panic!()
+        };
+        assert_eq!(result.content, format!("a.pdf\n{DOCUMENT_PLACEHOLDER}"));
+    }
+
+    #[test]
+    fn blocks_another_server_ran_are_dropped() {
+        let request = decode_ok(json!({"messages": [
+            {"role": "user", "content": "search"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Searching."},
+                {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "x"}},
+                {"type": "web_search_tool_result", "tool_use_id": "s1", "content": []},
+                {"type": "mcp_tool_use", "id": "m1", "name": "x", "server_name": "y", "input": {}},
+                {"type": "compaction", "content": "Summary."}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "z", "content": [
+                {"type": "tool_reference", "tool_name": "gone"}]}]}]}));
+        assert_eq!(
+            request.messages[1],
+            Message::Assistant(vec![
+                AssistantPart::Text("Searching.".into()),
+                AssistantPart::Text("Summary.".into()),
+            ])
+        );
+        let Message::Tool(result) = &request.messages[2] else {
+            panic!()
+        };
+        assert_eq!(result.content, "[tool 'gone' is no longer available]");
+    }
+
+    #[test]
+    fn empty_system_text_is_dropped_everywhere() {
+        let request = decode_ok(
+            json!({"system": [{"type": "text", "text": ""}, {"type": "text", "text": "s"}],
+            "messages": [{"role": "user", "content": "a"}, {"role": "system", "content": []},
+                {"role": "system", "content": " \n"}, {"role": "user", "content": "b"}]}),
+        );
+        assert_eq!(request.system, ["s"]);
+        assert_eq!(
+            request.messages,
+            [Message::user_text("a"), Message::user_text("b")]
+        );
+        assert_eq!(request.api_index, [0, 3]);
+        let empty = json!({"messages": [{"role": "system", "content": ""}]});
+        assert!(decode(&empty, DecodeOptions::default()).is_err());
+    }
+
+    #[test]
+    fn images_keep_their_place_in_the_text() {
+        use base64::Engine;
+        let png = crate::chat::image::tests::png(64, 64, [1, 2, 3, 255]);
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        let image = json!({"type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": data}});
+        let options = DecodeOptions {
+            vision: Some(32),
+            ..Default::default()
+        };
+        let request = decode(
+            &json!({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "a \u{E003}"}, image,
+                    {"type": "text", "text": "b"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t", "name": "Read", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t", "content": [image]},
+                    {"type": "text", "text": "see"}, image]}]}),
+            options,
+        )
+        .unwrap();
+        let placed: Vec<(usize, usize)> =
+            request.images.iter().map(|i| (i.message, i.at)).collect();
+        assert_eq!(placed, [(0, 5), (2, 0), (3, 3)]);
+        assert_eq!(request.messages[0], Message::user_text("a \u{E003}\nb"));
+    }
+
+    #[test]
+    fn private_use_characters_are_ordinary_text() {
+        // U+E003 stood for an image once: a file that contains it broke the session.
+        let text = "icon \u{E003}\u{E000} \u{F489}";
+        let request = decode_ok(json!({"messages": [{"role": "user", "content": text}]}));
+        assert_eq!(request.messages, [Message::user_text(text)]);
     }
 
     #[test]

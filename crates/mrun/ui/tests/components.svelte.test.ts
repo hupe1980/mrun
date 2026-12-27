@@ -6,7 +6,7 @@ import Message from "../src/components/Message.svelte";
 import ReuseRibbon from "../src/components/ReuseRibbon.svelte";
 import { render, violations } from "./dom";
 
-describe("reuse ribbon (SC-002)", () => {
+describe("reuse ribbon", () => {
   it("shows the server's numbers and cause exactly", async () => {
     const { target } = render(ReuseRibbon, {
       cached: 14212,
@@ -44,10 +44,10 @@ describe("markdown from the model", () => {
   });
 });
 
-describe("a reply that shows its work (019 US1)", () => {
+describe("a reply that shows its work", () => {
   afterEach(() => vi.useRealTimers());
 
-  it("ticks seconds and tokens while thinking, with a preview line (FR-001, SC-001)", () => {
+  it("ticks seconds and tokens while thinking, with a preview line", () => {
     vi.useFakeTimers();
     vi.setSystemTime(100_000);
     const message = $state({ role: "assistant" as const, text: "", reasoning: "First idea.\nChecking the cache rule", reasoning_started: 100_000, reasoning_tokens: 1104 });
@@ -60,7 +60,7 @@ describe("a reply that shows its work (019 US1)", () => {
     expect(target.querySelector(".thought")?.textContent).toContain("Thinking · 23 s · 1,500 tokens");
   });
 
-  it("offers Copy and Regenerate on the last reply, Edit on a question (FR-002, FR-003, SC-002)", async () => {
+  it("offers Copy and Regenerate on the last reply, Edit on a question", async () => {
     let regenerated = 0;
     const reply = render(Message, { message: { role: "assistant", text: "Done." }, last: true, onregenerate: () => regenerated++ });
     const labels = [...reply.target.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"));
@@ -91,7 +91,7 @@ describe("a reply that shows its work (019 US1)", () => {
   });
 });
 
-describe("chat message stats (FR-008)", () => {
+describe("chat message stats", () => {
   it("leads with reuse, then timing, then why it stopped", async () => {
     const { target } = render(Message, {
       message: {

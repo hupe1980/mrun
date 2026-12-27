@@ -1,4 +1,4 @@
-//! 020 SC-005: every API path the "Your code" snippets (`ui/src/lib/snippets.ts`) call is a
+//! Every API path the "Your code" snippets (`ui/src/lib/snippets.ts`) call is a
 //! route the server serves (the `.route("…"` literals of `src/api/mod.rs`).
 
 use std::collections::BTreeSet;
@@ -48,7 +48,7 @@ fn every_snippet_path_is_a_served_route() {
         "{served:?}"
     );
     let used = api_paths(&read("ui/src/lib/snippets.ts"));
-    // The three APIs of research R5.
+    // The three APIs.
     for path in ["/v1/messages", "/v1/chat/completions", "/v1/responses"] {
         assert!(used.contains(path), "snippets.ts has no {path}: {used:?}");
     }

@@ -1,4 +1,4 @@
-//! The DFlash drafter never changes output (030 SC-001): on the tiny fixtures with a
+//! The DFlash drafter never changes output: on the tiny fixtures with a
 //! random-weight drafter, on the CPU and Metal, greedy and seeded, rounds of drafts (the
 //! drafter's own, and right or wrong ones to reach every kept length) decode exactly the tokens
 //! serial decoding samples, through segments, lanes and a cancelled chunk; and the drafter's
@@ -60,13 +60,13 @@ fn load(name: &str, device: Device, drafter: Option<&Path>) -> NuvecEngine {
             backend: if device == Device::Cpu {
                 mrun_engine::tensor::Backend::Cpu
             } else {
-                mrun_engine::tensor::Backend::Metal
+                mrun_engine::tensor::Backend::GPU
             },
             fallback_device: Some(DeviceMemory {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
                 available: None,
-                estimated: false,
+                source: mrun_engine::budget::MemorySource::Metal,
             }),
             drafter: drafter.map(Path::to_path_buf),
             ..LoadOptions::default()
@@ -242,7 +242,7 @@ fn a_mismatched_drafter_is_refused() {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
                 available: None,
-                estimated: false,
+                source: mrun_engine::budget::MemorySource::Metal,
             }),
             drafter: Some(dir.path().to_path_buf()),
             ..LoadOptions::default()

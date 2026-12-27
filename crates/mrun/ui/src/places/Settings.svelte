@@ -1,7 +1,9 @@
 <script lang="ts">
-  // Settings, a sheet opened with ⌘, (FR-001, US6): few settings and strong defaults. Server
+  // Settings, a sheet opened with ⌘,: few settings and strong defaults. Server
   // settings are shown with their source and edited in config.toml, which mrun never writes
-  // (D066): one settings source for the CLI and the UI.
+  //: one settings source for the CLI and the UI.
+  import { here } from "../lib/machine";
+  import { modal } from "../lib/modal";
   import { ask } from "../lib/ask.svelte";
   import { onMount, untrack } from "svelte";
   import Symbol from "../components/Symbol.svelte";
@@ -55,7 +57,7 @@
     });
   });
 
-  // The RunPod key (024 US3): where it comes from; added and removed here, kept in the Keychain.
+  // The RunPod key: where it comes from; added and removed here, kept in the Keychain.
   const keySource = $derived(live.cloud?.status.key ?? null);
   let addingKey = $state(false);
   let secret = $state("");
@@ -83,7 +85,7 @@
   }
 
   async function deleteAll() {
-    if (!(await ask("Delete all chats kept on this Mac?", "Delete All", { detail: "This cannot be undone.", destructive: true }))) return;
+    if (!(await ask(`Delete all chats kept on ${here}?`, "Delete All", { detail: "This cannot be undone.", destructive: true }))) return;
     deleted = (await host.deleteAllChats().catch(() => ({ deleted: 0 }))).deleted;
   }
 
@@ -106,10 +108,10 @@
       if (!s) return [];
       // `no-cache` unset or false: the cache is on.
       let value = key === "serve.no-cache" ? (s.value === true ? "off" : "on") : shown(s.value);
-      // Lanes (011): what the running server chose when left automatic.
+      // Lanes: what the running server chose when left automatic.
       const lanes = live.status?.lanes?.configured;
       if (key === "serve.lanes" && s.value == null && lanes) value = `automatic (${lanes})`;
-      // Speculation (030): who drafts on the running server.
+      // Speculation: who drafts on the running server.
       const drafter = live.status?.speculation?.drafter;
       if (key === "serve.speculation" && drafter)
         value = `${value} (${drafter === "dflash" ? "DFlash drafter" : "prompt lookup"})`;
@@ -130,8 +132,7 @@
   }
 </script>
 
-<div class="scrim" role="presentation" onclick={onclose}></div>
-<div class="sheet glass" role="dialog" aria-modal="true" aria-label="Settings">
+<dialog class="sheet glass" use:modal={onclose} aria-label="Settings">
   <header>
     <div class="tabs" role="tablist">
       {#each [["general", "General", "settings"], ["server", "Server", "now"], ["tools", "Tools", "tool"], ["about", "About", "bolt"]] as [id, label, icon] (id)}
@@ -150,9 +151,9 @@
           <input type="checkbox" role="switch" checked={prefs?.open_at_login ?? false} onchange={(e) => setPref("open_at_login", (e.currentTarget as HTMLInputElement).checked)} /></label>
         <label class="row"><span>Show in menu bar<small>The model’s state and memory at a glance while mrun runs. Closing the window quits mrun and ejects the model it started.</small></span>
           <input type="checkbox" role="switch" checked={prefs?.menu_bar ?? true} onchange={(e) => setPref("menu_bar", (e.currentTarget as HTMLInputElement).checked)} /></label>
-        <label class="row"><span>Keep chats on this Mac<small>Saved in ~/.mrun/chats, never anywhere else.</small></span>
+        <label class="row"><span>Keep chats on {here}<small>Saved in ~/.mrun/chats, never anywhere else.</small></span>
           <input type="checkbox" role="switch" checked={prefs?.keep_chats === true} onchange={(e) => setPref("keep_chats", (e.currentTarget as HTMLInputElement).checked)} /></label>
-        <div class="row"><span>RunPod key<small>{keySource === "keychain" ? "In your Keychain. Used to rent GPUs from Models." : keySource === "env" ? "From RUNPOD_API_KEY." : keySource === "dotenv" ? "From ./.env." : "Not set. Needed to rent a GPU from Models."}</small></span>
+        <div class="row"><span>RunPod key<small>{keySource === "keychain" ? "In your Keychain. Used to rent GPUs from Models." : keySource === "env" ? "From RUNPOD_API_KEY." : "Not set. Needed to rent a GPU from Models."}</small></span>
           {#if keySource === "keychain"}
             <button class="btn" disabled={keyBusy} onclick={removeKey}>Remove</button>
           {:else if keySource === null && !addingKey}
@@ -167,11 +168,11 @@
           </form>
           {#if keyError}<p class="key-error" role="alert">{keyError}</p>{/if}
         {/if}
-        <div class="row"><span>Kept chats<small>{deleted !== null ? `${deleted} deleted.` : "Remove every chat saved on this Mac."}</small></span>
+        <div class="row"><span>Kept chats<small>{deleted !== null ? `${deleted} deleted.` : `Remove every chat saved on ${here}.`}</small></span>
           <button class="btn danger" onclick={deleteAll}>Delete All Chats…</button></div>
       </section>
       <p class="privacy"><Symbol name={live.remote ? "cloud" : "lock"} size={13} />
-        {#if live.remote}Remote mode is on: prompts go to your RunPod pod.{:else}Runs on this Mac. Nothing leaves it: no account, no telemetry, no update checks.{/if}
+        {#if live.remote}Remote mode is on: prompts go to your RunPod pod.{:else}Runs on {here}. Nothing leaves it: no account, no telemetry, no update checks.{/if}
       </p>
     {:else if pane === "server"}
       <section class="form">
@@ -238,18 +239,11 @@
       </section>
     {/if}
   </div>
-</div>
+</dialog>
 
 <style>
-  .scrim {
-    position: fixed;
-    inset: 0;
-    z-index: 60;
-    background: rgba(0, 0, 0, 0.18);
-  }
   .sheet {
     position: fixed;
-    z-index: 61;
     left: 50%;
     top: 64px;
     transform: translateX(-50%);

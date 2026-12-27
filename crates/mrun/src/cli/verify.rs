@@ -1,4 +1,4 @@
-//! `mrun verify <model>`: re-hashes every file against the manifest (FR-004). A passing run also
+//! `mrun verify <model>`: re-hashes every file against the manifest. A passing run also
 //! refreshes the recorded modification times, so a file that was only touched reads `ready`
 //! again.
 
@@ -20,7 +20,7 @@ pub fn verify_model(paths: &Paths, name: &str) -> Result<usize, CliError> {
         manifest.files.len(),
         hub::human_bytes(manifest.size())
     ));
-    let problems = verify::full_check_with(&manifest, &dir, true);
+    let problems = verify::full_check(&manifest, &dir, true);
     if !problems.is_empty() {
         return Err(verify::corrupt_error(&manifest, &problems));
     }

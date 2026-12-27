@@ -1,6 +1,6 @@
 # The reference MLX server (mlx_lm.server), prompt cache defaults. It serves Chat Completions only
 # (no Messages, no Responses), so it runs the synthetic chat cells and no agent cells.
-# Verified 2026-10-17 on the M4 Pro (T022): mlx-lm 0.32.2 (mlx 0.32.4), Chat Completions only.
+# Verified 2026-10-17 on the M4 Pro: mlx-lm 0.32.2 (mlx 0.32.4), Chat Completions only.
 name = "mlx-lm"
 release = "0.32.2"
 url = "http://127.0.0.1:8080"

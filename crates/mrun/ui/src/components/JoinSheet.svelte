@@ -1,7 +1,8 @@
 <script lang="ts">
-  // Joining a pool (026 US1), like pairing AirDrop or Bluetooth: both Macs show the same six
+  // Joining a pool, like pairing AirDrop or Bluetooth: both Macs show the same six
   // digits. The member confirms they match what the host shows; the host admits the Mac it sees.
   // A Mac in between would show other digits. What lending means is said before anyone agrees.
+  import { modal } from "../lib/modal";
   import { bytes } from "../lib/format";
   import { owner } from "../lib/pool";
   import Symbol from "./Symbol.svelte";
@@ -33,15 +34,9 @@
   } = $props();
 
   const digits = $derived(code.split(""));
-  function key(e: KeyboardEvent) {
-    if (e.key === "Escape") onno();
-  }
 </script>
 
-<svelte:window onkeydown={key} />
-
-<div class="scrim" role="presentation" onclick={onno}></div>
-<div class="sheet glass" role="dialog" aria-modal="true" aria-labelledby="join-title" aria-describedby="join-code">
+<dialog class="sheet glass" use:modal={onno} aria-labelledby="join-title" aria-describedby="join-code">
   <div class="mark" aria-hidden="true"><Symbol name="pool" size={30} weight={1.6} /></div>
   {#if side === "member"}
     <h1 id="join-title">Join {pool}?</h1>
@@ -72,20 +67,11 @@
       {#if busy}{side === "member" ? "Waiting for the host…" : "Admitting…"}{:else}{side === "member" ? "The Codes Match" : "Admit"}{/if}
     </button>
   </footer>
-</div>
+</dialog>
 
 <style>
-  .scrim {
-    position: fixed;
-    inset: 0;
-    max-width: none !important;
-    margin: 0 !important;
-    z-index: 50;
-    background: rgba(0, 0, 0, 0.22);
-  }
   .sheet {
     position: fixed;
-    z-index: 51;
     left: 50%;
     top: 50%;
     transform: translate(-50%, -50%);

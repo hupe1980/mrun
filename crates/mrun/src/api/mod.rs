@@ -29,8 +29,9 @@ use serde_json::json;
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Builds the router. Query strings (`?beta=true`) and `anthropic-beta` headers are accepted on
-/// every route (002 FR-017): nothing rejects them.
+/// every route: nothing rejects them.
 pub fn router(state: ServerState) -> Router {
+    let port = state.addr.port();
     Router::new()
         .route("/health", get(health))
         .route("/api/hello", head(hello).get(hello))
@@ -67,10 +68,9 @@ pub fn router(state: ServerState) -> Router {
         )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), pool_relay))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            loopback_guard,
-        ))
+        .layer(middleware::from_fn(move |request, next| {
+            loopback_guard(port, request, next)
+        }))
         .with_state(state)
 }
 
@@ -116,7 +116,7 @@ async fn hello() -> StatusCode {
 }
 
 /// A pool member's agents reach the pool's model: while this Mac lends its memory to a pool, its
-/// API calls (and its own sessions) go to the host (026 FR-005).
+/// API calls (and its own sessions) go to the host.
 async fn pool_relay(State(state): State<ServerState>, request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let sessions = path == "/mrun/sessions" || path.starts_with("/mrun/requests/");
@@ -148,14 +148,9 @@ async fn pool_relay(State(state): State<ServerState>, request: Request, next: Ne
     .await
 }
 
-/// Accepts only loopback `Host` values with the server port and no foreign browser `Origin`
-/// (002 FR-012). Rejections are 403 before any work; no CORS headers are ever sent.
-async fn loopback_guard(
-    State(state): State<ServerState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let port = state.addr.port();
+/// Accepts only loopback `Host` values with the server port and no foreign browser `Origin`.
+/// Rejections are 403 before any work; no CORS headers are ever sent.
+pub(crate) async fn loopback_guard(port: u16, request: Request, next: Next) -> Response {
     let host = request
         .headers()
         .get(header::HOST)

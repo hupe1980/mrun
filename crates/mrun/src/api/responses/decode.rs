@@ -4,17 +4,17 @@
 use super::naming::TOOL_SEARCH;
 use crate::api::chat_completions::openai_effort;
 use crate::api::decode::{
-    DecodeOptions, arr, check_counts, function_tool, join_text_parts, obj, openai_image_url,
-    openai_tool_choice, openai_user_content, opt_bool, opt_f32, opt_str, opt_u32, raw_args,
-    response_format, str_field, text_part, tool_image,
+    Content, DecodeOptions, arr, check_counts, check_tool, function_tool, join_text_parts, obj,
+    openai_tool_choice, openai_tool_content, openai_user_content, opt_bool, opt_f32, opt_str,
+    opt_u32, raw_args, response_format, str_field, text_part,
 };
 use crate::api::model::{
-    ApiError, ApiKind, AssistantPart, ChatRequest, Message, NAMESPACE_SEP, ToolDef, ToolResult,
+    ApiError, ApiKind, AssistantPart, ChatRequest, Message, NAMESPACE_SEP, ToolChoice, ToolDef,
 };
 use crate::chat::reasoning;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-/// Top-level fields mrun reads, rejects or knowingly ignores (Codex's included, FR-042); any
+/// Top-level fields mrun reads, rejects or knowingly ignores (Codex's included); any
 /// other is logged `ignored-field`.
 pub const KNOWN: &[&str] = &[
     "model",
@@ -64,6 +64,7 @@ pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiEr
         request.system.push(instructions.to_string());
     }
 
+    let mut offered = Vec::new();
     if let Some(tools) = body.get("tools").filter(|t| !t.is_null()) {
         for (i, tool) in arr(tools, "tools")?.iter().enumerate() {
             let path = format!("tools[{i}]");
@@ -72,7 +73,7 @@ pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiEr
                 "function" => request
                     .tools
                     .push(function_tool(tool, &path, "parameters", None)?),
-                // MCP and sub-agent tools (FR-027): flattened to `<namespace>__<tool>`.
+                // MCP and sub-agent tools: flattened to `<namespace>__<tool>`.
                 "namespace" => {
                     let namespace = str_field(tool, "name", &path)?;
                     for (j, inner) in arr(&tool["tools"], &format!("{path}.tools"))?
@@ -89,7 +90,7 @@ pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiEr
                     }
                 }
                 // Codex's client-executed tool search: the model calls it like a function; the
-                // call goes back as a `tool_search_call` item (FR-028).
+                // call goes back as a `tool_search_call` item.
                 "tool_search" => request.tools.push(ToolDef {
                     name: TOOL_SEARCH.into(),
                     description: tool["description"]
@@ -103,17 +104,22 @@ pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiEr
                     },
                     ..Default::default()
                 }),
-                web if web.starts_with("web_search") => {
-                    // A hosted tool mrun cannot run: dropped so the request still works.
-                    eprintln!("mrun: tool-dropped (web_search)");
+                // Codex's `apply_patch`: the model writes free text, passed on as it is.
+                "custom" => request.tools.push(custom_tool(tool, &path)?),
+                // Hosted tools Codex offers by default and mrun cannot run: dropped so the
+                // request still works.
+                hosted if hosted.starts_with("web_search") || hosted == "image_generation" => {
+                    eprintln!("mrun: tool-dropped ({hosted})");
+                    continue;
                 }
                 other => {
                     return Err(ApiError::invalid(
-                        format!("tool type '{other}' is not supported; only function, namespace and tool_search tools are"),
+                        format!("tool type '{other}' is not supported; only function, custom, namespace and tool_search tools are"),
                         format!("{path}.type"),
                     ));
                 }
             }
+            offered.push(echoed_tool(tool));
         }
     }
 
@@ -141,7 +147,7 @@ pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiEr
     request.sampling.top_p = opt_f32(body, "top_p")?;
     request.sampling.repetition_penalty = opt_f32(body, "repetition_penalty")?;
     // Codex always sends `reasoning` (without an effort for unknown models): no effort means the
-    // model's default, thinking on (D063); `none`/`minimal` turn it off.
+    // model's default, thinking on; `none`/`minimal` turn it off.
     request.reasoning = match &body["reasoning"] {
         Value::Null => openai_effort(None),
         reasoning => {
@@ -150,7 +156,93 @@ pub fn decode(body: &Value, options: DecodeOptions) -> Result<ChatRequest, ApiEr
         }
     };
     request.stream = opt_bool(body, "stream")?.unwrap_or(false);
+    let choice = &body["tool_choice"];
+    let choice = match &request.tool_choice {
+        ToolChoice::Named(name) => json!({"type": choice["type"], "name": name}),
+        _ if choice.is_null() => "auto".into(),
+        _ => choice.clone(),
+    };
+    request.echo = Map::from_iter([
+        ("tools".into(), Value::Array(offered)),
+        ("tool_choice".into(), choice),
+        (
+            "parallel_tool_calls".into(),
+            request.parallel_tool_calls.into(),
+        ),
+        ("metadata".into(), metadata(&body["metadata"])?),
+    ]);
     Ok(request)
+}
+
+/// A tool as the response object repeats it: as sent, a function with the fields the API always
+/// has (`parameters`, `strict`, `description`) at what mrun uses without them.
+fn echoed_tool(tool: &Value) -> Value {
+    let mut tool = tool.clone();
+    if tool["type"] == "namespace" {
+        if let Some(tools) = tool["tools"].as_array_mut() {
+            for inner in tools {
+                *inner = echoed_tool(inner);
+            }
+        }
+    } else if tool["type"] == "function" {
+        if tool["parameters"].is_null() {
+            tool["parameters"] = json!({"type": "object", "properties": {}});
+        }
+        if !tool["strict"].is_boolean() {
+            tool["strict"] = false.into();
+        }
+        if tool["description"].is_null() {
+            tool["description"] = Value::Null;
+        }
+    }
+    tool
+}
+
+/// `metadata` within the API's limits: 16 pairs of strings, keys to 64 characters, values to 512.
+fn metadata(value: &Value) -> Result<Value, ApiError> {
+    if value.is_null() {
+        return Ok(json!({}));
+    }
+    let map = obj(value, "metadata")?;
+    if map.len() > 16 || map.keys().any(|k| k.chars().count() > 64) {
+        return Err(ApiError::invalid(
+            "metadata holds at most 16 keys of at most 64 characters",
+            "metadata",
+        ));
+    }
+    for (key, value) in map {
+        if value.as_str().is_none_or(|v| v.chars().count() > 512) {
+            return Err(ApiError::invalid(
+                "a metadata value is a string of at most 512 characters",
+                format!("metadata.{key}"),
+            ));
+        }
+    }
+    Ok(value.clone())
+}
+
+/// A `custom` tool as a function of one string, `input`. The grammar its input must follow is
+/// shown to the model, not enforced.
+fn custom_tool(tool: &Value, path: &str) -> Result<ToolDef, ApiError> {
+    let mut description = opt_str(tool, "description", path)?
+        .unwrap_or_default()
+        .to_string();
+    if let Some(definition) = tool["format"]["definition"].as_str() {
+        let syntax = tool["format"]["syntax"].as_str().unwrap_or("grammar");
+        description.push_str(&format!(
+            "\n\n`input` must match this {syntax} grammar:\n{definition}"
+        ));
+    }
+    let def = ToolDef {
+        name: str_field(tool, "name", path)?.to_string(),
+        description,
+        schema: json!({"type": "object", "properties": {"input": {"type": "string"}},
+            "required": ["input"], "additionalProperties": false}),
+        custom: true,
+        ..Default::default()
+    };
+    check_tool(&def, path)?;
+    Ok(def)
 }
 
 /// Input items in order; consecutive assistant output (reasoning, messages, function calls)
@@ -194,18 +286,19 @@ fn decode_items(
                     }
                     "user" | "system" | "developer" => {
                         flush(&mut assistant, &mut request.messages);
-                        let text = if role == "user" {
+                        if role == "user" {
                             openai_user_content(
                                 &item["content"],
                                 &path,
                                 options,
                                 &["input_text", "output_text", "text"],
                             )?
-                        } else {
-                            content_text(&item["content"], &path, false)?
-                        };
-                        if role == "user" {
-                            request.messages.push(Message::User(text));
+                            .push_user(request);
+                            continue;
+                        }
+                        let text = content_text(&item["content"], &path, false)?;
+                        if text.trim().is_empty() {
+                            // An empty system message says nothing; some templates refuse it.
                         } else if request.messages.is_empty() {
                             request.system.push(text);
                         } else {
@@ -231,6 +324,13 @@ fn decode_items(
                     id: str_field(item, "call_id", &path)?.to_string(),
                     name,
                     raw_args,
+                });
+            }
+            "custom_tool_call" => {
+                assistant.push(AssistantPart::ToolCall {
+                    id: str_field(item, "call_id", &path)?.to_string(),
+                    name: str_field(item, "name", &path)?.to_string(),
+                    raw_args: json!({"input": item["input"]}).to_string(),
                 });
             }
             "tool_search_call" => {
@@ -279,28 +379,18 @@ fn decode_items(
                         request.tools.push(tool);
                     }
                 }
-                request.messages.push(Message::Tool(ToolResult {
-                    call_id,
-                    content: content.trim_end().to_string(),
-                    is_error: false,
-                    images_omitted: 0,
-                }));
+                Content::of(content.trim_end()).push_result(request, call_id, false);
             }
             "reasoning" => {
                 if let Some(text) = reasoning_text(item) {
                     assistant.push(AssistantPart::Reasoning(text));
                 }
             }
-            "function_call_output" => {
+            "function_call_output" | "custom_tool_call_output" => {
                 flush(&mut assistant, &mut request.messages);
                 let call_id = str_field(item, "call_id", &path)?.to_string();
-                let (content, images_omitted) = output_content(&item["output"], &path, options)?;
-                request.messages.push(Message::Tool(ToolResult {
-                    call_id,
-                    content,
-                    is_error: false,
-                    images_omitted,
-                }));
+                openai_tool_content(&item["output"], &format!("{path}.output"), options)?
+                    .push_result(request, call_id, false);
             }
             "item_reference" => {
                 return Err(ApiError::invalid(
@@ -308,12 +398,9 @@ fn decode_items(
                     path,
                 ));
             }
-            other => {
-                return Err(ApiError::invalid(
-                    format!("input item type '{other}' is not supported"),
-                    format!("{path}.type"),
-                ));
-            }
+            // What another server ran or stored (`web_search_call`, `compaction`): a session
+            // that moved here goes on without it.
+            _ => crate::api::log::ignored_field(&path),
         }
         if assistant_was_empty && !assistant.is_empty() {
             assistant_start = i as u32;
@@ -340,7 +427,6 @@ fn label(request: &mut ChatRequest, index: u32, assistant_start: u32) {
     }
 }
 
-/// A function tool, flattened into `namespace` when it came from one.
 /// Reasoning text of a replayed item: from mrun's `encrypted_content`, else from
 /// `reasoning_text` content; another provider's blob is dropped.
 fn reasoning_text(item: &Value) -> Option<String> {
@@ -360,7 +446,7 @@ fn reasoning_text(item: &Value) -> Option<String> {
 }
 
 /// Message content: a string, or text parts joined. Media in user content is refused with its
-/// path (FR-020).
+/// path.
 fn content_text(content: &Value, path: &str, user: bool) -> Result<String, ApiError> {
     join_text_parts(
         content,
@@ -371,46 +457,4 @@ fn content_text(content: &Value, path: &str, user: bool) -> Result<String, ApiEr
         },
         "only text content is supported here (images go in user messages)",
     )
-}
-
-/// `function_call_output.output`: a string, or text parts joined with images replaced per
-/// FR-020.
-fn output_content(
-    output: &Value,
-    path: &str,
-    options: DecodeOptions,
-) -> Result<(String, u32), ApiError> {
-    match output {
-        Value::Null => Ok((String::new(), 0)),
-        Value::String(s) => Ok((s.clone(), 0)),
-        Value::Array(parts) => {
-            let mut text = String::new();
-            let mut images = 0;
-            for (j, part) in parts.iter().enumerate() {
-                let part_path = format!("{path}.output[{j}]");
-                match part["type"].as_str() {
-                    Some("input_text" | "output_text" | "text") => {
-                        text.push_str(part["text"].as_str().unwrap_or_default());
-                    }
-                    Some("input_image") => {
-                        let (part, omitted) =
-                            tool_image(options, openai_image_url(part), &part_path)?;
-                        text.push_str(&part);
-                        images += u32::from(omitted);
-                    }
-                    _ => {
-                        return Err(ApiError::invalid(
-                            "only text and image output parts are supported",
-                            part_path,
-                        ));
-                    }
-                }
-            }
-            Ok((text, images))
-        }
-        _ => Err(ApiError::invalid(
-            "output must be a string or an array",
-            format!("{path}.output"),
-        )),
-    }
 }

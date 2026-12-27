@@ -1,11 +1,11 @@
 //! Responses bodies and the streaming encoder.
 
-use super::naming::Naming;
+use super::naming::{Naming, custom_input};
 use crate::api::handler::StreamEncode;
 use crate::api::model::{ApiError, ErrorKind, Finish, GenEvent, Usage};
 use crate::api::sse::{self, new_id};
 use crate::chat::reasoning;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub fn usage(usage: Usage) -> Value {
     json!({
@@ -61,11 +61,12 @@ fn response_object(
     id: &str,
     created_at: u64,
     model: &str,
+    echo: &Map<String, Value>,
     status: &str,
     output: Vec<Value>,
     usage: Option<Usage>,
 ) -> Value {
-    json!({
+    let mut object = json!({
         "id": id,
         "object": "response",
         "created_at": created_at,
@@ -80,7 +81,11 @@ fn response_object(
         "output": output,
         "store": false,
         "usage": usage.map(self::usage),
-    })
+    });
+    for (key, value) in echo {
+        object[key] = value.clone();
+    }
+    object
 }
 
 /// The output item being streamed.
@@ -101,6 +106,8 @@ enum Open {
         args: String,
         /// Argument deltas were sent.
         streamed: bool,
+        /// A `custom` tool: its input is complete only at the end.
+        custom: bool,
         /// `ToolEnd` arrived; `output_item.done` waits for the next event, which tells whether
         /// the call was cut by the output limit.
         ended: bool,
@@ -120,14 +127,17 @@ pub struct StreamEncoder {
     open: Option<Open>,
     done: bool,
     naming: Naming,
+    /// The request's fields every response object repeats.
+    echo: Map<String, Value>,
     /// The terminal status and usage.
     finished: Option<(&'static str, Usage)>,
 }
 
 impl StreamEncoder {
-    pub fn new(model: &str, naming: Naming) -> Self {
+    pub fn new(model: &str, naming: Naming, echo: Map<String, Value>) -> Self {
         Self {
             naming,
+            echo,
             id: new_id("resp_"),
             created_at: sse::unix_now(),
             model: model.to_string(),
@@ -151,6 +161,7 @@ impl StreamEncoder {
             &self.id,
             self.created_at,
             &self.model,
+            &self.echo,
             status,
             self.output.clone(),
             usage,
@@ -159,6 +170,28 @@ impl StreamEncoder {
 
     fn index(&self) -> usize {
         self.output.len()
+    }
+
+    /// The end of a call's arguments, with everything not sent before.
+    fn arguments_done(&mut self, id: &str, args: &str, unsent: bool, custom: bool) -> Vec<String> {
+        let (event, field, value) = if custom {
+            ("custom_tool_call_input", "input", custom_input(args))
+        } else {
+            ("function_call_arguments", "arguments", args.to_string())
+        };
+        let index = self.index();
+        let mut frames = Vec::new();
+        if unsent && !value.is_empty() {
+            frames.push(self.event(
+                &format!("response.{event}.delta"),
+                json!({"item_id": id, "output_index": index, "delta": value}),
+            ));
+        }
+        frames.push(self.event(
+            &format!("response.{event}.done"),
+            json!({"item_id": id, "output_index": index, field: value}),
+        ));
+        frames
     }
 
     /// Closes the open item; `complete: false` when the output limit cut it.
@@ -193,13 +226,11 @@ impl StreamEncoder {
                 name,
                 args,
                 ended,
+                custom,
                 ..
             } => {
                 if !ended {
-                    frames.push(self.event(
-                        "response.function_call_arguments.done",
-                        json!({"item_id": id, "output_index": index, "arguments": args}),
-                    ));
+                    frames.extend(self.arguments_done(&id, &args, custom, custom));
                 }
                 self.naming
                     .item(&id, &call_id, &name, &args, status(complete && ended))
@@ -308,16 +339,24 @@ impl StreamEncode for StreamEncoder {
                     name: name.clone(),
                     args: String::new(),
                     streamed: false,
+                    custom: self.naming.is_custom(name),
                     ended: false,
                 });
             }
             GenEvent::ToolArgsDelta { json: delta, .. } => {
                 let index = self.index();
                 if let Some(Open::Call {
-                    id, args, streamed, ..
+                    id,
+                    args,
+                    streamed,
+                    custom,
+                    ..
                 }) = &mut self.open
                 {
                     args.push_str(delta);
+                    if *custom {
+                        return frames;
+                    }
                     *streamed = true;
                     let id = id.clone();
                     frames.push(self.event(
@@ -327,31 +366,21 @@ impl StreamEncode for StreamEncoder {
                 }
             }
             GenEvent::ToolEnd { raw_args, .. } => {
-                let index = self.index();
                 if let Some(Open::Call {
                     id,
                     args,
                     streamed,
+                    custom,
                     ended,
                     ..
                 }) = &mut self.open
                 {
                     // The model's raw text is the arguments, valid or not; buffered arguments
                     // go out in one delta.
-                    let send_delta = !*streamed && !raw_args.is_empty();
                     *args = raw_args.clone();
                     *ended = true;
-                    let id = id.clone();
-                    if send_delta {
-                        frames.push(self.event(
-                            "response.function_call_arguments.delta",
-                            json!({"item_id": id, "output_index": index, "delta": raw_args}),
-                        ));
-                    }
-                    frames.push(self.event(
-                        "response.function_call_arguments.done",
-                        json!({"item_id": id, "output_index": index, "arguments": raw_args}),
-                    ));
+                    let (id, unsent, custom) = (id.clone(), !*streamed, *custom);
+                    frames.extend(self.arguments_done(&id, raw_args, unsent, custom));
                 }
             }
             GenEvent::Finished { reason, usage, .. } => {
@@ -384,6 +413,7 @@ impl StreamEncode for StreamEncoder {
             &self.id,
             self.created_at,
             &self.model,
+            &self.echo,
             "in_progress",
             Vec::new(),
             None,

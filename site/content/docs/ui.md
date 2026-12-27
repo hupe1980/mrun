@@ -1,6 +1,6 @@
 +++
 title = "The mrun window"
-description = "mrun's window and menu bar item: server state, chat, session replay, models and agent setup."
+description = "The mrun window: chat with a local model, see what each request reused, replay agent sessions, manage models and connect agents."
 weight = 15
 +++
 
@@ -9,8 +9,8 @@ prompt was reused. It also replays agent sessions, chats with the model, downloa
 connects your agents.
 
 ```sh
-mrun ui              # the window and a menu bar item
-mrun ui --browser    # the same in your default browser
+mrun ui              # the window and a menu bar item; on Linux, your browser
+mrun ui --browser    # in your default browser
 ```
 
 <figure class="screenshot"><a href="../../screenshots/now.png" title="Open full size"><img src="../../screenshots/now.png" alt="Now: the memory budget, a prompt being read, and the reuse of recent requests" width="1100" height="720" loading="lazy" decoding="async"></a><figcaption>Now: the memory budget, a prompt being read, and the reuse of recent requests</figcaption></figure>
@@ -23,9 +23,6 @@ A line that says what mrun is doing, for example *qwen3.6 is ready*. Under it:
   free, inside the budget fixed at startup.
 - **Working now**: each running or waiting request with its progress ("Reading prompt · 12,400 of
   30,000 tokens") and speed.
-- **Compare turns** freezes up to 20 recent local requests. Choose A and B in order. **Swap turns** reverses the differences. Escape closes the comparison. A restart clears the selection. The live view keeps updating and no recording is needed.
-- Expand **Timing** on a recent request to see queue time, prefill, worker time to first token and total server time. Prefill is part of worker time. A worker commit means complete token text passed stop matching and entered the server relay. The server cannot tell when useful text or a complete tool call reached the client.
-- When a turn uses speculative decoding, the timing table groups rounds by source, checked drafts and actual target rows. Acceptance alone cannot tell you how many tokens reached the client.
 - **Recent requests**: one ribbon per request, the same numbers as `mrun ps`. The reused part of
   the prompt is solid; the computed part is lighter and labelled with why.
   - **Grey**, expected: a new conversation, new tokens at the end, your own edit (*edited at
@@ -34,10 +31,11 @@ A line that says what mrun is doing, for example *qwen3.6 is ready*. Under it:
   - **Amber**, worth fixing: *dropped from memory earlier*, *the cache is off*, or *client changed
     message 7 (tool)*, where an agent re-sent an earlier message differently.
 
-  The share of all prompt tokens reused appears at the top once a few requests have finished,
-  and under it the tokens per pass of [speculative decoding](@/docs/how-it-works.md#speculative-decoding)
-  and who drafted (the DFlash drafter or the prompt) once it has drafted; a request that drafted
-  shows its own.
+  The share of all prompt tokens reused is at the top, with the tokens per pass of
+  [speculative decoding](@/docs/how-it-works.md#speculative-decoding) under it.
+- **Timing** on a request shows its wait in the queue, prompt reading, time to first token, total time
+  and drafted tokens.
+- **Compare turns** puts two of the last 20 requests side by side.
 
 <figure class="screenshot"><a href="../../screenshots/timing.png" title="Open full size"><img src="../../screenshots/timing.png" alt="Expanded timing for a request with two draft verification widths" width="1100" height="720" loading="lazy" decoding="async"></a><figcaption>In this example, all three rounds checked three drafts. One reused a step and ran three target rows.</figcaption></figure>
 
@@ -53,17 +51,19 @@ tokens per pass when it was drafted, and stop reason; choosing it opens the repl
 
 ### Drafts and attachments
 
-New Chat starts empty. Return to a conversation marked **Draft** to resume it. Unsent drafts live in this window until you discard them or close it. They stay out of history, exports and search, even with Keep Chats enabled. The window holds up to eight drafts and 32 MiB of text and raw files in total. Remove an item or discard a draft to free space.
+An unsent message stays as a **Draft** in this window until you discard it or close the window. Drafts
+are never saved, exported or searched. The window holds up to eight, 32 MiB in total.
 
-Drop, paste or attach up to 32 files per draft. Text files must be UTF-8 and at most 2 MiB each. A model with image support accepts PNG, JPEG, WebP and GIF up to 20 MiB each. For PDFs, paste the relevant text. Chips show estimates calculated on this device. Choose **Add skill** for [local instructions](@/docs/mcp-and-skills.md#add-a-skill-in-chat). Choose **Review instructions** to read them in a separate scrollable view. Press **Escape** to keep the draft unchanged.
+Drop, paste or attach up to 32 files per message: UTF-8 text up to 2 MiB each and, for a model that
+reads images, PNG, JPEG, WebP and GIF up to 20 MiB each. For a PDF, paste its text. **Add skill** adds
+[instructions from a file](@/docs/mcp-and-skills.md#add-a-skill-in-chat).
 
-### Check fit before sending
+**Check fit** counts the whole message with its history, files, tools and settings before you send it,
+and shows the room left for the reply. It works with a model on this computer, not with a pool or rented
+GPU. A message that leaves no room cannot be sent; shorten it or remove a file.
 
-On a direct local server, choose **Check fit** to measure the whole message together with history, system instructions, files, tools and thinking settings. This sends the draft to the local worker for measurement. It generates no reply and runs no tools. The action is unavailable on a pool or relay.
-
-With 8,191 tokens in an 8,192-token context, one token remains for a reply. Shorten the message or remove a file for a longer answer. A full prompt blocks Send until you edit it. Check again after changes. Send repeats the server's admission checks even if measurement was unavailable.
-
-If the destination changes, review it before sending. A refusal preserves your draft. If the connection drops before acknowledgement, check whether the message arrived before retrying. mrun never resends it automatically.
+If the connection drops while sending, check whether the message arrived before you send it again. mrun
+never resends it.
 
 ### Message actions
 
@@ -137,19 +137,12 @@ Code.
 
 ## Agents
 
-Choose **Check launch in Agents** on Now, then **Check launch** beside Claude Code,
-Codex or OpenCode. The result shows the destination, context needed and one next step. On narrow screens the navigation moves above the result so the action stays in view.
-**Copy as Command** copies the read-only check. **Copy launch** appears for a ready
-local server and copies the one-session command. Neither button starts the agent.
+**Check launch** beside Claude Code, Codex or OpenCode shows whether the agent is installed, which model
+it would use, the context it needs and the next step. When it is ready, **Copy launch** copies the command
+that starts it for one session.
 
-If the running local model has too little context, **Review options** shows the shortfall
-and checks both built-in models against one memory estimate. Review preview status,
-installation and the context cap before choosing **Check** beside an installed alternative.
-The result explains what would change. It cannot replace a server or download a model.
-
-After fixing the blocker, choose **Check again**. Confirm the client, destination and
-port before copying the launch command. Press **Escape** in the result to close it
-and return focus to the check button.
+If the model has too little context, **Review options** compares the built-in models on this computer.
+It changes nothing by itself.
 
 **Connect permanently** runs `mrun connect <agent> --write` with a backup.
 **Disconnect** restores the settings. [Client requirements](@/docs/clients.md#check-before-launching)

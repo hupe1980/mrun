@@ -1,4 +1,4 @@
-//! SC-005 (002 T053): a client that disconnects over a real socket stops its request within
+//! A client that disconnects over a real socket stops its request within
 //! 300 ms (p95 over 20 trials) whether it is queued, prefilling or generating, on every API,
 //! streaming or not.
 
@@ -89,7 +89,9 @@ async fn trials(
         if others == 0 {
             let probe = send(server, i + 1, "probe");
             wait_for(server, "the worker to take the probe", |r| {
-                r.len() == 1 && r[0]["id"] != id && r[0]["phase"] != "queued"
+                // A short probe can be over before a poll sees it.
+                (!r.is_empty() || probe.is_finished())
+                    && r.iter().all(|r| r["id"] != id && r["phase"] != "queued")
             })
             .await;
             times.push(started.elapsed());

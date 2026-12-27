@@ -1,28 +1,38 @@
-# Ollama, default caching, with mrun's context length (its small default would silently truncate
-# agent prompts). On Apple silicon its default engine is MLX since 0.40; it serves Chat
-# Completions, the Anthropic Messages API and Responses.
-# Verified 2026-10-17 on the M4 Pro (T022): Ollama 0.40.4; `qwen3.6:35b-a3b` resolves to NVFP4
-# safetensors on Apple silicon and runs on the MLX runner (`ollama show`: runner mlx). The default
-# tag has no MTP head (the `-mtp-` tags are separate GGUF builds): speculation none.
+# Ollama with mrun's context length (its default depends on the memory and could truncate agent
+# prompts). It serves Chat Completions, the Anthropic Messages API and Responses.
+# Checked 2026-12-27 against the docs and source of 0.40.26 and the model registry; not run on that
+# release (the last run was 0.40.4, 2026-10-17):
+# https://github.com/ollama/ollama/blob/v0.40.26/docs/faq.mdx
+# https://github.com/ollama/ollama/blob/v0.40.26/envconfig/config.go
+# https://ollama.com/library/qwen3.6/tags
+# - The tag names its weights: the registry now answers `qwen3.6:35b-a3b` with a GGUF for the
+#   llama.cpp runner; `-nvfp4` (the same manifest as `35b-mlx`) is safetensors for the MLX runner.
+# - Since 0.40.22 the MLX runner keeps conversations on disk across unloads and restarts. The disk
+#   cache is off, because otherwise the reset below would clear nothing; `warm` keeps idle
+#   conversations in memory.
+# - Not settled: the Modelfile docs say embedded MTP tensors draft only with `draft_num_predict`,
+#   but the MLX runner's source drafts whenever the weights hold them, and these do.
+# - OLLAMA_FLASH_ATTENTION and OLLAMA_KV_CACHE_TYPE are read for the llama.cpp runner only.
 name = "ollama"
-release = "0.40.4"
+release = "0.40.26"
 url = "http://127.0.0.1:11434"
 apis = ["chat", "messages", "responses"]
 health = "/api/version"
 version_path = "/api/version"
 version_pointer = "/version"
 ignore_eos = "none"
-flags = ["OLLAMA_CONTEXT_LENGTH={context}", "OLLAMA_NUM_PARALLEL=1", "OLLAMA_FLASH_ATTENTION=1"]
-# MLX runner; no MTP head in the default tag.
-speculation = "none"
+flags = ["OLLAMA_CONTEXT_LENGTH={context}", "OLLAMA_NUM_PARALLEL=1", "OLLAMA_KV_CACHE_POLICY=warm", "OLLAMA_KV_CACHE_DISK_SIZE=0"]
+# Lossless: drafts are verified by the target model.
+speculation = "mtp"
 lanes = 1
-start = "OLLAMA_CONTEXT_LENGTH={context} OLLAMA_NUM_PARALLEL=1 OLLAMA_FLASH_ATTENTION=1 ollama serve, model qwen3.6:35b-a3b (best exact configuration: MLX runner, default prompt caching on, unquantized KV)"
+start = "OLLAMA_CONTEXT_LENGTH={context} OLLAMA_NUM_PARALLEL=1 OLLAMA_KV_CACHE_POLICY=warm OLLAMA_KV_CACHE_DISK_SIZE=0 ollama serve, model qwen3.6:35b-a3b-nvfp4 (best exact configuration: MLX runner, prompt caching in memory, its MTP speculation on)"
 
 [model]
-name = "qwen3.6:35b-a3b"
+name = "qwen3.6:35b-a3b-nvfp4"
 # NVFP4 (4-bit floats, one FP8 scale per 16 weights), not MLX affine 4-bit: a different quantization.
 format = "mlx-nvfp4"
 bits_per_weight = 4.5
+# The docs name no KV format for the MLX runner.
 kv_format = "unknown"
 
 # Unload, then load again.

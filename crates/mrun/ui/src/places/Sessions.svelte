@@ -1,7 +1,8 @@
 <script lang="ts">
-  // Sessions (025): each coding-agent session as a skyline of its requests, live while the agent
+  // Sessions: each coding-agent session as a skyline of its requests, live while the agent
   // works, every miss one click (or ⌥→) from its cause and the text that changed. Reads
   // `/mrun/sessions` once a second while open; text only on selection.
+  import { here } from "../lib/machine";
   import { onDestroy, onMount, tick as settled } from "svelte";
   import RequestInspector from "../components/RequestInspector.svelte";
   import Skyline from "../components/Skyline.svelte";
@@ -172,7 +173,7 @@
   {#if remote || live.remote}
     <div class="empty">
       <Symbol name="cloud" size={26} />
-      <p>Session replay covers models on this Mac.</p>
+      <p>Session replay covers models on {here}.</p>
     </div>
   {:else if !session || !layout}
     <div class="empty">

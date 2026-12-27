@@ -1,8 +1,8 @@
-//! OpenAI Responses, stateless subset (`POST /v1/responses`): decoder and encoders (002 research
+//! OpenAI Responses, stateless subset (`POST /v1/responses`): decoder and encoders (research
 //! §1c, §2 Codex).
 //!
 //! Nothing is stored: `previous_response_id`, `conversation` and `item_reference` are refused,
-//! and reasoning survives a turn only through `encrypted_content` (FR-016).
+//! and reasoning survives a turn only through `encrypted_content`.
 
 mod decode;
 mod encode;
@@ -31,7 +31,7 @@ impl Api for Responses {
     }
 
     fn encoder(model: &str, request: &ChatRequest) -> StreamEncoder {
-        StreamEncoder::new(model, Naming::of(request))
+        StreamEncoder::new(model, Naming::of(request), request.echo.clone())
     }
 
     fn error_body(error: &ApiError) -> Value {
@@ -160,7 +160,7 @@ mod tests {
         assert!(request.reasoning.is_on());
         assert!(matches!(
             request.response_format,
-            ResponseFormat::JsonSchema { strict: true, .. }
+            ResponseFormat::JsonSchema(_)
         ));
     }
 
@@ -168,13 +168,13 @@ mod tests {
     fn string_input_and_no_limit() {
         let request = decode_ok(json!({"input": "hello"}));
         assert_eq!(request.messages, vec![Message::user_text("hello")]);
-        assert_eq!(request.max_output_tokens, None, "FR-015: capacity − prompt");
+        assert_eq!(request.max_output_tokens, None, "capacity − prompt");
         assert!(!request.stream);
     }
 
     #[test]
     fn resp_reasoning_follows_the_model_default_unless_turned_off() {
-        // D063: no effort means the model's default (thinking on); only none/minimal turn it off.
+        // No effort means the model's default (thinking on); only none/minimal turn it off.
         for (reasoning, on) in [
             (json!({"summary": "auto"}), true),
             (json!(null), true),
@@ -241,21 +241,47 @@ mod tests {
     }
 
     #[test]
-    fn tools_function_web_search_custom() {
+    fn tools_function_and_hosted() {
         let request = decode_ok(json!({"input": "x", "tools": [
             {"type": "function", "name": "shell", "description": "run",
              "parameters": {"type": "object", "properties": {}}, "strict": false},
-            {"type": "web_search"}, {"type": "web_search_preview"}],
+            {"type": "web_search"}, {"type": "web_search_preview"},
+            {"type": "image_generation"}],
             "tool_choice": {"type": "function", "name": "shell"}, "parallel_tool_calls": false}));
         assert_eq!(request.tools.len(), 1);
         assert_eq!(request.tools[0].name, "shell");
         assert_eq!(request.tool_choice, ToolChoice::Named("shell".into()));
         assert!(!request.parallel_tool_calls);
-        for kind in ["custom", "file_search"] {
+        for kind in ["code_interpreter", "file_search"] {
             let error = decode_err(json!({"input": "x", "tools": [{"type": kind, "name": "t"}]}));
             assert_eq!(error.param.as_deref(), Some("tools[0].type"), "{kind}");
             assert!(error.message.contains(kind));
         }
+    }
+
+    #[test]
+    fn items_of_other_servers_are_dropped() {
+        let request = decode_ok(json!({"input": [
+            {"role": "developer", "content": " "},
+            {"role": "user", "content": "hi"},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+            {"type": "compaction", "encrypted_content": "gAAA"},
+            {"type": "message", "role": "assistant", "content": "hello"},
+            {"type": "item_from_the_future"},
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "again"}]}));
+        assert!(request.system.is_empty());
+        assert_eq!(
+            request.messages,
+            [
+                Message::user_text("hi"),
+                Message::Assistant(vec![AssistantPart::Text("hello".into())]),
+                Message::user_text("again"),
+            ]
+        );
+        assert_eq!(request.api_index, [1, 4, 7]);
+        let error = decode_err(json!({"input": [{"type": "item_reference", "id": "x"}]}));
+        assert_eq!(error.param.as_deref(), Some("input[0]"));
     }
 
     #[test]
@@ -289,7 +315,7 @@ mod tests {
             (item["namespace"].as_str(), item["name"].as_str()),
             (Some("mcp__github"), Some("list_issues"))
         );
-        let mut encoder = StreamEncoder::new("m", naming);
+        let mut encoder = StreamEncoder::new("m", naming, Default::default());
         let frames = encoder.encode(&GenEvent::ToolStart {
             idx: 0,
             id: "call_2".into(),
@@ -333,8 +359,94 @@ mod tests {
     }
 
     #[test]
+    fn the_response_repeats_tools_choice_and_metadata() {
+        let schema = json!({"type": "object", "properties": {"path": {"type": "string"}}});
+        let request = decode_ok(json!({
+            "input": "hi",
+            "tools": [
+                {"type": "function", "name": "read", "parameters": schema},
+                {"type": "function", "name": "now", "strict": true, "description": "The time"},
+                {"type": "web_search"},
+                {"type": "namespace", "name": "mcp", "description": "d", "tools": [
+                    {"type": "function", "name": "ls", "defer_loading": true, "parameters": schema}]},
+                {"type": "custom", "name": "patch", "format": {"type": "text"}}],
+            // Chat's nested form is accepted; the answer has the Responses form.
+            "tool_choice": {"type": "function", "function": {"name": "read"}},
+            "parallel_tool_calls": false,
+            "metadata": {"run": "7"},
+        }));
+        let empty = json!({"type": "object", "properties": {}});
+        // The web search mrun cannot run is not in the list: the model has no such tool.
+        let expected = json!({
+            "tools": [
+                {"type": "function", "name": "read", "parameters": schema, "strict": false,
+                    "description": null},
+                {"type": "function", "name": "now", "strict": true, "description": "The time",
+                    "parameters": empty},
+                {"type": "namespace", "name": "mcp", "description": "d", "tools": [
+                    {"type": "function", "name": "ls", "defer_loading": true,
+                        "parameters": schema, "strict": false, "description": null}]},
+                {"type": "custom", "name": "patch", "format": {"type": "text"}}],
+            "tool_choice": {"type": "function", "name": "read"},
+            "parallel_tool_calls": false,
+            "metadata": {"run": "7"},
+        });
+        let repeats = |object: &Value| {
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(&object[key], value, "{key}");
+            }
+        };
+        let mut encoder = Responses::encoder("m", &request);
+        let mut frames = encoder.open();
+        frames.push(encoder.keepalive());
+        frames.extend(encoder.encode(&GenEvent::Finished {
+            reason: Finish::Stop,
+            stop_seq: None,
+            usage: usage3(),
+        }));
+        let events = events(&frames);
+        assert_eq!(events.len(), 4);
+        for (_, event) in &events {
+            repeats(&event["response"]);
+        }
+        repeats(&encoder.snapshot());
+        let mut failing = Responses::encoder("m", &request);
+        let frames = failing.encode(&GenEvent::Failed(ApiError::new(ErrorKind::Internal, "x")));
+        repeats(&self::events(&frames)[0].1["response"]);
+
+        // Nothing sent: the API's defaults.
+        let plain = decode_ok(json!({"input": "hi", "metadata": null}));
+        assert_eq!(
+            Value::Object(plain.echo),
+            json!({"tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "metadata": {}})
+        );
+        let required = decode_ok(json!({"input": "hi", "tool_choice": "required",
+            "tools": [{"type": "function", "name": "f"}]}));
+        assert_eq!(required.echo["tool_choice"], "required");
+    }
+
+    #[test]
+    fn metadata_outside_the_apis_limits_is_refused() {
+        let many: serde_json::Map<String, Value> =
+            (0..17).map(|i| (i.to_string(), "v".into())).collect();
+        for (metadata, param) in [
+            (json!("x"), "metadata"),
+            (json!(many), "metadata"),
+            (json!({"n": 7}), "metadata.n"),
+            (json!({"n": "é".repeat(513)}), "metadata.n"),
+            (json!({"k".repeat(65): "v"}), "metadata"),
+        ] {
+            let error = decode_err(json!({"input": "hi", "metadata": metadata}));
+            assert_eq!(error.kind, ErrorKind::InvalidRequest);
+            assert_eq!(error.param.as_deref(), Some(param));
+        }
+        let most = json!({"k".repeat(64): "é".repeat(512)});
+        decode_ok(json!({"input": "hi", "metadata": most}));
+    }
+
+    #[test]
     fn non_streaming_items_and_usage() {
-        let mut encoder = StreamEncoder::new("m", Naming::default());
+        let mut encoder = StreamEncoder::new("m", Naming::default(), Default::default());
         for event in [
             GenEvent::ReasoningDelta("hm".into()),
             GenEvent::TextDelta("Calling.".into()),
@@ -382,7 +494,7 @@ mod tests {
 
     #[test]
     fn truncated_call_is_incomplete() {
-        let mut encoder = StreamEncoder::new("m", Naming::default());
+        let mut encoder = StreamEncoder::new("m", Naming::default(), Default::default());
         for event in [
             GenEvent::ToolStart {
                 idx: 0,
@@ -408,7 +520,7 @@ mod tests {
         assert_eq!(body["output"][0]["status"], "incomplete");
         assert_eq!(body["output"][0]["arguments"], "{\"cmd\":");
 
-        let mut encoder = StreamEncoder::new("m", Naming::default());
+        let mut encoder = StreamEncoder::new("m", Naming::default(), Default::default());
         let mut frames = Vec::new();
         for event in [
             GenEvent::ToolStart {
@@ -442,7 +554,7 @@ mod tests {
 
     #[test]
     fn stream_event_order_and_sequence_numbers() {
-        let mut encoder = StreamEncoder::new("m", Naming::default());
+        let mut encoder = StreamEncoder::new("m", Naming::default(), Default::default());
         let mut frames = encoder.open();
         frames.push(encoder.keepalive());
         frames.extend(encoder.encode(&GenEvent::TextDelta("x".into())));
@@ -457,7 +569,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(data["response"]["output"], json!([]));
-        let mut encoder = StreamEncoder::new("m", Naming::default());
+        let mut encoder = StreamEncoder::new("m", Naming::default(), Default::default());
         let mut frames = encoder.open();
         frames.push(encoder.keepalive());
         for event in [
@@ -562,7 +674,7 @@ mod tests {
             (ErrorKind::QueueTimeout, "server_busy"),
             (ErrorKind::NotReady, "server_busy"),
         ] {
-            let mut encoder = StreamEncoder::new("m", Naming::default());
+            let mut encoder = StreamEncoder::new("m", Naming::default(), Default::default());
             let frames = encoder.encode(&GenEvent::Failed(ApiError::new(kind, "x")));
             let (name, data) = &events(&frames)[0];
             assert_eq!(name, "response.failed");

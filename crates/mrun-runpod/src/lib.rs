@@ -1,6 +1,6 @@
-//! A small client for RunPod, for mrun's opt-in remote GPU mode (013, D064): pods and network
-//! volumes over REST v1, GPU types with prices over GraphQL (REST v1 has no such route), and the
-//! v2 pod action a pod uses to stop itself with its pod-scoped key.
+//! A small client for RunPod, for mrun's opt-in remote GPU mode: pods and network
+//! volumes over REST v2, GPU types with prices and stock per cloud over GraphQL (v2's catalog has one
+//! stock for both), and the pod action a pod uses to stop itself with its pod-scoped key.
 //!
 //! Every request carries `User-Agent: mrun/<version>` (Cloudflare in front of RunPod rejects
 //! library defaults, error 1010) and `Authorization: Bearer <key>`. The key is never logged,
@@ -11,15 +11,14 @@ mod types;
 
 pub use error::Error;
 pub use types::{
-    CloudType, Compute, GpuType, Machine, NetworkVolume, Pod, PodCreate, PodGpu, Stock,
+    CloudType, Compute, GpuType, NetworkVolume, Pod, PodCpu, PodCreate, PodGpu, Stock,
 };
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::path::Path;
 use std::time::Duration;
 
-/// `mrun/<version>`: the user agent of every request (013 FR-011).
+/// `mrun/<version>`: the user agent of every request.
 pub const USER_AGENT: &str = concat!("mrun/", env!("CARGO_PKG_VERSION"));
 
 /// The variable holding the key: the account key on the Mac, the pod-scoped key inside a pod.
@@ -34,16 +33,11 @@ impl ApiKey {
         Self(key.into())
     }
 
-    /// `RUNPOD_API_KEY` from the environment, else a `RUNPOD_API_KEY=` line in `<dir>/.env`
-    /// (013 FR-001). Empty values count as missing.
-    pub fn from_env_or_dotenv(dir: &Path) -> Option<Self> {
-        if let Ok(key) = std::env::var(KEY_VARIABLE)
-            && !key.trim().is_empty()
-        {
-            return Some(Self(key.trim().to_string()));
-        }
-        let text = std::fs::read_to_string(dir.join(".env")).ok()?;
-        dotenv_value(&text, KEY_VARIABLE).map(Self)
+    /// `RUNPOD_API_KEY` from the environment; an empty value counts as missing.
+    pub fn from_env() -> Option<Self> {
+        let key = std::env::var(KEY_VARIABLE).ok()?;
+        let key = key.trim();
+        (!key.is_empty()).then(|| Self(key.to_string()))
     }
 
     /// The key itself, for the `Authorization` header only.
@@ -64,43 +58,23 @@ impl std::fmt::Display for ApiKey {
     }
 }
 
-/// The value of `name` in a `.env` text: `NAME=value`, `export NAME=value`, quotes stripped,
-/// `#` comments and blank lines skipped.
-pub fn dotenv_value(text: &str, name: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let line = line.trim();
-        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
-        let (key, value) = line.split_once('=')?;
-        if key.trim() != name {
-            return None;
-        }
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(value);
-        (!value.is_empty()).then(|| value.to_string())
-    })
-}
-
 /// Base URLs (tests point them at a local mock server).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoints {
-    /// `https://rest.runpod.io/v1`
-    pub rest: String,
     /// `https://api.runpod.io/graphql`
     pub graphql: String,
     /// `https://api.runpod.io/v2`
     pub v2: String,
+    /// A pod's exposed HTTP port, `{id}` and `{port}` filled in.
+    pub proxy: String,
 }
 
 impl Default for Endpoints {
     fn default() -> Self {
         Self {
-            rest: "https://rest.runpod.io/v1".into(),
             graphql: "https://api.runpod.io/graphql".into(),
             v2: "https://api.runpod.io/v2".into(),
+            proxy: "https://{id}-{port}.proxy.runpod.net".into(),
         }
     }
 }
@@ -132,8 +106,12 @@ impl Client {
         })
     }
 
-    pub fn endpoints(&self) -> &Endpoints {
-        &self.endpoints
+    /// The HTTPS proxy address of `pod`'s exposed HTTP `port`.
+    pub fn proxy_url(&self, pod: &Pod, port: u16) -> String {
+        self.endpoints
+            .proxy
+            .replace("{id}", &pod.id)
+            .replace("{port}", &port.to_string())
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<(u16, String), Error> {
@@ -159,8 +137,31 @@ impl Client {
         serde_json::from_str(&body).map_err(|e| Error::Decode(e.to_string()))
     }
 
-    fn rest(&self, path: &str) -> String {
-        format!("{}{path}", self.endpoints.rest.trim_end_matches('/'))
+    fn v2(&self, path: &str) -> String {
+        format!("{}{path}", self.endpoints.v2.trim_end_matches('/'))
+    }
+
+    /// Every item of a v2 list: `{"<key>": [...], "pagination": {"nextCursor", "hasNextPage"}}`.
+    async fn list<T: DeserializeOwned>(&self, path: &str, key: &str) -> Result<Vec<T>, Error> {
+        let mut items = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut request = self.http.get(self.v2(path));
+            if let Some(cursor) = &cursor {
+                request = request.query(&[("cursor", cursor)]);
+            }
+            let mut page: Value = self.json(request).await?;
+            // Without the list, "no pods" would hide one that bills.
+            let found: Vec<T> =
+                serde_json::from_value(page.get_mut(key).map(Value::take).unwrap_or_default())
+                    .map_err(|e| Error::Decode(format!("{key}: {e}")))?;
+            items.extend(found);
+            let next = page["pagination"]["nextCursor"].as_str();
+            if page["pagination"]["hasNextPage"] != true || next == cursor.as_deref() {
+                return Ok(items);
+            }
+            cursor = next.map(str::to_string);
+        }
     }
 
     /// Every GPU type with VRAM and Secure/Community prices (GraphQL).
@@ -189,32 +190,25 @@ impl Client {
 
     /// `GET /pods`.
     pub async fn list_pods(&self) -> Result<Vec<Pod>, Error> {
-        self.json(self.http.get(self.rest("/pods"))).await
+        self.list("/pods", "pods").await
     }
 
     /// `GET /pods/{id}`.
     pub async fn get_pod(&self, id: &str) -> Result<Pod, Error> {
-        self.json(self.http.get(self.rest(&format!("/pods/{id}"))))
+        self.json(self.http.get(self.v2(&format!("/pods/{id}"))))
             .await
     }
 
     /// `POST /pods`.
     pub async fn create_pod(&self, create: &PodCreate) -> Result<Pod, Error> {
-        self.json(self.http.post(self.rest("/pods")).json(&create.body()))
+        self.json(self.http.post(self.v2("/pods")).json(&create.body()))
             .await
-    }
-
-    /// `POST /pods/{id}/stop` (account key; the pod keeps its disk and is not billed for GPU).
-    pub async fn stop_pod(&self, id: &str) -> Result<(), Error> {
-        self.send(self.http.post(self.rest(&format!("/pods/{id}/stop"))))
-            .await
-            .map(drop)
     }
 
     /// `DELETE /pods/{id}`. A pod that is already gone counts as terminated.
     pub async fn terminate_pod(&self, id: &str) -> Result<(), Error> {
         match self
-            .send(self.http.delete(self.rest(&format!("/pods/{id}"))))
+            .send(self.http.delete(self.v2(&format!("/pods/{id}"))))
             .await
         {
             Ok(_) | Err(Error::NotFound) => Ok(()),
@@ -222,12 +216,12 @@ impl Client {
         }
     }
 
-    /// `GET /networkvolumes`.
+    /// `GET /network-volumes`.
     pub async fn list_volumes(&self) -> Result<Vec<NetworkVolume>, Error> {
-        self.json(self.http.get(self.rest("/networkvolumes"))).await
+        self.list("/network-volumes", "networkVolumes").await
     }
 
-    /// `POST /networkvolumes`.
+    /// `POST /network-volumes`.
     pub async fn create_volume(
         &self,
         name: &str,
@@ -236,19 +230,16 @@ impl Client {
     ) -> Result<NetworkVolume, Error> {
         self.json(
             self.http
-                .post(self.rest("/networkvolumes"))
-                .json(&json!({"name": name, "size": size_gb, "dataCenterId": data_center_id})),
+                .post(self.v2("/network-volumes"))
+                .json(&json!({"name": name, "size": size_gb, "dataCenter": data_center_id})),
         )
         .await
     }
 
-    /// `DELETE /networkvolumes/{id}`; an absent volume counts as deleted.
+    /// `DELETE /network-volumes/{id}`; an absent volume counts as deleted.
     pub async fn delete_volume(&self, id: &str) -> Result<(), Error> {
         match self
-            .send(
-                self.http
-                    .delete(self.rest(&format!("/networkvolumes/{id}"))),
-            )
+            .send(self.http.delete(self.v2(&format!("/network-volumes/{id}"))))
             .await
         {
             Ok(_) | Err(Error::NotFound) => Ok(()),
@@ -256,14 +247,10 @@ impl Client {
         }
     }
 
-    /// Stops pod `pod_id` through `POST <v2>/pods/{id}/action {"action":"stop"}`: the call a
-    /// pod's own pod-scoped key may make (REST v1 `stop` answers 403 for it; measured
-    /// 2026-10-19, D064). An answer carrying an `error` is a failure.
+    /// Stops pod `pod_id` through `POST /pods/{id}/action {"action":"stop"}`: the call a pod's own
+    /// pod-scoped key may make (measured 2026-10-19). An answer carrying an `error` is a failure.
     pub async fn self_stop(&self, pod_id: &str) -> Result<(), Error> {
-        let url = format!(
-            "{}/pods/{pod_id}/action",
-            self.endpoints.v2.trim_end_matches('/')
-        );
+        let url = self.v2(&format!("/pods/{pod_id}/action"));
         let (status, body) = self
             .send(self.http.post(url).json(&json!({"action": "stop"})))
             .await?;
@@ -341,9 +328,9 @@ mod tests {
         let client = Client::with_endpoints(
             ApiKey::new(KEY),
             Endpoints {
-                rest: format!("{base}/v1"),
                 graphql: format!("{base}/graphql"),
                 v2: format!("{base}/v2"),
+                ..Endpoints::default()
             },
         )
         .unwrap();
@@ -351,14 +338,15 @@ mod tests {
     }
 
     fn pod_json(id: &str) -> String {
-        json!({"id": id, "name": "mrun-test", "desiredStatus": "RUNNING", "costPerHr": 0.06,
-               "imageName": "python:3.12-slim", "env": {"MRUN_POD_TOKEN": "t"}})
+        json!({"id": id, "name": "mrun-test", "status": "RUNNING", "cost": 0.06,
+               "image": "python:3.12-slim", "env": {"MRUN_POD_TOKEN": "t"}})
         .to_string()
     }
 
     #[tokio::test]
     async fn every_call_sends_the_user_agent_and_the_bearer_key() {
-        let reply: Reply = Arc::new(|method, path| match (method, path) {
+        let reply: Reply = Arc::new(|method, path| {
+            match (method, path) {
             ("POST", "/graphql") => (
                 200,
                 json!({"data": {"gpuTypes": [
@@ -370,22 +358,23 @@ mod tests {
                 ]}})
                 .to_string(),
             ),
-            ("GET", "/v1/pods") => (200, format!("[{}]", pod_json("p1"))),
-            ("GET", "/v1/pods/p1") => (200, pod_json("p1")),
-            ("POST", "/v1/pods") => (201, pod_json("p2")),
-            ("POST", "/v1/pods/p1/stop") => (200, "{}".into()),
-            ("DELETE", "/v1/pods/p1") => (204, String::new()),
-            ("GET", "/v1/networkvolumes") => (
+            ("GET", "/v2/pods") => (200, format!(r#"{{"pods":[{}]}}"#, pod_json("p1"))),
+            ("GET", "/v2/pods/p1") => (200, pod_json("p1")),
+            ("POST", "/v2/pods") => (201, pod_json("p2")),
+            ("DELETE", "/v2/pods/p1") => (204, String::new()),
+            ("GET", "/v2/network-volumes") => (
                 200,
-                r#"[{"id":"v1","name":"mrun-m","size":50,"dataCenterId":"EU-RO-1"}]"#.into(),
+                r#"{"networkVolumes":[{"id":"v1","name":"mrun-m","size":50,"dataCenter":"EU-RO-1"}],
+                    "pagination":{"nextCursor":null,"hasNextPage":false}}"#.into(),
             ),
-            ("POST", "/v1/networkvolumes") => (
+            ("POST", "/v2/network-volumes") => (
                 200,
-                r#"{"id":"v2","name":"mrun-m","size":60,"dataCenterId":"EU-RO-1"}"#.into(),
+                r#"{"id":"v2","name":"mrun-m","size":60,"dataCenter":"EU-RO-1"}"#.into(),
             ),
-            ("DELETE", "/v1/networkvolumes/v1") => (204, String::new()),
+            ("DELETE", "/v2/network-volumes/v1") => (204, String::new()),
             ("POST", "/v2/pods/p1/action") => (200, r#"{"status":"ok"}"#.into()),
             _ => (418, String::new()),
+        }
         });
         let (client, log) = mock(reply).await;
         let gpus = client.gpu_types().await.unwrap();
@@ -400,24 +389,22 @@ mod tests {
         );
         let create = PodCreate {
             name: "mrun-test-x".into(),
-            image_name: "python:3.12-slim".into(),
+            image: "python:3.12-slim".into(),
             compute: Compute::Cpu {
                 flavor: "cpu3c".into(),
                 vcpus: 2,
             },
             container_disk_gb: 5,
-            volume_gb: 0,
             network_volume_id: None,
             data_center_ids: vec![],
             ports: vec!["8000/http".into()],
             env: Default::default(),
-            docker_entrypoint: vec![],
-            docker_start_cmd: vec![],
-            allowed_cuda_versions: vec![],
+            entrypoint: vec![],
+            min_cuda_version: None,
             min_ram_per_gpu_gb: None,
+            stop_at: None,
         };
         assert_eq!(client.create_pod(&create).await.unwrap().id, "p2");
-        client.stop_pod("p1").await.unwrap();
         client.terminate_pod("p1").await.unwrap();
         assert_eq!(client.list_volumes().await.unwrap()[0].size_gb, 50);
         assert_eq!(
@@ -432,7 +419,7 @@ mod tests {
         client.self_stop("p1").await.unwrap();
 
         let log = log.lock().unwrap();
-        assert_eq!(log.len(), 10);
+        assert_eq!(log.len(), 9);
         for seen in log.iter() {
             assert_eq!(seen.user_agent, USER_AGENT, "{seen:?}");
             assert!(USER_AGENT.starts_with("mrun/"));
@@ -446,33 +433,33 @@ mod tests {
         }
         let created = log
             .iter()
-            .find(|s| s.path == "/v1/pods" && s.method == "POST");
-        assert_eq!(created.unwrap().body["computeType"], "CPU");
+            .find(|s| s.path == "/v2/pods" && s.method == "POST");
+        assert_eq!(created.unwrap().body["cpu"]["id"], "cpu3c");
         let action = log.iter().find(|s| s.path == "/v2/pods/p1/action").unwrap();
         assert_eq!(action.body, json!({"action": "stop"}));
         let volume = log
             .iter()
-            .find(|s| s.path == "/v1/networkvolumes" && s.method == "POST")
+            .find(|s| s.path == "/v2/network-volumes" && s.method == "POST")
             .unwrap();
-        assert_eq!(volume.body["dataCenterId"], "EU-RO-1");
+        assert_eq!(volume.body["dataCenter"], "EU-RO-1");
     }
 
     #[tokio::test]
     async fn errors_are_typed_and_never_contain_the_key() {
         let reply: Reply = Arc::new(|method, path| {
             match (method, path) {
-            ("GET", "/v1/pods") => (401, r#"{"error":"invalid api key"}"#.into()),
-            ("GET", "/v1/pods/gone") => (404, "{}".into()),
-            ("DELETE", "/v1/pods/gone") => (404, "{}".into()),
-            ("POST", "/v1/pods") => (
+            ("GET", "/v2/pods") => (401, r#"{"title":"Unauthorized","status":401,"detail":"invalid api key"}"#.into()),
+            ("GET", "/v2/pods/gone") => (404, "{}".into()),
+            ("DELETE", "/v2/pods/gone") => (404, "{}".into()),
+            ("POST", "/v2/pods") => (
                 400,
-                r#"{"error":"There are no longer any instances available with the requested specifications."}"#
+                r#"{"title":"Bad Request","status":400,"detail":"There are no longer any instances available with the requested specifications."}"#
                     .into(),
             ),
-            ("POST", "/v1/pods/p1/stop") => (403, "forbidden".into()),
+            ("GET", "/v2/pods/p1") => (403, "forbidden".into()),
             ("POST", "/graphql") => (200, r#"{"errors":[{"message":"bad query"}]}"#.into()),
             ("POST", "/v2/pods/p1/action") => (200, r#"{"error":"pod not found"}"#.into()),
-            ("GET", "/v1/networkvolumes") => (403, "<html>error code: 1010</html>".into()),
+            ("GET", "/v2/network-volumes") => (403, "<html>error code: 1010</html>".into()),
             _ => (500, "boom".into()),
         }
         });
@@ -480,7 +467,7 @@ mod tests {
         let errors = [
             client.list_pods().await.unwrap_err(),
             client.get_pod("gone").await.unwrap_err(),
-            client.stop_pod("p1").await.unwrap_err(),
+            client.get_pod("p1").await.unwrap_err(),
             client.gpu_types().await.unwrap_err(),
             client.self_stop("p1").await.unwrap_err(),
             client.list_volumes().await.unwrap_err(),
@@ -494,25 +481,24 @@ mod tests {
         client.terminate_pod("gone").await.unwrap();
         let create = PodCreate {
             name: "mrun-test".into(),
-            image_name: "i".into(),
+            image: "i".into(),
             compute: Compute::Gpu {
                 type_id: "NVIDIA L40S".into(),
                 cloud: CloudType::Secure,
             },
             container_disk_gb: 5,
-            volume_gb: 0,
             network_volume_id: None,
             data_center_ids: vec![],
             ports: vec![],
             env: Default::default(),
-            docker_entrypoint: vec![],
-            docker_start_cmd: vec![],
-            allowed_cuda_versions: vec![],
+            entrypoint: vec![],
+            min_cuda_version: None,
             min_ram_per_gpu_gb: None,
+            stop_at: None,
         };
         let error = client.create_pod(&create).await.unwrap_err();
         assert!(
-            error.to_string().contains("no longer any instances"),
+            matches!(&error, Error::SoldOut { message } if message.contains("no longer any instances")),
             "{error}"
         );
         for error in errors.iter().chain([&error]) {
@@ -523,13 +509,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_list_follows_every_page_and_refuses_an_answer_without_it() {
+        let app = Router::new()
+            .route(
+                "/v2/pods",
+                axum::routing::get(|request: Request| async move {
+                    let last = request.uri().query() == Some("cursor=a%2Fb");
+                    let (id, next) = if last {
+                        ("p2", None)
+                    } else {
+                        ("p1", Some("a/b"))
+                    };
+                    axum::Json(json!({"pods": [{"id": id}],
+                        "pagination": {"nextCursor": next, "hasNextPage": !last}}))
+                }),
+            )
+            .fallback(|| async { "[]" });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v2 = format!("http://{}/v2", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let endpoints = Endpoints {
+            v2,
+            ..Endpoints::default()
+        };
+        let client = Client::with_endpoints(ApiKey::new(KEY), endpoints).unwrap();
+        let ids: Vec<String> = client
+            .list_pods()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, ["p1", "p2"]);
+        assert!(matches!(client.list_volumes().await, Err(Error::Decode(_))));
+    }
+
+    #[tokio::test]
     async fn an_unreachable_server_is_a_transport_error() {
         let client = Client::with_endpoints(
             ApiKey::new(KEY),
             Endpoints {
-                rest: "http://127.0.0.1:9/v1".into(),
                 graphql: "http://127.0.0.1:9/graphql".into(),
                 v2: "http://127.0.0.1:9/v2".into(),
+                ..Endpoints::default()
             },
         )
         .unwrap();
@@ -538,28 +560,54 @@ mod tests {
         assert!(!error.to_string().contains(KEY));
     }
 
+    /// A key in a cloned repository would rent in someone else's account. Runs itself again in a
+    /// folder with a `.env` file, without the variable.
     #[test]
-    fn keys_are_redacted_and_read_from_dotenv() {
+    fn a_key_in_a_dotenv_file_is_not_used() {
+        const CHILD: &str = "MRUN_RUNPOD_DOTENV_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(ApiKey::from_env().is_none());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mrun-runpod-dotenv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".env"),
+            format!("{KEY_VARIABLE}=rpa_from_a_file\n"),
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_key_in_a_dotenv_file_is_not_used", "--nocapture"])
+            .current_dir(&dir)
+            .env_remove(KEY_VARIABLE)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn keys_are_redacted() {
         let key = ApiKey::new(KEY);
         assert_eq!(format!("{key:?}"), "ApiKey(***)");
         assert_eq!(key.to_string(), "***");
-        let text = "# comment\nOTHER=1\nexport RUNPOD_API_KEY=\"rpa_abc\"\n";
-        assert_eq!(dotenv_value(text, KEY_VARIABLE).as_deref(), Some("rpa_abc"));
+    }
+
+    #[test]
+    fn a_pods_proxy_address_names_its_id_and_port() {
+        let client = Client::new(ApiKey::new(KEY)).unwrap();
+        let pod = Pod {
+            id: "abc".into(),
+            ..Pod::default()
+        };
         assert_eq!(
-            dotenv_value("RUNPOD_API_KEY='x y'", KEY_VARIABLE).as_deref(),
-            Some("x y")
+            client.proxy_url(&pod, 8000),
+            "https://abc-8000.proxy.runpod.net"
         );
-        assert_eq!(dotenv_value("RUNPOD_API_KEY=", KEY_VARIABLE), None);
-        assert_eq!(dotenv_value("RUNPOD_API_KEY_2=a", KEY_VARIABLE), None);
-        let dir = std::env::temp_dir().join(format!("mrun-runpod-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(".env"), "RUNPOD_API_KEY=rpa_file\n").unwrap();
-        if std::env::var(KEY_VARIABLE).is_err() {
-            assert_eq!(
-                ApiKey::from_env_or_dotenv(&dir),
-                Some(ApiKey::new("rpa_file"))
-            );
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,6 +1,6 @@
 //! `GET /v1/models`, `GET /mrun/status` (schema v1, 002 contract, 012 additions) and the
-//! tracker: the live record of every queued and running request (012 FR-008), the metrics
-//! registry, and the shutdown drain (D052).
+//! tracker: the live record of every queued and running request, the metrics
+//! registry, and the shutdown drain.
 
 use crate::api::chat_completions::Chat;
 use crate::api::handler;
@@ -21,10 +21,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// Finished requests `/mrun/status` keeps (018).
+/// Finished requests `/mrun/status` keeps.
 pub const FINISHED: usize = 20;
 
-/// Time running requests get to finish after SIGTERM before they are cancelled (D052).
+/// Time running requests get to finish after SIGTERM before they are cancelled.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Where a request is.
@@ -86,12 +86,12 @@ impl Rounds {
     }
 }
 
-/// The live record of one request (012 data model). No content: ids, counters and phases.
+/// The live record of one request (data model). No content: ids, counters and phases.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: u64,
     pub api: ApiKind,
-    /// 0 until parallel lanes (011).
+    /// 0 until parallel lanes.
     pub lane: u32,
     pub phase: Phase,
     /// From the render while queued, then the engine's count.
@@ -102,7 +102,7 @@ pub struct Entry {
     pub progress: u32,
     /// The miss cause (`None` on a hit or while queued).
     pub cause: Option<Cause>,
-    /// The miss report's `unreused` tokens (003 FR-010, 012 FR-014); `None` while queued.
+    /// The miss report's `unreused` tokens; `None` while queued.
     pub unreused: Option<u32>,
     pub generated: u32,
     pub first_token: Option<Instant>,
@@ -114,9 +114,9 @@ pub struct Entry {
     pub queued_at: Instant,
     /// Cancels the request (shutdown).
     pub ticket: Option<Ticket>,
-    /// The pool member that sent it (026); `None` from this Mac.
+    /// The pool member that sent it; `None` from this Mac.
     pub member: Option<String>,
-    /// Speculative decoding (006): drafted, accepted, verify passes; `None` until a verify.
+    /// Speculative decoding: drafted, accepted, verify passes; `None` until a verify.
     pub speculation: Option<[u32; 3]>,
 }
 
@@ -216,10 +216,10 @@ pub enum Stage {
 pub struct Tracker {
     next_id: std::sync::atomic::AtomicU64,
     requests: Mutex<BTreeMap<u64, Entry>>,
-    /// The last [`FINISHED`] requests that left the queue, newest last (018 FR-005: Now's
+    /// The last [`FINISHED`] requests that left the queue, newest last (Now's
     /// reuse ribbons). Counters only, no content.
     finished: Mutex<std::collections::VecDeque<Value>>,
-    /// Session replay's records (025).
+    /// Session replay's records.
     pub history: Mutex<History>,
     /// `ended_ms` counts from here.
     started: Instant,
@@ -263,7 +263,7 @@ impl Tracker {
         self.map().insert(entry.id, entry);
     }
 
-    /// The pool's queue (026 FR-007): who runs now, and how many requests wait per sender
+    /// The pool's queue: who runs now, and how many requests wait per sender
     /// (`null`: this Mac), oldest first.
     pub fn pool_queue(&self) -> Value {
         let map = self.map();
@@ -423,7 +423,7 @@ impl Tracker {
         self.stage.subscribe()
     }
 
-    /// SIGTERM (D052): refuses new work and cancels queued requests at once, gives running
+    /// SIGTERM: refuses new work and cancels queued requests at once, gives running
     /// ones `grace` to finish, then cancels them. Returns when no request is left or right
     /// after the cancel.
     pub async fn drain(&self, grace: Duration) {
@@ -487,7 +487,7 @@ pub(crate) fn model_json(
         // The vLLM-style field OpenCode's local discovery reads.
         model["max_model_len"] = capacity.into();
         model["max_output_tokens"] = max_output.into();
-        // What the model reads (009): clients that ask send images only when it does.
+        // What the model reads: clients that ask send images only when it does.
         model["input_modalities"] = if vision {
             json!(["text", "image"])
         } else {
@@ -497,7 +497,7 @@ pub(crate) fn model_json(
     model
 }
 
-/// `GET /v1/models`: answers at once in every state (D047), in a shape both Anthropic (`data`
+/// `GET /v1/models`: answers at once in every state, in a shape both Anthropic (`data`
 /// of `{type, id, display_name, created_at}`, `has_more`) and OpenAI (`object: list`) clients
 /// read; while loading the model being loaded, without capacity fields.
 pub async fn models(State(state): State<ServerState>) -> Response {
@@ -505,15 +505,14 @@ pub async fn models(State(state): State<ServerState>) -> Response {
         .map(|(id, capacity, max_output, vision)| model_json(&id, capacity, max_output, vision))
         .into_iter()
         .collect();
+    axum::Json(model_list(data)).into_response()
+}
+
+/// The `/v1/models` body of the listed model, if any.
+pub fn model_list(data: Vec<Value>) -> Value {
     let first = data.first().map(|m| m["id"].clone()).unwrap_or(Value::Null);
-    axum::Json(json!({
-        "object": "list",
-        "data": data,
-        "has_more": false,
-        "first_id": first,
-        "last_id": first,
-    }))
-    .into_response()
+    json!({"object": "list", "data": data, "has_more": false, "first_id": first,
+        "last_id": first})
 }
 
 /// `GET /v1/models/{id}`: the listed model under its id (any requested id names it, as
@@ -523,7 +522,7 @@ pub async fn model(State(state): State<ServerState>, Path(id): Path<String>) -> 
         Some((_, capacity, max_output, vision)) => {
             let mut model = model_json(&id, capacity, max_output, vision);
             // The model's own sampling defaults and thinking mode, for the window's chat
-            // inspector (018 FR-010a): mrun's extension, additive.
+            // inspector: mrun's extension, additive.
             if let Ok(loaded) = handler::ready(&state) {
                 let d = loaded.defaults;
                 model["defaults"] = json!({
@@ -595,7 +594,7 @@ pub async fn clear_cache(State(state): State<ServerState>) -> Response {
 }
 
 /// `dflash` when a drafter is loaded, `lookup` when only prompt lookup drafts, `null` when
-/// speculation is off (030).
+/// speculation is off.
 pub fn drafter_label(on: bool, drafter: Option<&mrun_engine::Drafter>) -> Value {
     match (on, drafter) {
         (false, _) => Value::Null,
@@ -604,7 +603,7 @@ pub fn drafter_label(on: bool, drafter: Option<&mrun_engine::Drafter>) -> Value 
     }
 }
 
-/// The engine's backend (016 FR-008): nuvec, the numerics class from the engine, the version and
+/// The engine's backend: nuvec, the numerics class from the engine, the version and
 /// kernel mode from this build (`null` without an engine).
 fn backend_json(numerics: &mrun_engine::engine::Numerics) -> Value {
     let build = crate::cli::version::backend();
@@ -637,7 +636,7 @@ pub async fn launch(State(state): State<ServerState>) -> Response {
     .into_response()
 }
 
-/// `GET /mrun/status`: reads only the tracker, atomics and snapshots (012 FR-012).
+/// `GET /mrun/status`: reads only the tracker, atomics and snapshots.
 pub async fn status(State(state): State<ServerState>) -> Response {
     let mut body = json!({
         "schema_version": 1,
@@ -671,7 +670,7 @@ pub async fn status(State(state): State<ServerState>) -> Response {
             "family": info.family,
             "syntax": ChatSyntax::get(loaded.syntax).name,
         });
-        // The numerics class the engine runs with (FR-027, D044; 002 T067).
+        // The numerics class the engine runs with.
         body["numerics"] = json!({
             "backend": mrun_engine::BACKEND,
             "nax": if info.numerics.nax { "on" } else { "off" },
@@ -692,7 +691,7 @@ pub async fn status(State(state): State<ServerState>) -> Response {
         let on = loaded.handle.speculation();
         body["speculation"] = json!({
             "mode": if on { state.args.speculation.as_str() } else { "off" },
-            // Who drafts (030): the model's DFlash drafter, or prompt lookup.
+            // Who drafts: the model's DFlash drafter, or prompt lookup.
             "drafter": drafter_label(on, info.drafter.as_ref()),
             "drafter_repo": info.drafter.as_ref().map(|d| d.name.as_str()),
             "drafted": total(&metrics.drafted),
@@ -715,7 +714,7 @@ pub async fn status(State(state): State<ServerState>) -> Response {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .spliced_total(),
-                // FR-020: current-turn assistant messages seen and spliced, per client class.
+                // Current-turn assistant messages seen and spliced, per client class.
                 "splice": serde_json::to_value(
                     loaded
                         .handle

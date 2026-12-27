@@ -1,8 +1,8 @@
 <script lang="ts">
-  // One chat message. Assistant replies carry a quiet stats line, reuse first (FR-008): it is
+  // One chat message. Assistant replies carry a quiet stats line, reuse first: it is
   // what makes mrun's chat different, every follow-up reuses the conversation. Reasoning shows
-  // its progress while it runs and collapses to "Thought for N s" (FR-009; 019 FR-001). Copy,
-  // Edit and Regenerate appear on hover and focus and in the context menu (019 FR-002, FR-003).
+  // its progress while it runs and collapses to "Thought for N s". Copy,
+  // Edit and Regenerate appear on hover and focus and in the context menu.
   import { copyText } from "../lib/clipboard";
   import { keptWords, perPass, seconds, stopWord, tokens } from "../lib/format";
   import { contextMenu, type MenuItem } from "../lib/native.svelte";
@@ -22,6 +22,7 @@
     oncancel,
     onregenerate,
     tools = [],
+    vision = false,
     ondecide,
     onallow,
   }: {
@@ -34,8 +35,10 @@
     oncommit?: (text: string) => void;
     oncancel?: () => void;
     onregenerate?: () => void;
-    /** The tool servers on in this chat (028). */
+    /** The tool servers on in this chat. */
     tools?: string[];
+    /** The served model reads images. */
+    vision?: boolean;
     ondecide?: (id: string, decision: "once" | "always" | "deny" | "retry" | "continue") => void;
     onallow?: (id: string, index: number) => void;
   } = $props();
@@ -54,7 +57,7 @@
     thinking ? (message.reasoning ?? "").trimEnd().split("\n").filter((l) => l.trim()).at(-1)?.trim() ?? "" : "",
   );
 
-  // A one-second ticker only while reasoning runs (SC-001).
+  // A one-second ticker only while reasoning runs.
   $effect(() => {
     if (!thinking) return;
     now = Date.now();
@@ -177,7 +180,7 @@
     {#if message.text}<Markdown text={message.text} />{:else if streaming && !message.reasoning && !message.tools?.length}<span class="caret" aria-label="Waiting for the reply"></span>{/if}
     {#if message.tools?.length}
       <div class="calls">
-        {#each message.tools as call (call.id)}<ToolCard {call} on={tools} {ondecide} {onallow} />{/each}
+        {#each message.tools as call (call.id)}<ToolCard {call} on={tools} {vision} {ondecide} {onallow} />{/each}
       </div>
     {/if}
     {#if st && !streaming}

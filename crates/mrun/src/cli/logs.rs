@@ -50,7 +50,7 @@ pub fn tail(n: usize) -> String {
 }
 
 /// The last `n` lines the log gained after byte `start` (the log's length when a server was
-/// started), so a failed start does not repeat an earlier run's error (008 local release dry run).
+/// started), so a failed start does not repeat an earlier run's error (local release dry run).
 pub fn tail_since(start: u64, n: usize) -> String {
     let bytes = fs::read(log_file()).unwrap_or_default();
     since(&bytes, start, n)

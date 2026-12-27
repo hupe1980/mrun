@@ -1,11 +1,11 @@
-//! Curated aliases (D027 as revised by D040 and D048): ordered by size, each pinned to a commit with
+//! Curated aliases: ordered by size, each pinned to a commit with
 //! the blob id of every file `pull` fetches, and the numbers the per-machine default is computed
 //! from.
 //!
 //! Pins were read from `GET https://huggingface.co/api/models/<repo>/revision/<commit>?blobs=true`;
 //! the state sizes come from each pinned `config.json` through the family formulas, the vision
 //! bytes from the safetensors headers.
-//! `qwen3` (Qwen3-8B) is no longer an alias (D040); `mlx-community/Qwen3-8B-4bit` stays pullable
+//! `qwen3` (Qwen3-8B) is no longer an alias; `mlx-community/Qwen3-8B-4bit` stays pullable
 //! by repo id.
 
 use super::{Fit, fit, model_info};
@@ -25,30 +25,30 @@ pub struct Alias {
     pub size: u64,
     /// Bytes of the `*.safetensors` files.
     pub weights: u64,
-    /// Tensor bytes of the vision tower inside `weights` (009: loaded unless `--vision off`, or `auto` leaves it out).
+    /// Tensor bytes of the vision tower inside `weights` (loaded unless `--vision off`, or `auto` leaves it out).
     pub vision: u64,
     /// 001 `kv_bytes_per_token` of the pinned `config.json`.
     pub kv_bytes_per_token: u64,
     /// 001 `recurrent_bytes` of the pinned `config.json` (one checkpoint).
     pub recurrent_bytes: u64,
     pub max_position: u32,
-    /// Scratch the hub plans a model of the family with before it is loaded (001 measures its own
+    /// Scratch the hub plans a model of the family with before it is loaded (measures its own
     /// after warm-up): `scratch + scratch_per_position × depth`. qwen3.5 is fitted to the engine's
     /// two measurements on the M4 Pro (3.26 GiB at a 84,333-token capacity on a simulated 16 GB
-    /// budget, 6.06 GiB at 262,144 on 48 GB; 001 research R18); qwen3.6 has one measurement
+    /// budget, 6.06 GiB at 262,144 on 48 GB); qwen3.6 has one measurement
     /// (5.4 GiB at 262,144), so its per-position part is 0 until a second one exists.
     pub scratch: u64,
     pub scratch_per_position: u64,
     /// Blob id of every file at `revision`: the LFS sha256, else the git blob id.
     pub blobs: &'static [(&'static str, &'static str)],
-    /// Set when the alias is below the client gate (D061): `ls`, `show`, `launch` and `doctor`
+    /// Set when the alias is below the client gate: `ls`, `show`, `launch` and `doctor`
     /// say so.
     pub preview: Option<Preview>,
-    /// The DFlash drafter pulled with the alias (030).
+    /// The DFlash drafter pulled with the alias.
     pub drafter: Option<Drafter>,
 }
 
-/// A DFlash drafter pinned to an alias (030): pulled with it, loaded beside it.
+/// A DFlash drafter pinned to an alias: pulled with it, loaded beside it.
 #[derive(Debug)]
 pub struct Drafter {
     pub repo: &'static str,
@@ -75,7 +75,7 @@ impl Drafter {
     }
 }
 
-/// Why an alias ships as a preview, with the client gate's measured figures (002 SC-001).
+/// Why an alias ships as a preview, with the client gate's measured figures.
 #[derive(Debug)]
 pub struct Preview {
     /// Short reason, e.g. "below the client gate".
@@ -96,13 +96,13 @@ impl Preview {
 }
 
 impl Alias {
-    /// Weight bytes the engine loads: every file, the vision tower included (009).
+    /// Weight bytes the engine loads: every file, the vision tower included.
     pub fn loaded_weights(&self) -> u64 {
         self.weights
     }
 
     /// Fit on `device` from the pinned numbers (nothing needs to be downloaded), as `mrun serve`
-    /// loads it with `--vision auto` (009) and `--speculation auto` (030): the vision tower, then
+    /// loads it with `--vision auto` and `--speculation auto`: the vision tower, then
     /// the drafter, each only while the model still leaves [`DEFAULT_MIN_CONTEXT`] tokens.
     pub fn fit(&self, device: DeviceMemory) -> Fit {
         self.fit_for(device, DEFAULT_MIN_CONTEXT, "auto", Some(1))
@@ -144,14 +144,14 @@ impl Alias {
     }
 
     /// The one line `show`, `launch` and `doctor` print for a preview alias, naming the largest
-    /// alias that is not a preview (D061).
+    /// alias that is not a preview.
     pub fn preview_note(&self) -> Option<String> {
         let preview = self.preview.as_ref()?;
         let larger = ALIASES
             .iter()
             .rev()
             .find(|alias| alias.preview.is_none() && alias.weights > self.weights)
-            .map(|alias| format!("; larger Macs get {}", alias.name))
+            .map(|alias| format!("; with more memory you get {}", alias.name))
             .unwrap_or_default();
         Some(format!(
             "{} is a preview: {} ({}){larger}",
@@ -170,7 +170,7 @@ impl Alias {
     }
 }
 
-/// Context the default alias must leave on this machine (D048: Claude Code's minimum).
+/// Context the default alias must leave on this machine (Claude Code's minimum).
 pub const DEFAULT_MIN_CONTEXT: u32 = DEFAULT_ALIAS_MIN_TOKENS;
 
 /// Smallest first.
@@ -192,7 +192,7 @@ pub static ALIASES: [Alias; 2] = [
         max_position: 262_144,
         scratch: 2_074_483_202,
         scratch_per_position: 16_908,
-        // Client gate on the M4 Pro (002 research, D061): every failure was a
+        // Client gate on the M4 Pro (research): every failure was a
         // 600 s timeout of a stuck session (the 9B model loops or rambles), not an mrun fault.
         drafter: Some(Drafter {
             repo: "z-lab/Qwen3.5-9B-DFlash",
@@ -279,27 +279,9 @@ pub static ALIASES: [Alias; 2] = [
         scratch: 55 * GIB / 10,
         scratch_per_position: 0,
         preview: None,
-        drafter: Some(Drafter {
-            repo: "z-lab/Qwen3.6-35B-A3B-DFlash",
-            revision: "f181eece646affea2c38b2765f1aaa01a9734ccd",
-            license: "apache-2.0",
-            files: &[
-                (
-                    "config.json",
-                    1_222,
-                    "e632a69fbbeb4dcf3562be37ee28967be84adb6b",
-                ),
-                (
-                    "model.safetensors",
-                    771_819_674,
-                    "1fb90ef50a32bfb8dd2abfe601dd3608d6d5b59dc342820a98830f76f8cd72b7",
-                ),
-            ],
-            // 0.39 B parameters at 4.5 bits.
-            weights: 217_074_283,
-            // (4,095 + 256) positions × 6 layers × K and V × 8 heads × 128 × bf16.
-            context: 106_930_176,
-        }),
+        // Its DFlash drafter is slower than plain decoding on prose (0.93×, median 1.10× on an M4
+        // Pro): an expert mixture gains little from checking several tokens at once.
+        drafter: None,
         blobs: &[
             (
                 "chat_template.jinja",
@@ -385,7 +367,7 @@ pub fn pinned(repo: &str, revision: &str) -> Option<&'static Alias> {
 }
 
 /// Scratch to plan a model of `family` with before it is loaded: the family's alias's measured
-/// scratch, else 001's generic estimate.
+/// scratch, else the generic estimate.
 pub fn scratch_estimate(family: &str) -> u64 {
     ALIASES
         .iter()
@@ -403,7 +385,7 @@ pub fn scratch_per_position(family: &str) -> u64 {
 
 /// The largest alias that leaves [`DEFAULT_MIN_CONTEXT`] tokens on `device` with the default
 /// budget; `None` when even the smallest does not (E040 on such a Mac). No RAM-size boundary:
-/// the fit decides (D048). Memory other processes hold does not count here (D062).
+/// the fit decides. Memory other processes hold does not count here.
 pub fn machine_alias(device: DeviceMemory) -> Option<&'static Alias> {
     let device = device.ignoring_available();
     ALIASES
@@ -458,7 +440,7 @@ mod tests {
                 .windows(2)
                 .all(|w| w[0].loaded_weights() < w[1].loaded_weights())
         );
-        assert!(get("qwen3").is_none(), "qwen3 is no longer an alias (D040)");
+        assert!(get("qwen3").is_none(), "qwen3 is no longer an alias");
     }
 
     fn mac(gib: u64, recommended: f64) -> Option<DeviceMemory> {
@@ -466,7 +448,7 @@ mod tests {
             physical: gib * GIB,
             recommended_working_set: (gib as f64 * recommended) as u64 * GIB,
             available: None,
-            estimated: false,
+            source: mrun_engine::budget::MemorySource::Metal,
         })
     }
 
@@ -489,18 +471,18 @@ mod tests {
             "no alias for 8 GB"
         );
         assert!(machine_alias(mac(4, 0.67).unwrap()).is_none());
-        // 16 GB leaves Claude Code's minimum for qwen3.5 (D048).
+        // 16 GB leaves Claude Code's minimum for qwen3.5.
         let fit = get("qwen3.5").unwrap().fit(mac(16, 0.67).unwrap());
         assert!(fit.max_context >= DEFAULT_MIN_CONTEXT, "{fit:?}");
     }
 
-    /// Measured devices (SC-007, T052, research R6): physical memory and Metal's
+    /// Measured devices: physical memory and Metal's
     /// `recommendedMaxWorkingSetSize` as the engine reports them (`mrun run --info`).
     const M4_PRO_48GB: DeviceMemory = DeviceMemory {
         physical: 51_539_607_552,
         recommended_working_set: 40_200_896_512,
         available: None,
-        estimated: false,
+        source: mrun_engine::budget::MemorySource::Metal,
     };
 
     #[test]
@@ -515,12 +497,12 @@ mod tests {
             physical: need,
             recommended_working_set: need / 2,
             available: None,
-            estimated: false,
+            source: mrun_engine::budget::MemorySource::Metal,
         };
         assert!(machine_alias(tiny).is_none());
     }
 
-    /// Simulated small Macs (D060, 004 SC-007, research R6): the qualification Mac is the
+    /// Simulated small Macs: the qualification Mac is the
     /// 48 GB M4 Pro; smaller Macs run there with `--budget-gib` at these public working sets.
     /// `(physical GiB, recommended working set in bytes, expected pick)`.
     const SIMULATED: [(u64, u64, &str); 3] = [
@@ -539,7 +521,7 @@ mod tests {
                 physical: gib << 30,
                 recommended_working_set: working_set,
                 available: None,
-                estimated: false,
+                source: mrun_engine::budget::MemorySource::Metal,
             };
             let pick = machine_alias(device).unwrap();
             let fit = pick.fit(device);
@@ -548,7 +530,7 @@ mod tests {
         }
     }
 
-    /// D048: no RAM-size tier anywhere in `src` outside tests: no `N * GIB` / `N << 30` size
+    /// No RAM-size tier anywhere in `src` outside tests: no `N * GIB` / `N << 30` size
     /// literal of a Mac's memory and no comparison of physical memory with a literal. The one
     /// reference device (`TARGET_48GB`, the data model's `capacity_48gb`) is allowed.
     #[test]
@@ -614,11 +596,7 @@ mod tests {
                 }
             }
         }
-        assert!(
-            found.is_empty(),
-            "RAM-size tiers (D048):\n{}",
-            found.join("\n")
-        );
+        assert!(found.is_empty(), "RAM-size tiers:\n{}", found.join("\n"));
         assert!(
             tier("if physical >= 36 * GIB {"),
             "the check catches a tier"
@@ -628,7 +606,7 @@ mod tests {
     #[test]
     fn the_small_tier_is_a_preview() {
         let note = "qwen3.5 is a preview: below the client gate (Claude Code 27/30, Codex 26/30, \
-                    OpenCode 28/30); larger Macs get qwen3.6";
+                    OpenCode 28/30); with more memory you get qwen3.6";
         assert_eq!(
             get("qwen3.5").unwrap().preview_note().as_deref(),
             Some(note)
@@ -641,7 +619,7 @@ mod tests {
         assert!(get("qwen3.6").unwrap().preview.is_none());
         assert!(preview_note("qwen3.6").is_none());
         assert!(preview_note("org/other").is_none());
-        // The release gate covers the largest alias (D061).
+        // The release gate covers the largest alias.
         assert!(ALIASES.last().unwrap().preview.is_none());
     }
 

@@ -1,4 +1,4 @@
-//! The pool's plan (026 FR-004, R4): which contiguous layers each Mac runs, from each Mac's own
+//! The pool's plan: which contiguous layers each Mac runs, from each Mac's own
 //! budget (III per Mac), the context the pool leaves, and an honest speed range.
 //!
 //! Layers start in proportion to each Mac's room after its fixed costs (the host also carries
@@ -26,7 +26,7 @@ pub struct LayerCost {
     pub active: u64,
     /// State per token (attention layers).
     pub kv_per_token: u64,
-    /// State per sequence (linear layers).
+    /// State per sequence, its kept checkpoints included (linear layers).
     pub recurrent: u64,
 }
 
@@ -47,7 +47,7 @@ pub struct MacSpec {
     pub mac_id: String,
     pub name: String,
     pub chip: String,
-    /// This Mac's own budget (computed on that Mac, D062).
+    /// This Mac's own budget (computed on that Mac).
     pub budget: u64,
     pub gpu_family: String,
     pub power: String,

@@ -1,4 +1,4 @@
-//! Bookkeeping every [`Engine`](crate::Engine) shares (contract v2, D028): the live length with
+//! Bookkeeping every [`Engine`](crate::Engine) shares (contract v2): the live length with
 //! its pending pipelined step, the attention capacity and the growth limit, the stored
 //! checkpoints and segments, the byte accounting and the poisoned state after a failed move.
 //!
@@ -85,7 +85,7 @@ struct Stored<T, D> {
     data: D,
 }
 
-/// The live fields of a lane that is not selected (011).
+/// The live fields of a lane that is not selected.
 #[derive(Debug)]
 struct Live<P> {
     len: u32,
@@ -93,7 +93,6 @@ struct Live<P> {
     limit: u32,
     recurrent_live: bool,
     pending: Option<P>,
-    window: Option<u32>,
 }
 
 impl<P> Default for Live<P> {
@@ -104,12 +103,11 @@ impl<P> Default for Live<P> {
             limit: 0,
             recurrent_live: true,
             pending: None,
-            window: None,
         }
     }
 }
 
-/// The live fields below are the selected lane's (011); the others are parked. Segments and
+/// The live fields below are the selected lane's; the others are parked. Segments and
 /// checkpoints belong to no lane, so a segment detached on one lane attaches on another.
 #[derive(Debug)]
 pub struct Ledger<P, S, C> {
@@ -129,7 +127,7 @@ pub struct Ledger<P, S, C> {
     checkpoints: HashMap<CheckpointId, Stored<Checkpoint, C>>,
     next_id: u64,
     poisoned: Option<String>,
-    /// After a verify (006): the position it started at. Hybrids may then trim to any position
+    /// After a verify: the position it started at. Hybrids may then trim to any position
     /// from it on (the engine holds the state after each); the next state change closes it.
     window: Option<u32>,
     /// The selected lane.
@@ -185,6 +183,7 @@ impl<P, S, C> Ledger<P, S, C> {
         if lane == self.lane {
             return;
         }
+        self.window = None;
         let incoming = self.parked[lane].take().expect("a parked lane");
         let outgoing = self.swap_live(incoming);
         self.parked[self.lane] = Some(outgoing);
@@ -199,7 +198,6 @@ impl<P, S, C> Ledger<P, S, C> {
             limit: std::mem::replace(&mut self.limit, live.limit),
             recurrent_live: std::mem::replace(&mut self.recurrent_live, live.recurrent_live),
             pending: std::mem::replace(&mut self.pending, live.pending),
-            window: std::mem::replace(&mut self.window, live.window),
         }
     }
 
@@ -223,10 +221,6 @@ impl<P, S, C> Ledger<P, S, C> {
 
     pub fn capacity(&self) -> u32 {
         self.capacity
-    }
-
-    pub fn recurrent_live(&self) -> bool {
-        self.recurrent_live
     }
 
     pub fn pending(&self) -> Option<&P> {
@@ -410,6 +404,7 @@ impl<P, S, C> Ledger<P, S, C> {
         if len == active && len > 0 {
             // Keeping every position confirms a pending step.
             self.pending = None;
+            self.window = None;
             return Ok(Trim {
                 rolled_back: None,
                 cut_step: false,
@@ -421,6 +416,7 @@ impl<P, S, C> Ledger<P, S, C> {
         if self.hybrid() && self.recurrent_live && len != 0 && len != confirmed && !windowed {
             return Err(EngineError::NotTrimmable { len, active });
         }
+        self.window = None;
         let rolled_back = self.roll_back();
         self.len = len;
         let zero_recurrent = len == 0 && self.hybrid();
@@ -454,25 +450,6 @@ impl<P, S, C> Ledger<P, S, C> {
         let checkpoint = Checkpoint {
             id: CheckpointId(self.id()),
             position: self.len,
-            bytes,
-        };
-        self.checkpoints.insert(
-            checkpoint.id,
-            Stored {
-                meta: checkpoint,
-                data,
-            },
-        );
-        checkpoint
-    }
-
-    /// Stores a checkpoint of the state at `position` (at most `len()`), taken during the
-    /// append that reached `len()` (in-chunk checkpoints, 003 SC-009).
-    pub fn commit_checkpoint_at(&mut self, position: u32, bytes: u64, data: C) -> Checkpoint {
-        debug_assert!(position <= self.len);
-        let checkpoint = Checkpoint {
-            id: CheckpointId(self.id()),
-            position,
             bytes,
         };
         self.checkpoints.insert(
@@ -530,7 +507,7 @@ impl<P, S, C> Ledger<P, S, C> {
     }
 
     /// [`Ledger::plan_detach`] of a segment that also holds `extra` bytes (a drafter's context
-    /// for its positions, 030).
+    /// for its positions).
     pub fn plan_detach_with(&self, at: u32, extra: u64) -> Result<DetachPlan, EngineError> {
         self.usable()?;
         let end = self.confirmed_len();
@@ -621,11 +598,6 @@ impl<P, S, C> Ledger<P, S, C> {
         self.len = plan.segment.end;
         self.capacity = plan.capacity;
         self.recurrent_live = true;
-    }
-
-    /// The range a stored segment holds.
-    pub fn segment(&self, id: SegmentId) -> Option<Segment> {
-        self.segments.get(&id).map(|s| s.meta)
     }
 
     pub fn drop_segment(&mut self, id: SegmentId) -> bool {
@@ -853,15 +825,21 @@ mod tests {
             l.trim(9).map(|_| ()),
             Err(EngineError::NotTrimmable { len: 9, active: 14 })
         );
-        // Inside it any position is allowed, the pending step rolled back; the window stays.
+        // Inside it any position is allowed, the pending step rolled back; the cut closes it.
         let cut = l.trim(11).unwrap();
         assert_eq!(cut.rolled_back, Some(7));
-        assert_eq!((l.len(), l.window()), (11, Some(10)));
-        l.trim(10).unwrap();
-        // The next change closes it.
+        assert_eq!((l.len(), l.window()), (11, None));
+        assert!(l.trim(10).is_err());
+        // So does any other change, and selecting another lane.
+        l.open_window(10);
         l.advance(1);
         assert_eq!(l.window(), None);
-        assert!(l.trim(10).is_err());
+        l.open_window(10);
+        l.set_lanes(2);
+        assert_eq!(l.window(), Some(10));
+        l.select(1);
+        l.select(0);
+        assert_eq!(l.window(), None);
         l.open_window(10);
         l.reset();
         assert_eq!(l.window(), None);

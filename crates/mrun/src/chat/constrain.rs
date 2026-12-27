@@ -1,12 +1,14 @@
-//! Constrained decoding with llguidance (002 FR-004, FR-036, D032): grammars for
-//! `tool_choice: required`/named and JSON response formats, in each family's own syntax.
+//! Constrained decoding with llguidance: grammars for tool choices,
+//! JSON response formats and `strict` tools, in each family's own syntax.
 //!
-//! Nothing is constrained by default, and nothing is ever forced: a grammar only masks. It arms
-//! at the start of the answer; with thinking on, after the reasoning block (the decode hook
-//! lets a Qwen3 `<think>` block precede it). `strict` tools under `auto` are logged, not
-//! enforced. `tool_choice: none` needs no grammar: the opener token is banned with a fixed mask.
+//! Nothing is constrained by default, and nothing is ever forced: a grammar only masks. The
+//! answer grammar arms at the start of the answer; with thinking on, after the reasoning block
+//! (the decode hook lets a Qwen3 `<think>` block precede it). Under `auto`, `strict` tools need
+//! no grammar for the text: one call's grammar arms at each `<tool_call>`. `tool_choice: none`
+//! bans the opener token with a fixed mask.
 
 use crate::api::model::{ChatRequest, ResponseFormat, ToolChoice, ToolDef};
+use crate::chat::syntax::schema;
 use crate::chat::tokenizer::Tokenizer;
 use llguidance::api::TopLevelGrammar;
 use llguidance::{Matcher, ParserFactory};
@@ -148,15 +150,21 @@ fn byte_level_chars() -> HashMap<char, u8> {
 pub struct Plan {
     /// Grammar of the whole answer (required/named calls, JSON formats).
     pub answer: Option<String>,
+    /// Grammar of each call after its opener (`strict` tools under `auto`).
+    pub call: Option<String>,
     /// Ban the tool-call opener (`tool_choice: none`).
     pub ban_opener: bool,
-    /// Field paths of what the request asks and mrun does not enforce (logged `unenforced`,
-    /// FR-022): `strict` tools under `auto`, a tool choice the syntax has no grammar for.
-    pub unenforced: Vec<&'static str>,
-    /// The field `answer` comes from (`tool_choice` or the response format), logged
-    /// `unenforced` when the grammar does not compile.
-    pub answer_field: &'static str,
+    /// The fields the grammar enforces, logged `unenforced` when there is none for this syntax
+    /// or it does not compile.
+    pub fields: Vec<&'static str>,
 }
+
+/// The field of `strict` tools in the log.
+pub const STRICT: &str = "tools[].strict";
+
+/// Largest and deepest tool schema a grammar is built for.
+const MAX_STRICT_BYTES: usize = 64 * 1024;
+const MAX_STRICT_DEPTH: usize = 64;
 
 /// Opener token of a tool call (both 0.1 syntaxes wrap calls in `<tool_call>`).
 pub const OPENER: &str = "<tool_call>";
@@ -172,79 +180,102 @@ fn lit(text: &str) -> String {
     serde_json::to_string(text).expect("strings serialize")
 }
 
-/// Plans constraints for `request`; grammar text refers to special tokens by id.
-pub fn plan(request: &ChatRequest, syntax: SyntaxId, env: &GrammarEnv) -> Plan {
+/// Plans constraints for `request`; grammar text refers to special tokens by id. `strict` off
+/// plans as if no tool were strict (for a strict schema that does not compile).
+pub fn plan(request: &ChatRequest, syntax: SyntaxId, env: &GrammarEnv, strict: bool) -> Plan {
     let mut plan = Plan::default();
-    let close = env.special(CLOSER);
-    let open = env.special(OPENER);
-    match (&request.tool_choice, open, close) {
-        (ToolChoice::None, _, _) => plan.ban_opener = open.is_some(),
-        (ToolChoice::Required | ToolChoice::Named(_), Some(open), Some(close)) => {
-            let tools: Vec<&ToolDef> = match &request.tool_choice {
-                ToolChoice::Named(name) => {
-                    request.tools.iter().filter(|t| &t.name == name).collect()
-                }
-                _ => request.tools.iter().collect(),
-            };
-            match call_body(syntax, &tools, close) {
-                Some(body) => {
-                    let calls = if request.parallel_tool_calls {
-                        "call (\"\\n\" call)*".to_string()
-                    } else {
-                        "call".to_string()
-                    };
-                    plan.answer = Some(format!(
-                        "start: lead {calls}\n{LEAD}\ncall: <[{open}]> body\n{body}"
-                    ));
-                    plan.answer_field = "tool_choice";
-                }
-                None => plan.unenforced.push("tool_choice"),
-            }
-        }
-        (ToolChoice::Required | ToolChoice::Named(_), _, _) => {
-            plan.unenforced.push("tool_choice");
-        }
-        (ToolChoice::Auto, _, _) => {
-            if request.tools.iter().any(|t| t.strict) {
-                plan.unenforced.push("tools[].strict");
-            }
-        }
+    let strict = |tool: &ToolDef| strict && tool.strict;
+    let too_large = |tool: &ToolDef| {
+        schema::depth(&tool.schema) > MAX_STRICT_DEPTH
+            || tool.schema.to_string().len() > MAX_STRICT_BYTES
+    };
+    let format = match &request.response_format {
+        ResponseFormat::Text => None,
+        ResponseFormat::JsonObject => Some(json!({"type": "object"})),
+        ResponseFormat::JsonSchema(schema) => Some(schema.clone()),
+    };
+    if format.is_some() {
+        plan.fields.push(crate::api::log::format_field(request.api));
     }
-    if plan.answer.is_none() {
-        let schema = match &request.response_format {
-            ResponseFormat::Text => None,
-            ResponseFormat::JsonObject => Some(json!({"type": "object"})),
-            ResponseFormat::JsonSchema { schema, strict, .. } => strict.then(|| schema.clone()),
-        };
-        if let Some(schema) = schema {
-            plan.answer = Some(format!("start: lead %json{schema}\n{LEAD}"));
-            plan.answer_field = crate::api::log::format_field(request.api);
+    let json = |format: Value| format!("start: lead %json{format}\n{LEAD}");
+    let tools: Vec<&ToolDef> = match &request.tool_choice {
+        ToolChoice::None => {
+            plan.ban_opener = env.special(OPENER).is_some();
+            plan.answer = format.map(json);
+            return plan;
         }
+        ToolChoice::Named(name) => request.tools.iter().filter(|t| &t.name == name).collect(),
+        ToolChoice::Auto | ToolChoice::Required => request.tools.iter().collect(),
+    };
+    let forced = request.tool_choice != ToolChoice::Auto;
+    if forced {
+        // A call must come, so there is no text to format.
+        plan.fields = vec!["tool_choice"];
+    }
+    if tools.iter().any(|t| t.strict) {
+        plan.fields.push(STRICT);
+    }
+    if tools.iter().any(|t| strict(t) && too_large(t)) {
+        return plan;
+    }
+    let (Some(open), Some(close), false) =
+        (env.special(OPENER), env.special(CLOSER), tools.is_empty())
+    else {
+        plan.answer = format.filter(|_| !forced).map(json);
+        return plan;
+    };
+    let body = || call_body(syntax, &tools, close, forced, strict);
+    if forced || format.is_some() {
+        let calls = if request.parallel_tool_calls {
+            "call (\"\\n\" call)*"
+        } else {
+            "call"
+        };
+        let answer = match format.filter(|_| !forced) {
+            Some(format) => format!("({calls} | json)\njson: %json{format}"),
+            None => calls.to_string(),
+        };
+        plan.answer = Some(format!(
+            "start: lead {answer}\n{LEAD}\ncall: <[{open}]> body\n{}",
+            body()
+        ));
+    } else if tools.iter().any(|t| strict(t)) {
+        plan.call = Some(format!("start: body\n{}", body()));
     }
     plan
 }
 
-/// Rules `body` (one call after its opener, through the closer) and helpers, or `None` when no
-/// grammar exists for the syntax.
-fn call_body(syntax: SyntaxId, tools: &[&ToolDef], close: u32) -> Option<String> {
-    if tools.is_empty() {
-        return None;
-    }
+/// Rules `body` (one call after its opener, through the closer) and helpers. Arguments of a
+/// strict tool follow its schema; any other tool's are well-formed only.
+fn call_body(
+    syntax: SyntaxId,
+    tools: &[&ToolDef],
+    close: u32,
+    forced: bool,
+    strict: impl Fn(&ToolDef) -> bool,
+) -> String {
     let mut rules = String::new();
     let mut alts = Vec::new();
     for (i, tool) in tools.iter().enumerate() {
-        let schema = if tool.strict {
-            tool.schema.clone()
-        } else {
-            json!({"type": "object"})
-        };
         match syntax {
             SyntaxId::Hermes => {
                 let head = format!("{{\"name\": {}, \"arguments\": ", lit(&tool.name));
+                let schema = if strict(tool) {
+                    tool.schema.clone()
+                } else {
+                    json!({"type": "object"})
+                };
                 rules.push_str(&format!("c{i}: {} %json{schema} \"}}\"\n", lit(&head)));
             }
             SyntaxId::QwenXml => {
-                let params = xml_params(i, tool, &schema, &mut rules);
+                let params = if strict(tool) {
+                    xml_params(i, &tool.schema, &mut rules)
+                } else if forced && tool.schema["required"][0].is_string() {
+                    // A forced call would otherwise tend to end at once, without arguments.
+                    "param+ ".into()
+                } else {
+                    "param* ".into()
+                };
                 rules.push_str(&format!(
                     "c{i}: {} {params}{}\n",
                     lit(&format!("<function={}>\n", tool.name)),
@@ -254,18 +285,24 @@ fn call_body(syntax: SyntaxId, tools: &[&ToolDef], close: u32) -> Option<String>
         }
         alts.push(format!("c{i}"));
     }
-    Some(format!(
+    if syntax == SyntaxId::QwenXml {
+        rules.push_str(
+            "param: \"<parameter=\" /[^>\\n]+/ \">\\n\" value\n\
+             value[suffix=\"\\n</parameter>\\n\"]: /(.|\\n)*/\n",
+        );
+    }
+    format!(
         "body: \"\\n\" ({}) \"\\n\" <[{close}]>\n{rules}",
         alts.join(" | ")
-    ))
+    )
 }
 
-/// Qwen XML parameters in declared order: required ones always, optional ones may be skipped.
-/// String values run until `\n</parameter>\n`; other types are JSON of their schema.
-fn xml_params(i: usize, tool: &ToolDef, schema: &Value, rules: &mut String) -> String {
+/// A strict tool's Qwen XML parameters in declared order: required ones always, optional ones
+/// may be skipped. Strings run until `\n</parameter>\n`; other types are JSON of their schema.
+fn xml_params(i: usize, root: &Value, rules: &mut String) -> String {
     let empty = serde_json::Map::new();
-    let properties = schema["properties"].as_object().unwrap_or(&empty);
-    let required: HashSet<&str> = schema["required"]
+    let properties = root["properties"].as_object().unwrap_or(&empty);
+    let required: HashSet<&str> = root["required"]
         .as_array()
         .map(|r| r.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
@@ -273,21 +310,41 @@ fn xml_params(i: usize, tool: &ToolDef, schema: &Value, rules: &mut String) -> S
     for (k, (name, prop)) in properties.iter().enumerate() {
         let rule = format!("p{i}_{k}");
         let open = lit(&format!("<parameter={name}>\n"));
-        let is_string = !tool.strict || matches!(prop["type"].as_str(), None | Some("string"));
-        if is_string {
-            rules.push_str(&format!(
-                "{rule}: {open} v{i}_{k}\nv{i}_{k}[suffix=\"\\n</parameter>\\n\"]: /(.|\\n)*/\n"
-            ));
+        let resolved = schema::resolve(root, prop);
+        let types = schema::types(root, prop);
+        let options = match (&resolved["enum"], resolved.get("const")) {
+            (Value::Array(options), _) => Some(options.clone()),
+            (_, Some(only)) => Some(vec![only.clone()]),
+            _ => None,
+        };
+        let value = if let Some(options) = options {
+            let options: Vec<String> = options
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => lit(s),
+                    other => lit(&other.to_string()),
+                })
+                .collect();
+            format!("({}) \"\\n</parameter>\\n\"", options.join(" | "))
+        } else if types.is_empty() || types.iter().any(|t| t == "string") {
+            "value".into()
         } else {
-            rules.push_str(&format!(
-                "{rule}: {open} %json{prop} \"\\n</parameter>\\n\"\n"
-            ));
-        }
-        if required.contains(name.as_str()) {
-            parts.push_str(&format!("{rule} "));
+            // A reference inside the property still points into the tool's schema.
+            let mut prop = resolved.clone();
+            for definitions in ["$defs", "definitions"] {
+                if let Some(d) = root.get(definitions) {
+                    prop[definitions] = d.clone();
+                }
+            }
+            format!("%json{prop} \"\\n</parameter>\\n\"")
+        };
+        rules.push_str(&format!("{rule}: {open} {value}\n"));
+        let optional = if required.contains(name.as_str()) {
+            ""
         } else {
-            parts.push_str(&format!("{rule}? "));
-        }
+            "?"
+        };
+        parts.push_str(&format!("{rule}{optional} "));
     }
     parts
 }
@@ -306,9 +363,9 @@ pub fn ban(vocab: u32, token: u32) -> TokenMask {
     TokenMask::from_words(&words, vocab)
 }
 
-/// A matcher's mask as the engine's `TokenMask`.
+/// A matcher's mask as the engine's `TokenMask`; only EOS once its grammar is complete.
 pub fn mask_of(matcher: &mut Matcher, vocab: u32) -> Option<TokenMask> {
-    let vob = matcher.compute_mask().ok()?;
+    let vob = matcher.compute_mask_or_eos().ok()?;
     Some(TokenMask::from_words(vob.as_slice(), vocab))
 }
 
@@ -357,7 +414,7 @@ mod tests {
     /// A one-call grammar under `required` for `tool` (strict or not).
     fn required(syntax: SyntaxId, strict: bool) -> (GrammarEnv, Tokenizer, String) {
         let (env, tokenizer) = env();
-        let plan = plan(&request(ToolChoice::Required, strict), syntax, &env);
+        let plan = plan(&request(ToolChoice::Required, strict), syntax, &env, true);
         let lark = plan.answer.unwrap();
         (env, tokenizer, lark)
     }
@@ -385,16 +442,96 @@ mod tests {
     }
 
     #[test]
-    fn strict_tools_under_auto_are_not_enforced() {
+    fn strict_tools_under_auto_get_a_grammar_per_call() {
+        for syntax in [SyntaxId::Hermes, SyntaxId::QwenXml] {
+            let (env, tokenizer) = env();
+            let plan = plan(&request(ToolChoice::Auto, true), syntax, &env, true);
+            assert_eq!((&plan.answer, plan.fields), (&None, vec![STRICT]));
+            let mut matcher = env.matcher(&plan.call.unwrap()).unwrap();
+            let call = match syntax {
+                SyntaxId::Hermes => {
+                    "\n{\"name\": \"read\", \"arguments\": {\"path\":\"a\"}}\n</tool_call>"
+                }
+                SyntaxId::QwenXml => {
+                    "\n<function=read>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>"
+                }
+            };
+            drive(&mut matcher, &tokenizer, call).unwrap();
+            assert!(matcher.is_stopped());
+        }
+        // Nothing strict: nothing to enforce.
         let (env, _) = env();
-        let plan = plan(&request(ToolChoice::Auto, true), SyntaxId::Hermes, &env);
-        assert_eq!(
-            plan,
-            Plan {
-                unenforced: vec!["tools[].strict"],
-                ..Plan::default()
-            }
+        let plan = plan(
+            &request(ToolChoice::Auto, false),
+            SyntaxId::Hermes,
+            &env,
+            true,
         );
+        assert_eq!(plan, Plan::default());
+    }
+
+    #[test]
+    fn a_response_format_leaves_tool_calls_possible() {
+        let (env, tokenizer) = env();
+        for syntax in [SyntaxId::Hermes, SyntaxId::QwenXml] {
+            let mut request = request(ToolChoice::Auto, false);
+            request.response_format = ResponseFormat::JsonSchema(json!({"type": "object",
+                "properties": {"n": {"type": "integer"}}, "required": ["n"]}));
+            let lark = plan(&request, syntax, &env, true).answer.unwrap();
+            let call = match syntax {
+                SyntaxId::Hermes => {
+                    "<tool_call>\n{\"name\": \"read\", \"arguments\": {}}\n</tool_call>"
+                }
+                SyntaxId::QwenXml => "<tool_call>\n<function=read>\n</function>\n</tool_call>",
+            };
+            for text in [call, "{\"n\": 1}"] {
+                let mut matcher = env.matcher(&lark).unwrap();
+                drive(&mut matcher, &tokenizer, text).unwrap();
+                assert!(matcher.is_accepting().unwrap(), "{text}");
+            }
+            for text in ["Sure", "{\"n\": \"x\"}"] {
+                let mut matcher = env.matcher(&lark).unwrap();
+                assert!(drive(&mut matcher, &tokenizer, text).is_err(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_forced_xml_call_takes_any_order_and_needs_an_argument() {
+        let (env, tokenizer, lark) = required(SyntaxId::QwenXml, false);
+        let run = |text: &str| {
+            let mut matcher = env.matcher(&lark).unwrap();
+            drive(&mut matcher, &tokenizer, text)
+        };
+        run("<tool_call>\n<function=read>\n<parameter=limit>\n10\n</parameter>\n<parameter=path>\na\nb\n</parameter>\n</function>\n</tool_call>")
+            .unwrap();
+        assert!(run("<tool_call>\n<function=read>\n</function>\n</tool_call>").is_err());
+    }
+
+    #[test]
+    fn strict_xml_params_follow_references_and_enums() {
+        let (env, tokenizer) = env();
+        let mut request = request(ToolChoice::Required, true);
+        request.tools[0].schema = json!({"type": "object",
+            "$defs": {"Mode": {"type": "string", "enum": ["fast", "slow"]},
+                "Range": {"type": "object", "properties": {"from": {"$ref": "#/$defs/Line"}},
+                    "required": ["from"], "additionalProperties": false},
+                "Line": {"type": "integer"}},
+            "properties": {"mode": {"$ref": "#/$defs/Mode"}, "range": {"$ref": "#/$defs/Range"}},
+            "required": ["mode", "range"], "additionalProperties": false});
+        let lark = plan(&request, SyntaxId::QwenXml, &env, true)
+            .answer
+            .unwrap();
+        let run = |mode: &str, range: &str| {
+            let text = format!(
+                "<tool_call>\n<function=read>\n<parameter=mode>\n{mode}\n</parameter>\n\
+                 <parameter=range>\n{range}\n</parameter>\n</function>\n</tool_call>"
+            );
+            drive(&mut env.matcher(&lark).unwrap(), &tokenizer, &text)
+        };
+        run("slow", "{\"from\": 3}").unwrap();
+        assert!(run("medium", "{\"from\": 3}").is_err());
+        assert!(run("slow", "{\"from\": \"x\"}").is_err());
     }
 
     #[test]
@@ -411,7 +548,12 @@ mod tests {
     #[test]
     fn none_bans_only_the_opener_and_formats_constrain_the_answer() {
         let (env, _) = env();
-        let plan_none = plan(&request(ToolChoice::None, false), SyntaxId::Hermes, &env);
+        let plan_none = plan(
+            &request(ToolChoice::None, false),
+            SyntaxId::Hermes,
+            &env,
+            true,
+        );
         assert!(plan_none.ban_opener && plan_none.answer.is_none());
         let opener = env.special("<tool_call>").unwrap();
         let mask = ban(env.vocab(), opener);
@@ -419,11 +561,15 @@ mod tests {
 
         let mut request = ChatRequest::new(ApiKind::Chat);
         request.response_format = ResponseFormat::JsonObject;
-        let plan = plan(&request, SyntaxId::Hermes, &env);
+        let plan = plan(&request, SyntaxId::Hermes, &env, true);
         let (_, tokenizer) = super::tests::env();
         let mut matcher = env.matcher(&plan.answer.unwrap()).unwrap();
         drive(&mut matcher, &tokenizer, "\n\n{\"a\": 1}").unwrap();
         assert!(matcher.is_accepting().unwrap());
+        // Nothing may follow the object.
+        let mask = mask_of(&mut matcher, env.vocab()).unwrap();
+        let allowed = (0..env.vocab()).filter(|&id| mask.is_allowed(id)).count();
+        assert_eq!(allowed, 1, "only EOS");
     }
 
     #[test]
@@ -432,7 +578,18 @@ mod tests {
         let mut request = request(ToolChoice::Required, true);
         request.tools[0].schema =
             json!({"type": "object", "properties": {"x": {"$ref": "#/nope"}}});
-        let plan = plan(&request, SyntaxId::Hermes, &env);
+        let plan = plan(&request, SyntaxId::Hermes, &env, true);
         assert!(env.matcher(&plan.answer.unwrap()).is_err());
+        // The tool choice survives without the strict schema.
+        let plan = super::plan(&request, SyntaxId::Hermes, &env, false);
+        assert!(env.matcher(&plan.answer.unwrap()).is_ok());
+        // One too large for a grammar is not even tried.
+        request.tools[0].schema =
+            json!({"type": "object", "description": "x".repeat(MAX_STRICT_BYTES)});
+        let plan = super::plan(&request, SyntaxId::Hermes, &env, true);
+        assert_eq!(
+            (plan.answer, plan.fields),
+            (None, vec!["tool_choice", STRICT])
+        );
     }
 }

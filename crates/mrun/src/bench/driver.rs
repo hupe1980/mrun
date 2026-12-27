@@ -1,4 +1,4 @@
-//! One timed request against a system under test, in any of the three API styles (005 FR-013):
+//! One timed request against a system under test, in any of the three API styles:
 //! the request is streamed and every timing is taken client-side from the bytes as they arrive.
 //!
 //! Time to first token ends at the first content event: the first `content_block_delta`
@@ -15,14 +15,14 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-/// How a system is told to ignore end-of-sequence (FR-007).
+/// How a system is told to ignore end-of-sequence.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IgnoreEos {
     /// Not supported: replies may end early (counted).
     #[default]
     None,
-    /// mrun's `x-mrun-ignore-eos: on` request header (002 FR-031).
+    /// mrun's `x-mrun-ignore-eos: on` request header.
     MrunHeader,
     /// `"ignore_eos": true` in the body (llama.cpp).
     Body,
@@ -50,20 +50,24 @@ pub struct Outcome {
     pub prompt_tokens: Option<u32>,
     pub cached_tokens: Option<u32>,
     pub output_tokens: Option<u32>,
-    /// mrun's miss cause (003: `new`, `diverged`, `evicted`, `gap`, `disabled`) and the API
+    /// mrun's miss cause (`new`, `diverged`, `evicted`, `gap`, `disabled`) and the API
     /// message it points at, with its role.
     pub cause: Option<String>,
     pub message_index: Option<u32>,
     pub message_role: Option<String>,
-    /// Tokens between a restored checkpoint and the match, processed again (003 `gap`).
+    /// Tokens between a restored checkpoint and the match, processed again (`gap`).
     pub gap: Option<u32>,
-    /// Tokens shared with a stored or dropped path that were not reused (003 `unreused`).
+    /// Tokens shared with a stored or dropped path that were not reused (`unreused`).
     pub unreused: Option<u32>,
-    /// Tokens of an earlier reply mrun spliced into this prompt (003 FR-016).
+    /// Tokens of an earlier reply mrun spliced into this prompt.
     pub spliced: Option<u32>,
     pub finish: Finish,
     /// `(name, raw arguments)` of each tool call.
     pub tool_calls: Vec<(String, String)>,
+    /// The reply as history items in the API's own shape: one assistant message (Chat, Messages)
+    /// or the output items (Responses). Empty without a reply, or when a call's arguments are not
+    /// a JSON object, because no client could send that back.
+    pub reply: Vec<Value>,
 }
 
 impl Outcome {
@@ -87,8 +91,8 @@ impl Outcome {
         self.finish != Finish::Length && self.output_tokens() < max_tokens
     }
 
-    /// FR-004: more than 10 % short of the forced length. Such a turn invalidates its session
-    /// for timing (FR-005); a smaller shortfall is only counted.
+    /// More than 10 % short of the forced length. Such a turn invalidates its session
+    /// for timing; a smaller shortfall is only counted.
     pub fn ended_early(&self, max_tokens: u32) -> bool {
         self.stopped_short(max_tokens)
             && u64::from(self.output_tokens()) * 10 < u64::from(max_tokens) * 9
@@ -149,7 +153,7 @@ pub fn prepare(
     body
 }
 
-/// The request of the natural-stop pass (D038): streamed with the system's model name and usage
+/// The request of the natural-stop pass: streamed with the system's model name and usage
 /// reporting, the client's own output limit (or [`NATURAL_MAX_TOKENS`] when it set none) and no
 /// ignore-EOS, so the model stops where it would for the client.
 pub fn prepare_natural(api: ApiKind, body: &Value, model: Option<&str>) -> Value {
@@ -178,7 +182,7 @@ pub fn prepare_natural(api: ApiKind, body: &Value, model: Option<&str>) -> Value
     body
 }
 
-/// An HTTP client that talks to the given systems only: no proxy (FR-011).
+/// An HTTP client that talks to the given systems only: no proxy.
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
@@ -257,6 +261,11 @@ struct Reader {
     calls: BTreeMap<u64, (String, String)>,
     /// Messages: the open `tool_use` block.
     block_call: Option<(String, String)>,
+    /// The reply so far: the assistant message (Chat), content blocks (Messages) or output items
+    /// (Responses).
+    reply: Vec<Value>,
+    /// Chat: call ids by index.
+    call_ids: BTreeMap<u64, String>,
 }
 
 impl Reader {
@@ -267,6 +276,19 @@ impl Reader {
             open_call: None,
             calls: BTreeMap::new(),
             block_call: None,
+            reply: Vec::new(),
+            call_ids: BTreeMap::new(),
+        }
+    }
+
+    /// Appends streamed text to `key` of the reply item being received.
+    fn append(&mut self, key: &str, more: Option<&str>) {
+        let (Some(item), Some(more)) = (self.reply.last_mut(), more) else {
+            return;
+        };
+        match item.get_mut(key) {
+            Some(Value::String(text)) => text.push_str(more),
+            _ => item[key] = more.into(),
         }
     }
 
@@ -413,6 +435,14 @@ impl Reader {
         if non_empty("content") || non_empty("reasoning_content") || non_empty("reasoning") {
             self.content(at);
         }
+        if self.reply.is_empty() {
+            self.reply.push(json!({"role": "assistant", "content": ""}));
+        }
+        for key in ["content", "reasoning_content", "reasoning"] {
+            if non_empty(key) {
+                self.append(key, delta[key].as_str());
+            }
+        }
         if non_empty("content") {
             self.close_chat_call(at);
             self.useful(at);
@@ -425,6 +455,9 @@ impl Reader {
                     self.close_chat_call(at);
                 }
                 self.open_call = Some(index);
+                if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
+                    self.call_ids.insert(index, id.into());
+                }
                 let entry = self.calls.entry(index).or_default();
                 if let Some(name) = call["function"]["name"].as_str() {
                     entry.0.push_str(name);
@@ -456,13 +489,20 @@ impl Reader {
                 });
                 self.usage(prompt, Some(cached), None);
             }
-            "content_block_start" if v["content_block"]["type"] == "tool_use" => {
-                let name = v["content_block"]["name"].as_str().unwrap_or_default();
-                self.block_call = Some((name.into(), String::new()));
+            "content_block_start" => {
+                let block = &v["content_block"];
+                self.reply.push(block.clone());
+                if block["type"] == "tool_use" {
+                    let name = block["name"].as_str().unwrap_or_default();
+                    self.block_call = Some((name.into(), String::new()));
+                }
             }
             "content_block_delta" => {
                 self.content(at);
                 let delta = &v["delta"];
+                for key in ["text", "thinking", "signature"] {
+                    self.append(key, delta[key].as_str());
+                }
                 match delta["type"].as_str() {
                     Some("text_delta") if delta["text"].as_str().is_some_and(|s| !s.is_empty()) => {
                         self.useful(at)
@@ -479,6 +519,9 @@ impl Reader {
                 if let Some(call) = self.block_call.take() {
                     if Self::actionable(&call) {
                         self.useful(at);
+                    }
+                    if let Some(block) = self.reply.last_mut() {
+                        block["input"] = arguments(&call.1).unwrap_or(Value::Null);
                     }
                     self.out.tool_calls.push(call);
                 }
@@ -505,8 +548,12 @@ impl Reader {
                 self.useful(at);
             }
             "response.function_call_arguments.delta" => self.content(at),
-            "response.output_item.done" if v["item"]["type"] == "function_call" => {
+            "response.output_item.done" => {
                 let item = &v["item"];
+                self.reply.push(item.clone());
+                if item["type"] != "function_call" {
+                    return Ok(());
+                }
                 self.out.tool_calls.push((
                     item["name"].as_str().unwrap_or_default().into(),
                     item["arguments"].as_str().unwrap_or_default().into(),
@@ -541,9 +588,38 @@ impl Reader {
 
     fn finish(mut self, _at: f64) -> Outcome {
         let calls = std::mem::take(&mut self.calls);
+        if let (ApiKind::Chat, Some(message), false) =
+            (self.api, self.reply.last_mut(), calls.is_empty())
+        {
+            let call = |(index, (name, args)): (&u64, &(String, String))| {
+                let args = if args.trim().is_empty() { "{}" } else { args };
+                json!({"id": self.call_ids.get(index), "type": "function",
+                    "function": {"name": name, "arguments": args}})
+            };
+            message["tool_calls"] = calls.iter().map(call).collect();
+        }
         self.out.tool_calls.extend(calls.into_values());
+        if self.api == ApiKind::Messages {
+            self.reply
+                .retain(|block| block["type"] != "text" || block["text"] != "");
+            if !self.reply.is_empty() {
+                self.reply = vec![json!({"role": "assistant", "content": self.reply})];
+            }
+        }
+        let sendable = |(_, args): &(String, String)| arguments(args).is_some();
+        if self.out.tool_calls.iter().all(sendable) {
+            self.out.reply = self.reply;
+        }
         self.out
     }
+}
+
+/// A call's arguments as an object; none at all are an empty one.
+fn arguments(raw: &str) -> Option<Value> {
+    if raw.trim().is_empty() {
+        return Some(json!({}));
+    }
+    serde_json::from_str(raw).ok().filter(Value::is_object)
 }
 
 fn error_text(error: &Value) -> String {
@@ -552,7 +628,7 @@ fn error_text(error: &Value) -> String {
         .map_or_else(|| error.to_string(), Into::into)
 }
 
-/// Tool calls that are malformed against the request's tools (FR-003a): arguments that are not
+/// Tool calls that are malformed against the request's tools: arguments that are not
 /// valid JSON, an undeclared tool name, or arguments that fail the tool's schema.
 pub fn malformed_calls(api: ApiKind, request: &Value, calls: &[(String, String)]) -> u32 {
     let tools: Vec<(&str, &Value)> = request["tools"]
@@ -674,7 +750,54 @@ mod tests {
         assert!(!out.empty_reply());
     }
 
-    /// T007: `gap` and `unreused` from the comment, and the 10 % rule for "ended early".
+    #[test]
+    fn the_reply_is_kept_in_the_shape_of_its_api() {
+        let chat = read(
+            ApiKind::Chat,
+            &[
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"h\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"m\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\"\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":1}\"}}]}}]}\n\n",
+            ],
+        );
+        assert_eq!(
+            chat.reply,
+            [
+                json!({"role": "assistant", "content": "", "reasoning_content": "hm",
+                "tool_calls": [{"id": "a", "type": "function",
+                    "function": {"name": "read", "arguments": "{\"p\":1}"}}]})
+            ]
+        );
+        let messages = read(
+            ApiKind::Messages,
+            &[
+                "event: content_block_start\ndata: {\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}\n\n",
+                "event: content_block_delta\ndata: {\"delta\":{\"type\":\"signature_delta\",\"signature\":\"s\"}}\n\n",
+                "event: content_block_stop\ndata: {}\n\n",
+                "event: content_block_start\ndata: {\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_stop\ndata: {}\n\n",
+                "event: content_block_start\ndata: {\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"ls\",\"input\":{}}}\n\n",
+                "event: content_block_stop\ndata: {}\n\n",
+            ],
+        );
+        assert_eq!(
+            messages.reply,
+            [json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "hm", "signature": "s"},
+                {"type": "tool_use", "id": "t", "name": "ls", "input": {}}]})]
+        );
+        let item =
+            "{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"ls\",\"arguments\":\"ARGS\"}";
+        let frame = format!("event: response.output_item.done\ndata: {{\"item\":{item}}}\n\n");
+        let valid = read(ApiKind::Responses, &[&frame.replace("ARGS", "{}")]);
+        assert_eq!(valid.reply[0]["call_id"], "c");
+        // No client could send this call back.
+        assert!(read(ApiKind::Responses, &[&frame]).reply.is_empty());
+    }
+
+    /// `gap` and `unreused` from the comment, and the 10 % rule for "ended early".
     #[test]
     fn gap_unreused_and_ended_early() {
         let out = read(

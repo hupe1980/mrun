@@ -1,6 +1,6 @@
 +++
 title = "How it works"
-description = "The design of mrun: one engine thread on nuvec, segmented tokenization and reply splicing, an exact prefix cache, a startup memory budget and interruptible prefill."
+description = "How mrun serves coding agents: an exact prefix cache, a fixed memory budget, parallel requests and speculative decoding on Metal and CUDA."
 weight = 30
 +++
 
@@ -8,7 +8,7 @@ weight = 30
 
 A coding agent sends the whole conversation on every turn: instructions, tool schemas, files,
 tool results and history. After a few turns that is 15,000–60,000 tokens, of which only the last
-few hundred are new. On a laptop GPU, reading the prompt (prefill) is the slow part. Agents also
+few hundred are new. On a local GPU, reading the prompt (prefill) is the slow part. Agents also
 branch (subagents, titles, retries) and cancel often.
 
 ## Request path
@@ -72,13 +72,10 @@ One running request uses exactly the single-sequence path, with speculative deco
 ## nuvec
 
 mrun runs on [nuvec](https://crates.io/crates/nuvec), a pure-Rust port of Apple's
-[MLX](https://github.com/ml-explore/mlx). nuvec provides the arrays and the Metal kernels; mrun
+[MLX](https://github.com/ml-explore/mlx). nuvec provides the arrays and the kernels, Metal on a Mac and CUDA on an
+[NVIDIA GPU](@/docs/nvidia.md); mrun
 owns the model graphs, state layout, memory accounting, scheduling and the server. Model families
-are ported from [mlx-lm](https://github.com/ml-explore/mlx-lm) and checked against it
-([Benchmarks](@/docs/benchmarks.md)). The Metal kernels are compiled into the binary.
-
-Prefill and decode are within a few percent of mlx-lm 0.32.0 ([Benchmarks](@/docs/benchmarks.md));
-the first request's time to first token on a short prompt is about 0.13 s.
+are ported from [mlx-lm](https://github.com/ml-explore/mlx-lm) and checked against its greedy output. The Metal kernels are compiled into the binary.
 
 On M5-class GPUs the Neural Accelerator (NAX) kernels run where MLX would use them
 (`NUVEC_NAX=off` keeps them off). Whether they are used is part of the engine identity shown by
@@ -101,18 +98,19 @@ in one pass. Drafts come from two places:
 - **Prompt lookup.** Agent replies copy a lot (an `Edit`'s old text, a rewritten file, repeated
   paths). When the reply's last tokens appear earlier, mrun drafts the 7 that followed there. A
   full match goes first, since it costs nothing to make.
-- **The DFlash drafter.** A small model pulled with the alias (`z-lab/Qwen3.5-9B-DFlash` for
-  `qwen3.5`, `z-lab/Qwen3.6-35B-A3B-DFlash` for `qwen3.6`, quantized to 4 bits at load) reads the
-  hidden states of some of the model's layers and proposes the next 3 tokens in one forward pass.
-  It keeps the last 4,096 positions of context per lane (about 100 MB), and prefix-cache branches
-  keep theirs.
+- **The DFlash drafter.** `qwen3.5` comes with a small second model (`z-lab/Qwen3.5-9B-DFlash`, quantized
+  to 4 bits at load). It reads the hidden states of some of the model's layers and proposes the next 3
+  tokens in one forward pass. It keeps the last 4,096 positions of context per lane (about 100 MB), and
+  prefix-cache branches keep theirs. `qwen3.6` uses prompt lookup only, because a drafter makes some of its
+  replies slower.
 
 Each position is sampled exactly as plain decoding samples it, with the same random draw, and a
 drafted token is kept only where it equals that sample, so the reply is the same token for token
 whoever drafted. The pass runs nuvec's row-exact kernels: each row has the bits of a one-token
 step; up to 4 rows read each weight once, which is why the drafter proposes 3. A request drafts
 only while its speculative rounds, averaged over 4, are faster than its plain steps, and only
-while it decodes alone. `mrun ps`, Now and each chat reply show who drafted and the tokens per
+while it decodes alone. A draft ends where a grammar or a thinking budget may restrict the next token.
+`mrun ps`, Now and each chat reply show who drafted and the tokens per
 pass. Pools decode plainly.
 
 ## Design rules

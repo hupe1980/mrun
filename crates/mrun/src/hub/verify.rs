@@ -1,5 +1,5 @@
 //! Verification against a manifest: fast checks (size, modification time; a file whose time
-//! changed is re-hashed) on every use and a full re-hash for `mrun verify` (FR-004). A same-size
+//! changed is re-hashed) on every use and a full re-hash for `mrun verify`. A same-size
 //! edit that keeps the modification time passes the fast check; only the re-hash catches it.
 
 use super::Manifest;
@@ -61,12 +61,8 @@ pub fn fast_check(manifest: &mut Manifest, dir: &Path) -> Status {
 }
 
 /// Re-hashes every file (the original bytes of a realigned one); returns the mismatches.
-pub fn full_check(manifest: &Manifest, dir: &Path) -> Vec<String> {
-    full_check_with(manifest, dir, false)
-}
-
-/// [`full_check`], with per-file progress on stderr when `progress` is set (`mrun verify`).
-pub fn full_check_with(manifest: &Manifest, dir: &Path, progress: bool) -> Vec<String> {
+/// Per-file progress goes to stderr when `progress` is set (`mrun verify`).
+pub fn full_check(manifest: &Manifest, dir: &Path, progress: bool) -> Vec<String> {
     manifest
         .files
         .iter()
@@ -80,7 +76,7 @@ pub fn full_check_with(manifest: &Manifest, dir: &Path, progress: bool) -> Vec<S
                     bar.add(chunk.len() as u64);
                 });
                 bar.finish();
-                done.map(|()| hex(&hasher.finalize()))
+                done.map(|()| crate::util::hex(&hasher.finalize()))
             } else {
                 realign::original_sha256(&path, file.pad)
             };
@@ -125,13 +121,21 @@ pub fn mtime_ns(meta: &fs::Metadata) -> u64 {
 }
 
 pub fn sha256_file(path: &Path) -> io::Result<String> {
+    sha256_with(path, |_| {})
+}
+
+/// [`sha256_file`], telling `each` how many bytes were read.
+pub fn sha256_with(path: &Path, mut each: impl FnMut(u64)) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    stream(path, |chunk| hasher.update(chunk))?;
-    Ok(hex(&hasher.finalize()))
+    stream(path, |chunk| {
+        hasher.update(chunk);
+        each(chunk.len() as u64);
+    })?;
+    Ok(crate::util::hex(&hasher.finalize()))
 }
 
 pub fn sha256_bytes(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
+    crate::util::hex(&Sha256::digest(bytes))
 }
 
 /// Git blob id (`sha1("blob <len>\0" + content)`): the hub's hash of files outside LFS.
@@ -139,7 +143,7 @@ pub fn git_sha1_file(path: &Path) -> io::Result<String> {
     let mut hasher = Sha1::new();
     hasher.update(format!("blob {}\0", fs::metadata(path)?.len()));
     stream(path, |chunk| hasher.update(chunk))?;
-    Ok(hex(&hasher.finalize()))
+    Ok(crate::util::hex(&hasher.finalize()))
 }
 
 fn stream(path: &Path, mut each: impl FnMut(&[u8])) -> io::Result<()> {
@@ -152,10 +156,6 @@ fn stream(path: &Path, mut each: impl FnMut(&[u8])) -> io::Result<()> {
         }
         each(&buffer[..read]);
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -177,7 +177,7 @@ mod tests {
         let dir = manifest.dir(&ctx.paths);
         let mut manifest = manifest;
         assert_eq!(fast_check(&mut manifest, &dir), Status::Ready);
-        assert!(full_check(&manifest, &dir).is_empty());
+        assert!(full_check(&manifest, &dir, false).is_empty());
 
         let weights = dir.join("model.safetensors");
         let modified = fs::metadata(&weights).unwrap().modified().unwrap();
@@ -191,7 +191,7 @@ mod tests {
 
         assert_eq!(fast_check(&mut manifest, &dir), Status::Ready);
         assert_eq!(
-            full_check(&manifest, &dir),
+            full_check(&manifest, &dir, false),
             ["model.safetensors does not match its hash"]
         );
     }
@@ -261,22 +261,22 @@ mod tests {
         manifest.files[1].pad = pad;
         manifest.files[1].mtime_ns = mtime_ns(&fs::metadata(&weights).unwrap());
         assert_eq!(fast_check(&mut manifest, &dir), Status::Ready);
-        assert!(full_check(&manifest, &dir).is_empty());
-        assert!(full_check_with(&manifest, &dir, true).is_empty());
+        assert!(full_check(&manifest, &dir, false).is_empty());
+        assert!(full_check(&manifest, &dir, true).is_empty());
 
         let mut bytes = fs::read(&weights).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
         fs::write(&weights, &bytes).unwrap();
         assert_eq!(
-            full_check(&manifest, &dir),
+            full_check(&manifest, &dir, false),
             ["model.safetensors does not match its hash"]
         );
         bytes[last] ^= 1;
         bytes[last - 4] = b'x'; // the last pad byte
         fs::write(&weights, &bytes).unwrap();
         assert_eq!(
-            full_check(&manifest, &dir),
+            full_check(&manifest, &dir, false),
             ["model.safetensors: padding is not spaces"]
         );
     }

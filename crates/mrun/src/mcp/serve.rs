@@ -1,9 +1,13 @@
-//! mrun's own tools (028, FR-010): a stdio MCP server in the binary. `workspace` reads, writes,
+//! mrun's own tools: a stdio MCP server in the binary. `workspace` reads, writes,
 //! edits, finds and runs in one folder (every path inside it; mcp.json cages it there too);
-//! `fetch` reads web pages. Any MCP client can start them: `mrun mcp serve workspace --root DIR`.
+//! `fetch` reads public web pages. Any MCP client can start them: `mrun mcp serve workspace --root DIR`.
 
+use reqwest::Url;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -19,7 +23,10 @@ const SKIP: [&str; 4] = [".git", "node_modules", "target", ".venv"];
 #[derive(Clone, Debug)]
 pub enum Kit {
     Workspace(PathBuf),
-    Fetch,
+    /// `allow_local`: also this Mac and the private network.
+    Fetch {
+        allow_local: bool,
+    },
     Search(super::search::Provider),
 }
 
@@ -27,7 +34,7 @@ impl Kit {
     pub fn name(&self) -> &'static str {
         match self {
             Kit::Workspace(_) => "workspace",
-            Kit::Fetch => "fetch",
+            Kit::Fetch { .. } => "fetch",
             Kit::Search(_) => "search",
         }
     }
@@ -81,7 +88,7 @@ impl Kit {
                     &["command"]
                 ),
             ]),
-            Kit::Fetch => json!([tool(
+            Kit::Fetch { .. } => json!([tool(
                 "fetch",
                 "Read a web page you have the URL of (http or https) as text; HTML is reduced to its readable text. Without a URL, use search first; for pages that need JavaScript or clicks, use the browser tools. A redirect to another site is returned, not followed: fetch that URL to read it.",
                 json!({"url": s("The URL")}),
@@ -92,7 +99,7 @@ impl Kit {
                 &format!(
                     "Search the web through {} and get up to 8 results with title, URL, date and a passage. Use it when you do not know the URL or need current facts; the year is {}. Then fetch the best result to read it; use the browser tools only for pages that need JavaScript or interaction.",
                     provider.name(),
-                    this_year()
+                    crate::chat::template::Date::server_start().ymd().0
                 ),
                 json!({"query": s("What to look for, as a description of the page you want"), "count": n("Results, 1-8 (default 8)")}),
                 &["query"]
@@ -117,7 +124,7 @@ impl Kit {
                     .take(limit)
                     .map(|(i, l)| format!("{:>6}\t{l}", i + 1))
                     .collect();
-                Ok(cut(lines.join("\n")))
+                Ok(cut(lines.join("\n"), MAX_CHARS))
             }
             (Kit::Workspace(root), "write") => {
                 let path = inside(root, arg("path")?)?;
@@ -177,11 +184,8 @@ impl Kit {
                 if found.is_empty() {
                     return Ok("no files match".into());
                 }
-                Ok(cut(found
-                    .into_iter()
-                    .map(|(_, p)| p)
-                    .collect::<Vec<_>>()
-                    .join("\n")))
+                let paths: Vec<String> = found.into_iter().map(|(_, p)| p).collect();
+                Ok(cut(paths.join("\n"), MAX_CHARS))
             }
             (Kit::Workspace(root), "grep") => {
                 let re = regex::Regex::new(arg("pattern")?).map_err(|e| e.to_string())?;
@@ -207,7 +211,7 @@ impl Kit {
                         if re.is_match(line) {
                             out.push_str(&format!("{rel}:{}:{line}\n", i + 1));
                             if out.len() > MAX_CHARS {
-                                return Ok(cut(out));
+                                return Ok(cut(out, MAX_CHARS));
                             }
                         }
                     }
@@ -219,7 +223,7 @@ impl Kit {
                 })
             }
             (Kit::Workspace(root), "bash") => bash(root, arg("command")?, BASH_TIMEOUT).await,
-            (Kit::Fetch, "fetch") => fetch(arg("url")?).await,
+            (Kit::Fetch { allow_local }, "fetch") => fetch(arg("url")?, *allow_local).await,
             (Kit::Search(provider), "search") => {
                 let query = arg("query")?.trim();
                 if query.is_empty() {
@@ -229,7 +233,7 @@ impl Kit {
                     .as_u64()
                     .map_or(super::search::MAX_RESULTS, |c| c as usize);
                 let hits = provider.search(query, count).await?;
-                Ok(cut(super::search::render(query, &hits)))
+                Ok(cut(super::search::render(query, &hits), MAX_CHARS))
             }
             _ => Err(format!("no tool {tool}")),
         }
@@ -335,17 +339,44 @@ pub fn glob(pattern: &str, path: &str) -> bool {
     parts(&p, &s)
 }
 
-/// At most `MAX_CHARS` characters, saying so when cut.
-fn cut(mut text: String) -> String {
-    if text.chars().count() > MAX_CHARS {
-        let end = text
-            .char_indices()
-            .nth(MAX_CHARS)
-            .map_or(text.len(), |(i, _)| i);
-        text.truncate(end);
-        text.push_str(&format!("\n[cut at {MAX_CHARS} characters]"));
+/// At most about `max` characters: the start and the end, where errors are, saying so between.
+pub(super) fn cut(text: String, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text;
     }
-    text
+    let at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    format!(
+        "{}\n[cut at {max} characters]\n{}",
+        &text[..at(max / 2)],
+        &text[at(count - max / 2)..]
+    )
+}
+
+/// The start and the end of a command's output, however much it prints.
+#[derive(Default)]
+struct Output {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+}
+
+impl Output {
+    /// Kept of each end: more than `MAX_CHARS` of any text.
+    const KEEP: usize = 4 * MAX_CHARS;
+
+    fn push(&mut self, bytes: &[u8]) {
+        let (head, rest) = bytes.split_at(bytes.len().min(Self::KEEP - self.head.len()));
+        self.head.extend_from_slice(head);
+        self.tail.extend(rest);
+        self.tail
+            .drain(..self.tail.len().saturating_sub(Self::KEEP));
+    }
+
+    fn text(&mut self) -> String {
+        let mut bytes = self.head.clone();
+        bytes.extend(self.tail.make_contiguous().iter());
+        cut(String::from_utf8_lossy(&bytes).into_owned(), MAX_CHARS)
+    }
 }
 
 async fn bash(root: &Path, command: &str, limit: Duration) -> Result<String, String> {
@@ -367,17 +398,24 @@ async fn bash(root: &Path, command: &str, limit: Duration) -> Result<String, Str
             kill_group(pid);
         }
     };
-    let drain = |pipe: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>| {
-        tokio::spawn(async move {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut bytes).await;
+    let output = Arc::new(Mutex::new(Output::default()));
+    let mut readers = tokio::task::JoinSet::new();
+    let mut read = |mut pipe: Box<dyn tokio::io::AsyncRead + Unpin + Send>| {
+        let output = output.clone();
+        readers.spawn(async move {
+            let mut buf = [0; 8192];
+            while let Ok(n @ 1..) = tokio::io::AsyncReadExt::read(&mut pipe, &mut buf).await {
+                output
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(&buf[..n]);
             }
-            bytes
-        })
+        });
     };
-    let out = drain(child.stdout.take().map(|p| Box::new(p) as _));
-    let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    if let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) {
+        read(Box::new(out));
+        read(Box::new(err));
+    }
     let status = match tokio::time::timeout(limit, child.wait()).await {
         Ok(Ok(status)) => Some(status),
         Ok(Err(e)) => return Err(e.to_string()),
@@ -387,19 +425,21 @@ async fn bash(root: &Path, command: &str, limit: Duration) -> Result<String, Str
             None
         }
     };
-    // A job left in the background keeps the pipes open: a moment, then it ends too.
-    let both = async { (out.await.unwrap_or_default(), err.await.unwrap_or_default()) };
-    tokio::pin!(both);
-    let (stdout, stderr) = match tokio::time::timeout(Duration::from_secs(2), &mut both).await {
-        Ok(output) => output,
-        Err(_) => {
-            end_group();
-            both.await
+    // A job left in the background keeps the pipes open: a moment, then it ends too. One that
+    // left the group is not waited for: dropping the readers closes the pipes.
+    for _ in 0..2 {
+        let closed = async { while readers.join_next().await.is_some() {} };
+        if tokio::time::timeout(Duration::from_secs(1), closed)
+            .await
+            .is_ok()
+        {
+            break;
         }
-    };
-    let mut text = String::from_utf8_lossy(&stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&stderr));
-    let text = cut(text).trim_end().to_string();
+        end_group();
+    }
+    drop(readers);
+    let text = output.lock().unwrap_or_else(|e| e.into_inner()).text();
+    let text = text.trim_end();
     match status {
         None => Err(format!("{text}\n[stopped after {} s]", limit.as_secs())
             .trim_start()
@@ -442,31 +482,79 @@ fn kill_group(pgid: u32) {
 /// The most redirects `fetch` follows on one host.
 const MAX_REDIRECTS: usize = 10;
 
-/// The current year (UTC), for the search tool's description.
-fn this_year() -> i64 {
-    let days = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() / 86_400) as i64;
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let m = (5 * doy + 2) / 153 + if (5 * doy + 2) / 153 < 10 { 3 } else { -9 };
-    yoe + era * 400 + i64::from(m <= 2)
+/// A public address: everything `fetch` may connect to without `--allow-local`. Not this Mac,
+/// not the private network, not the ranges that lead back to either.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_documentation()
+                || matches!(
+                    (a, b, c),
+                    (0, ..) | (100, 64..=127, _) | (192, 0, 0) | (198, 18 | 19, _)
+                )
+                || a >= 224)
+        }
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            let v4 = |hi: u16, lo: u16| {
+                let ([a, b], [c, d]) = (hi.to_be_bytes(), lo.to_be_bytes());
+                is_public(Ipv4Addr::new(a, b, c, d).into())
+            };
+            match s {
+                // IPv4 in IPv6: mapped, NAT64, 6to4.
+                [0, 0, 0, 0, 0, 0xffff, hi, lo] | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => v4(hi, lo),
+                [0x2002, hi, lo, ..] => v4(hi, lo),
+                [0x2001, 0 | 0xdb8, ..] => false,
+                _ => s[0] & 0xe000 == 0x2000,
+            }
+        }
+    }
 }
 
-async fn fetch(url: &str) -> Result<String, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("{url}: {e}"))?;
+const LOCAL_REFUSED: &str = "is on this machine or the private network, which fetch does not read; `mrun mcp serve fetch --allow-local` does";
+
+/// Resolves names to public addresses only. The connection uses what this returns, so a name
+/// cannot pass the check with one address and connect to another.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let mut found: Vec<SocketAddr> =
+                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            found.retain(|a| is_public(a.ip()));
+            if found.is_empty() {
+                return Err(format!("{} {LOCAL_REFUSED}", name.as_str()).into());
+            }
+            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+async fn fetch(url: &str, allow_local: bool) -> Result<String, String> {
+    let parsed = Url::parse(url).map_err(|e| format!("{url}: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("only http and https URLs".into());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("URLs with a user name or password are refused".into());
     }
+    // An address needs no resolver (`Url` has normalized its spelling).
+    let address: Option<IpAddr> = parsed
+        .host_str()
+        .and_then(|h| h.trim_matches(['[', ']']).parse().ok());
+    if let Some(ip) = address
+        && !allow_local
+        && !is_public(ip)
+    {
+        return Err(format!("{ip} {LOCAL_REFUSED}"));
+    }
     // The card named this host: redirects stay on it (http → https allowed); another host is
-    // returned to the model, so its own call names it (029 FR-009).
+    // returned to the model, so its own call names it.
     let host = parsed.host_str().map(str::to_string);
     let port = parsed.port_or_known_default();
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
@@ -481,16 +569,21 @@ async fn fetch(url: &str) -> Result<String, String> {
             attempt.stop()
         }
     });
-    let resp = reqwest::Client::builder()
+    let mut client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(policy)
-        .user_agent(concat!("mrun/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("mrun/", env!("CARGO_PKG_VERSION")));
+    if !allow_local {
+        // A proxy would look the name up again, unchecked.
+        client = client.no_proxy().dns_resolver(PublicOnly);
+    }
+    let resp = client
         .build()
         .map_err(|e| e.to_string())?
         .get(parsed)
         .send()
         .await
-        .map_err(|e| e.without_url().to_string())?;
+        .map_err(crate::util::why)?;
     let status = resp.status();
     if status.is_redirection()
         && let Some(target) = resp
@@ -531,7 +624,7 @@ async fn fetch(url: &str) -> Result<String, String> {
     } else {
         raw.into_owned()
     };
-    let text = cut(text);
+    let text = cut(text, MAX_CHARS);
     if status.is_success() {
         Ok(text)
     } else {
@@ -643,6 +736,96 @@ pub async fn answer(kit: &Kit, msg: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LOCAL: Kit = Kit::Fetch { allow_local: true };
+
+    #[test]
+    fn public_addresses() {
+        for ip in [
+            "93.184.215.14",
+            "1.1.1.1",
+            "2606:4700::1111",
+            "64:ff9b::101:101",
+            "::ffff:1.1.1.1",
+        ] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "10.0.0.1",
+            "172.16.3.4",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.0.0.8",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "2002:7f00:1::",
+            "::7f00:1",
+            "2001:db8::1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_no_local_address_unless_allowed() {
+        let app = axum::Router::new().fallback(|| async { "admin page" });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let public = Kit::Fetch { allow_local: false };
+        // A literal address in its odd spellings too, and a name that resolves to one.
+        for host in [
+            "127.0.0.1",
+            "2130706433",
+            "0x7f.1",
+            "[::ffff:127.0.0.1]",
+            "localhost",
+        ] {
+            let args = json!({"url": format!("http://{host}:{port}/")});
+            let refused = public.call("fetch", &args).await.unwrap_err();
+            assert!(refused.contains("--allow-local"), "{host}: {refused}");
+        }
+        let args = json!({"url": format!("http://localhost:{port}/")});
+        assert_eq!(LOCAL.call("fetch", &args).await.unwrap(), "admin page");
+    }
+
+    #[tokio::test]
+    async fn bash_keeps_both_ends_and_never_waits_for_a_job_that_got_away() {
+        let (dir, _kit) = kit();
+        let long = bash(
+            dir.path(),
+            "echo first; yes | head -c 50000000; echo; echo last",
+            BASH_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert!(long.starts_with("first\ny\n"), "{}", &long[..20]);
+        assert!(long.ends_with("last\n[exit 0]"));
+        assert!(long.len() < MAX_CHARS + 100);
+        // Its own process group: the kill misses it, and it holds the pipe open.
+        let started = std::time::Instant::now();
+        let away = bash(
+            dir.path(),
+            "perl -e 'use POSIX; setsid; sleep 20' & echo done",
+            BASH_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(away, "done\n[exit 0]");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
     fn kit() -> (tempfile::TempDir, Kit) {
         let dir = tempfile::tempdir().unwrap();
@@ -836,11 +1019,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
         let get = |path: &str| json!({"url": format!("http://{addr}{path}")});
-        assert_eq!(
-            Kit::Fetch.call("fetch", &get("/")).await.unwrap(),
-            "arrived"
-        );
-        let away = Kit::Fetch.call("fetch", &get("/away")).await.unwrap();
+        assert_eq!(LOCAL.call("fetch", &get("/")).await.unwrap(), "arrived");
+        let away = LOCAL.call("fetch", &get("/away")).await.unwrap();
         assert_eq!(
             away,
             format!("redirected to http://{other_addr}/admin; fetch it to read it")
@@ -850,7 +1030,7 @@ mod tests {
             0,
             "the other host is never contacted"
         );
-        let creds = Kit::Fetch
+        let creds = LOCAL
             .call("fetch", &json!({"url": format!("http://user:pw@{addr}/")}))
             .await
             .unwrap_err();
@@ -862,8 +1042,7 @@ mod tests {
         let kit = Kit::Search(super::super::search::Provider::new("exa", None, |_| None).unwrap());
         let tools = kit.tools();
         let d = tools[0]["description"].as_str().unwrap();
-        assert!(d.contains(&format!("the year is {}", this_year())), "{d}");
-        assert!(this_year() >= 2026);
+        assert!(d.contains("the year is 20"), "{d}");
         assert!(d.contains("fetch") && d.contains("browser"), "{d}");
     }
 
@@ -893,19 +1072,19 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
         assert_eq!(
-            Kit::Fetch
+            LOCAL
                 .call("fetch", &json!({"url": format!("http://{addr}/")}))
                 .await
                 .unwrap(),
             "hello"
         );
-        let bin = Kit::Fetch
+        let bin = LOCAL
             .call("fetch", &json!({"url": format!("http://{addr}/bin")}))
             .await
             .unwrap_err();
         assert!(bin.contains("not text"));
         assert!(
-            Kit::Fetch
+            LOCAL
                 .call("fetch", &json!({"url": "file:///etc/passwd"}))
                 .await
                 .is_err()

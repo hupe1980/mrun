@@ -1,7 +1,7 @@
 //! `mrun serve`: flags, the engine factory and the HTTP server lifecycle.
 //!
 //! The listener comes up first; the engine loads on its own thread while `/health` answers 503.
-//! The server binds loopback only (002 FR-012): there is no `--host` flag in 0.1.
+//! The server binds loopback only: there is no `--host` flag in 0.1.
 
 use crate::api;
 use crate::api::decode::DecodeOptions;
@@ -26,8 +26,8 @@ use tokio::sync::watch;
 /// Default port of `mrun serve`.
 pub const DEFAULT_PORT: u16 = 8484;
 
-/// Flags of `mrun serve`. Every flag except `--record` also reads
-/// `MRUN_<FLAG>` (004 contract, configuration sources).
+/// Flags of `mrun serve`. Every flag except `--record`, `--relay*` and `--no-turn-diagnostics` also
+/// reads `MRUN_<FLAG>` (contract, configuration sources).
 #[derive(Debug, Clone, clap::Args)]
 pub struct ServeArgs {
     /// Model to serve: alias, Hugging Face repo id (org/name) or local directory [default: this
@@ -48,7 +48,7 @@ pub struct ServeArgs {
     pub queue: usize,
     /// Seconds a non-streaming request may wait in the queue (below Claude Code's 300 s
     /// watchdog); one whose estimated wait is longer is refused at admission. Streaming
-    /// requests have no queue deadline: keepalives hold their clients (D052).
+    /// requests have no queue deadline: keepalives hold their clients.
     #[arg(long, env = "MRUN_QUEUE_WAIT_S", default_value_t = DEFAULT_QUEUE_WAIT_S,
         value_parser = clap::value_parser!(u64).range(1..))]
     pub queue_wait_s: u64,
@@ -65,7 +65,7 @@ pub struct ServeArgs {
     /// [default: 2 when the context holds two lanes of 32K tokens, else 1].
     #[arg(long, env = "MRUN_LANES", value_parser = clap::value_parser!(u32).range(1..=4))]
     pub lanes: Option<u32>,
-    /// Image input (009): `auto` loads the vision tower unless that alone would leave less than
+    /// Image input: `auto` loads the vision tower unless that alone would leave less than
     /// 64K tokens of context (or the requested `--context`); `off` refuses images in messages and
     /// omits them from tool results, giving the tower's memory to the context.
     #[arg(long, env = "MRUN_VISION", default_value = "auto", value_parser = ["auto", "on", "off"])]
@@ -89,13 +89,13 @@ pub struct ServeArgs {
     /// cloud up` starts it). The pod token comes from `MRUN_RELAY_TOKEN`.
     #[arg(long, value_name = "AGENT_URL")]
     pub relay: Option<String>,
-    /// Speculative decoding (006, 030): drafts are checked so the output stays what plain
+    /// Speculative decoding: drafts are checked so the output stays what plain
     /// decoding produces. `auto` uses the model's DFlash drafter when it is pulled and fits,
     /// else prompt lookup; `dflash` requires the drafter; `lookup` drafts from the prompt only;
     /// `off` decodes one token per pass.
     #[arg(long, env = "MRUN_SPECULATION", value_enum, default_value_t = Speculation::Auto)]
     pub speculation: Speculation,
-    /// Port other Macs of a pool reach this one at (026); listens only while a pool runs.
+    /// Port other Macs of a pool reach this one at; listens only while a pool runs.
     #[arg(long, env = "MRUN_POOL_PORT", default_value_t = crate::pool::DEFAULT_PORT)]
     pub pool_port: u16,
     /// The relayed pod's id (status only).
@@ -112,15 +112,15 @@ pub struct ServeArgs {
     pub relay_since: Option<u64>,
 }
 
-/// `--speculation` of `serve` and `run` (006).
+/// `--speculation` of `serve` and `run`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
 pub enum Speculation {
     /// The drafter when it is pulled and fits, else prompt lookup; each while it is faster.
     #[default]
     Auto,
-    /// The model's DFlash drafter (030); refused without one.
+    /// The model's DFlash drafter; refused without one.
     Dflash,
-    /// Prompt lookup only (006): no drafter loaded.
+    /// Prompt lookup only: no drafter loaded.
     Lookup,
     /// One token per pass.
     Off,
@@ -188,9 +188,9 @@ pub struct ServerState {
     pub recorder: Option<Arc<Recorder>>,
     /// The idle-sleep assertion's state, for `/mrun/status`.
     pub power: Arc<std::sync::Mutex<PowerState>>,
-    /// This Mac's side of Mac pools (026).
+    /// This Mac's side of Mac pools.
     pub pool: Arc<crate::pool::Pool>,
-    /// Replaces the served model (026: a pool's model).
+    /// Replaces the served model (a pool's model).
     pub ready: Arc<watch::Sender<Readiness>>,
 }
 
@@ -325,7 +325,7 @@ pub async fn start_with_pool(
                     _ = shutdown_rx => {}
                     _ = terminate() => {}
                 }
-                // D052: refuse new work, cancel queued requests, give running ones 5 s.
+                // Refuse new work, cancel queued requests, give running ones 5 s.
                 tracker.drain(api::status::SHUTDOWN_GRACE).await;
             })
             .await
@@ -338,7 +338,7 @@ pub async fn start_with_pool(
     })
 }
 
-/// Holds the idle-sleep assertion while requests are queued or running (008 FR-009).
+/// Holds the idle-sleep assertion while requests are queued or running.
 async fn keep_awake(
     readiness: watch::Receiver<Readiness>,
     pool: Arc<crate::pool::Pool>,
@@ -355,7 +355,7 @@ async fn keep_awake(
             }
             _ => false,
         };
-        // A Mac lending its memory to a pool stays awake while the pool serves (026 FR-011).
+        // A Mac lending its memory to a pool stays awake while the pool serves.
         let busy = busy || pool.lending();
         let action = power
             .lock()
@@ -424,7 +424,7 @@ pub fn default_factory() -> EngineFactory {
     Box::new(|args: &ServeArgs| load_named(args, &model_name(args)?))
 }
 
-/// Loads the model `name` with this server's settings (026: a Mac's own model again after a
+/// Loads the model `name` with this server's settings (a Mac's own model again after a
 /// pool).
 #[cfg(feature = "engine")]
 pub fn load_named(args: &ServeArgs, name: &str) -> Result<Loaded, CliError> {
@@ -494,7 +494,7 @@ fn detach(args: &ServeArgs) -> Result<(), StartError> {
         .skip(1)
         .filter(|a| a != "--detach")
         .collect();
-    // The child uses this process's resolution of the config file, not a fresh read (017 R5): the
+    // The child uses this process's resolution of the config file, not a fresh read: the
     // file's values go first as flags (the user's own flags come later and win), and the child
     // reads no file.
     let settings = crate::config::settings(&crate::cli::app::cli_command());

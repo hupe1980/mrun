@@ -1,13 +1,17 @@
 //! Helpers shared by the three request decoders: typed field access with JSON paths in errors,
-//! and the request limits checked before queuing (002 data model, validation).
+//! and the request limits checked before queuing (data model, validation).
 
 use crate::api::model::{
-    ApiError, ChatRequest, NAMESPACE_SEP, ResponseFormat, ToolChoice, ToolDef,
+    ApiError, ChatRequest, Message, MessageImage, NAMESPACE_SEP, ResponseFormat, ToolChoice,
+    ToolDef, ToolResult,
 };
+use crate::chat::image::{Image, base64_decode, data_url};
 use crate::chat::stop::StopMatcher;
+use crate::chat::syntax::schema;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
-/// Text standing in for an image inside a tool result (FR-020).
+/// Text standing in for an image inside a tool result.
 pub const IMAGE_PLACEHOLDER: &str =
     "[image omitted: not sent inline, or the model reads no images]";
 
@@ -16,11 +20,11 @@ pub const IMAGE_PLACEHOLDER: &str =
 pub struct DecodeOptions {
     /// `--reject-tool-images`: refuse images in tool results instead of replacing them.
     pub reject_tool_images: bool,
-    /// The served model reads images (009), at this many pixels per token side.
+    /// The served model reads images, at this many pixels per token side.
     pub vision: Option<u32>,
 }
 
-/// Where an image in a request is (009): inline data, or somewhere mrun does not fetch.
+/// Where an image in a request is: inline data, or somewhere mrun does not fetch.
 #[derive(Debug)]
 pub enum ImageSource<'a> {
     Base64(&'a str),
@@ -46,12 +50,109 @@ impl<'a> ImageSource<'a> {
     }
 }
 
-/// Placeholder for an image until decoding attaches the image data.
-pub const IMAGE_MARK: char = '\u{E003}';
+/// The text of a user message or tool result, with the images placed in it.
+#[derive(Debug, Default)]
+pub struct Content {
+    pub text: String,
+    /// Byte offset in `text` of each image.
+    images: Vec<(usize, Arc<Image>)>,
+    /// Images of a tool result that became a placeholder.
+    omitted: u32,
+}
 
-thread_local! {
-    static IMAGES: std::cell::RefCell<Vec<std::sync::Arc<crate::chat::image::Image>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+impl Content {
+    pub fn of(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+
+    /// An image in a user message; a remote one, or any when the model reads none, is refused
+    /// naming the path.
+    pub fn user_image(
+        &mut self,
+        options: DecodeOptions,
+        source: ImageSource<'_>,
+        path: &str,
+    ) -> Result<(), ApiError> {
+        if options.vision.is_none() {
+            return Err(ApiError::invalid(
+                "the served model reads no images (or mrun serve --vision off)",
+                path,
+            ));
+        }
+        let image = inline_image(options, source, path)?.ok_or_else(|| {
+            ApiError::invalid(
+                "mrun does not fetch images: send the image inline (base64 or a data: URL)",
+                path,
+            )
+        })?;
+        self.images.push((self.text.len(), Arc::new(image)));
+        Ok(())
+    }
+
+    /// An image inside a tool result: placed when the model reads it inline, else a
+    /// placeholder, or refused with `--reject-tool-images`.
+    pub fn tool_image(
+        &mut self,
+        options: DecodeOptions,
+        source: ImageSource<'_>,
+        path: &str,
+    ) -> Result<(), ApiError> {
+        if let Some(image) = inline_image(options, source, path)? {
+            self.images.push((self.text.len(), Arc::new(image)));
+        } else if options.reject_tool_images {
+            return Err(ApiError::invalid(
+                "image in a tool result not read: not inline, or the model reads no images (--reject-tool-images)",
+                path,
+            ));
+        } else {
+            self.text.push_str(IMAGE_PLACEHOLDER);
+            self.omitted += 1;
+        }
+        Ok(())
+    }
+
+    /// Appends `text` on its own line.
+    pub fn line(&mut self, text: &str) {
+        if !self.text.is_empty() && !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+        self.text.push_str(text);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.images.is_empty()
+    }
+
+    fn place(&mut self, request: &mut ChatRequest) {
+        let message = request.messages.len();
+        request
+            .images
+            .extend(
+                self.images
+                    .drain(..)
+                    .map(|(at, image)| MessageImage { message, at, image }),
+            );
+    }
+
+    /// Adds it to `request` as a user message.
+    pub fn push_user(mut self, request: &mut ChatRequest) {
+        self.place(request);
+        request.messages.push(Message::User(self.text));
+    }
+
+    /// Adds it to `request` as the result of `call_id`.
+    pub fn push_result(mut self, request: &mut ChatRequest, call_id: String, is_error: bool) {
+        self.place(request);
+        request.messages.push(Message::Tool(ToolResult {
+            call_id,
+            content: self.text,
+            is_error,
+            images_omitted: self.omitted,
+        }));
+    }
 }
 
 /// The image's bytes and size, or `None` when it is remote (never fetched).
@@ -59,8 +160,7 @@ fn inline_image(
     options: DecodeOptions,
     source: ImageSource<'_>,
     path: &str,
-) -> Result<Option<crate::chat::image::Image>, ApiError> {
-    use crate::chat::image::{Image, base64_decode, data_url};
+) -> Result<Option<Image>, ApiError> {
     // Without vision nothing is decoded: the image is only omitted.
     let Some(px) = options.vision else {
         return Ok(None);
@@ -79,53 +179,6 @@ fn inline_image(
         .map_err(|e| ApiError::invalid(e, path))
 }
 
-fn mark(image: crate::chat::image::Image) -> String {
-    IMAGES.with(|i| i.borrow_mut().push(std::sync::Arc::new(image)));
-    IMAGE_MARK.to_string()
-}
-
-/// An image in a user message: its mark when the model reads it; a remote one, or any when the
-/// model reads none, is refused naming the path (FR-020, 009 FR-001).
-pub fn user_image(
-    options: DecodeOptions,
-    source: ImageSource<'_>,
-    path: &str,
-) -> Result<String, ApiError> {
-    if options.vision.is_none() {
-        return Err(ApiError::invalid(
-            "the served model reads no images (or mrun serve --vision off)",
-            path,
-        ));
-    }
-    match inline_image(options, source, path)? {
-        Some(image) => Ok(mark(image)),
-        None => Err(ApiError::invalid(
-            "mrun does not fetch images: send the image inline (base64 or a data: URL)",
-            path,
-        )),
-    }
-}
-
-/// An image inside a tool result: its mark when the model reads it inline, else the placeholder
-/// (`true`: omitted), or refused with `--reject-tool-images`.
-pub fn tool_image(
-    options: DecodeOptions,
-    source: ImageSource<'_>,
-    path: &str,
-) -> Result<(String, bool), ApiError> {
-    if let Some(image) = inline_image(options, source, path)? {
-        return Ok((mark(image), false));
-    }
-    if options.reject_tool_images {
-        Err(ApiError::invalid(
-            "image in a tool result not read: not inline, or the model reads no images (--reject-tool-images)",
-            path,
-        ))
-    } else {
-        Ok((IMAGE_PLACEHOLDER.to_string(), true))
-    }
-}
-
 /// The URL of an OpenAI image part: Chat's `image_url.url` (or a bare string), Responses'
 /// `image_url`; a `file_id` is remote.
 pub fn openai_image_url(part: &Value) -> ImageSource<'_> {
@@ -136,30 +189,31 @@ pub fn openai_image_url(part: &Value) -> ImageSource<'_> {
 }
 
 /// OpenAI user content: a string, or parts whose text is joined and whose images
-/// (`image_url`, `input_image`) are placed (009); anything else is refused with its path.
+/// (`image_url`, `input_image`) are placed; anything else is refused with its path.
 pub fn openai_user_content(
     content: &Value,
     path: &str,
     options: DecodeOptions,
     text_types: &[&str],
-) -> Result<String, ApiError> {
+) -> Result<Content, ApiError> {
     let Value::Array(parts) = content else {
         return join_text_parts(
             content,
             path,
             |p| text_part(p, text_types),
             "unsupported content",
-        );
+        )
+        .map(Content::of);
     };
-    let mut text = String::new();
+    let mut out = Content::default();
     for (j, part) in parts.iter().enumerate() {
         let ppath = format!("{path}.content[{j}]");
         match part["type"].as_str() {
             Some("image_url" | "input_image") => {
-                text.push_str(&user_image(options, openai_image_url(part), &ppath)?);
+                out.user_image(options, openai_image_url(part), &ppath)?;
             }
             _ => match text_part(part, text_types) {
-                Some(t) => text.push_str(t),
+                Some(t) => out.text.push_str(t),
                 None => {
                     return Err(ApiError::invalid(
                         "only text and image content is supported",
@@ -169,65 +223,45 @@ pub fn openai_user_content(
             },
         }
     }
-    Ok(text)
+    Ok(out)
 }
 
-/// Runs `decode` and places the images it marked into `request.images` (009).
-pub fn with_images(
-    decode: impl FnOnce() -> Result<ChatRequest, ApiError>,
-) -> Result<ChatRequest, ApiError> {
-    IMAGES.with(|i| i.borrow_mut().clear());
-    let decoded = decode();
-    let images = IMAGES.with(|i| std::mem::take(&mut *i.borrow_mut()));
-    let mut request = decoded?;
-    attach_images(&mut request, images)?;
-    Ok(request)
-}
-
-fn attach_images(
-    request: &mut ChatRequest,
-    images: Vec<std::sync::Arc<crate::chat::image::Image>>,
-) -> Result<(), ApiError> {
-    use crate::api::model::{Message, MessageImage};
-    let mut next = images.into_iter();
-    let mut placed = Vec::new();
-    let mut take = |text: &mut String, message: usize| -> Result<(), ApiError> {
-        if !text.contains(IMAGE_MARK) {
-            return Ok(());
-        }
-        let mut out = String::with_capacity(text.len());
-        for c in text.chars() {
-            if c == IMAGE_MARK {
-                let image = next.next().ok_or_else(|| {
-                    ApiError::invalid("text contains the character U+E003", "messages")
-                })?;
-                placed.push(MessageImage {
-                    message,
-                    at: out.len(),
-                    image,
-                });
-            } else {
-                out.push(c);
+/// OpenAI tool output (Chat's tool message, Responses' `*_call_output`): a string, or text and
+/// image parts; `path` is the content's.
+pub fn openai_tool_content(
+    content: &Value,
+    path: &str,
+    options: DecodeOptions,
+) -> Result<Content, ApiError> {
+    match content {
+        Value::Null => Ok(Content::default()),
+        Value::String(s) => Ok(Content::of(s)),
+        Value::Array(parts) => {
+            let mut out = Content::default();
+            for (j, part) in parts.iter().enumerate() {
+                let path = format!("{path}[{j}]");
+                match part["type"].as_str() {
+                    Some("input_text" | "output_text" | "text") => {
+                        out.text.push_str(part["text"].as_str().unwrap_or_default());
+                    }
+                    Some("input_image" | "image_url") => {
+                        out.tool_image(options, openai_image_url(part), &path)?;
+                    }
+                    _ => {
+                        return Err(ApiError::invalid(
+                            "only text and image parts are supported",
+                            path,
+                        ));
+                    }
+                }
             }
+            Ok(out)
         }
-        *text = out;
-        Ok(())
-    };
-    for (i, m) in request.messages.iter_mut().enumerate() {
-        match m {
-            Message::User(text) => take(text, i)?,
-            Message::Tool(result) => take(&mut result.content, i)?,
-            Message::Assistant(_) | Message::System(_) => {}
-        }
+        _ => Err(ApiError::invalid(
+            format!("{path} must be a string or an array"),
+            path,
+        )),
     }
-    if next.next().is_some() {
-        return Err(ApiError::invalid(
-            "text contains the character U+E003",
-            "messages",
-        ));
-    }
-    request.images = placed;
-    Ok(())
 }
 
 /// Paths of the fields of `body` outside `known`, each prefixed with `prefix`. Names that are
@@ -253,7 +287,7 @@ pub fn unknown_fields(body: &Value, known: &[&str], prefix: &str) -> Vec<String>
 }
 
 /// Logs `ignored-field {path}` once per process and path for each field of `body` outside
-/// `known` (FR-041, D055: every field is accepted; an unknown one is ignored and named in the
+/// `known` (every field is accepted; an unknown one is ignored and named in the
 /// log).
 pub fn ignore_unknown(body: &Value, known: &[&str], prefix: &str) {
     static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -269,11 +303,11 @@ pub fn ignore_unknown(body: &Value, known: &[&str], prefix: &str) {
 /// Most messages per request.
 pub const MAX_MESSAGES: usize = 4_096;
 /// Most tools per request.
-pub const MAX_TOOLS: usize = 256;
-/// Largest tool or response schema, serialized.
+pub const MAX_TOOLS: usize = 1024;
+/// Largest response schema, serialized.
 pub const MAX_SCHEMA_BYTES: usize = 64 * 1024;
-/// Deepest tool or response schema.
-pub const MAX_SCHEMA_DEPTH: usize = 16;
+/// Deepest response schema.
+pub const MAX_SCHEMA_DEPTH: usize = 64;
 
 pub fn obj<'a>(
     value: &'a Value,
@@ -320,6 +354,18 @@ pub fn opt_u32(value: &Value, key: &str) -> Result<Option<u32>, ApiError> {
     }
 }
 
+/// A sampling seed: any integer (OpenAI's is signed).
+pub fn opt_seed(value: &Value, key: &str) -> Result<Option<u64>, ApiError> {
+    match &value[key] {
+        Value::Null => Ok(None),
+        v => v
+            .as_u64()
+            .or_else(|| v.as_i64().map(|n| n as u64))
+            .map(Some)
+            .ok_or_else(|| ApiError::invalid(format!("{key} must be an integer"), key)),
+    }
+}
+
 pub fn opt_f32(value: &Value, key: &str) -> Result<Option<f32>, ApiError> {
     match &value[key] {
         Value::Null => Ok(None),
@@ -357,23 +403,14 @@ pub fn stops(value: &Value, key: &str) -> Result<Vec<String>, ApiError> {
     Ok(stops)
 }
 
-/// Depth of nested objects and arrays.
-fn depth(value: &Value) -> usize {
-    match value {
-        Value::Object(map) => 1 + map.values().map(depth).max().unwrap_or(0),
-        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
-        _ => 0,
-    }
-}
-
-pub fn check_schema(schema: &Value, path: &str) -> Result<(), ApiError> {
-    if serde_json::to_string(schema).map_or(0, |s| s.len()) > MAX_SCHEMA_BYTES {
+pub fn check_schema(value: &Value, path: &str) -> Result<(), ApiError> {
+    if serde_json::to_string(value).map_or(0, |s| s.len()) > MAX_SCHEMA_BYTES {
         return Err(ApiError::invalid(
             format!("schema is larger than {MAX_SCHEMA_BYTES} bytes"),
             path,
         ));
     }
-    if depth(schema) > MAX_SCHEMA_DEPTH {
+    if schema::depth(value) > MAX_SCHEMA_DEPTH {
         return Err(ApiError::invalid(
             format!("schema is nested deeper than {MAX_SCHEMA_DEPTH} levels"),
             path,
@@ -386,7 +423,7 @@ pub fn check_tool(tool: &ToolDef, path: &str) -> Result<(), ApiError> {
     if tool.name.is_empty() {
         return Err(ApiError::invalid("tool name must not be empty", path));
     }
-    check_schema(&tool.schema, path)
+    Ok(())
 }
 
 /// Request-wide limits, on the raw arrays before anything is decoded or copied.
@@ -481,12 +518,13 @@ pub fn function_tool(
         strict: tool["strict"].as_bool().unwrap_or(false),
         deferred: tool["defer_loading"].as_bool().unwrap_or(false),
         namespace: namespace.map(str::to_string),
+        custom: false,
     };
     check_tool(&def, path)?;
     Ok(def)
 }
 
-/// OpenAI `tool_choice`: `auto`, `none`, `required`, or a function named by `name` or
+/// OpenAI `tool_choice`: `auto`, `none`, `required`, or a tool named by `name` or
 /// `function.name`; a named tool must be declared.
 pub fn openai_tool_choice(request: &ChatRequest, choice: &Value) -> Result<ToolChoice, ApiError> {
     let choice = match choice {
@@ -497,13 +535,12 @@ pub fn openai_tool_choice(request: &ChatRequest, choice: &Value) -> Result<ToolC
             "required" => ToolChoice::Required,
             _ => return Err(ApiError::invalid("unknown tool_choice", "tool_choice")),
         },
-        Value::Object(_) if choice["type"] == "function" => {
+        Value::Object(_) if choice["type"] == "function" || choice["type"] == "custom" => {
             let name = choice["function"]["name"]
                 .as_str()
+                .or(choice["custom"]["name"].as_str())
                 .or(choice["name"].as_str())
-                .ok_or_else(|| {
-                    ApiError::invalid("tool_choice must name a function", "tool_choice")
-                })?;
+                .ok_or_else(|| ApiError::invalid("tool_choice must name a tool", "tool_choice"))?;
             ToolChoice::Named(name.to_string())
         }
         _ => {
@@ -528,7 +565,7 @@ pub fn declared(request: &ChatRequest, choice: &ToolChoice, path: &str) -> Resul
     }
 }
 
-/// OpenAI response format: `type` from `format`, `name`/`schema`/`strict` from `spec` (Chat
+/// OpenAI response format: `type` from `format`, `schema` from `spec` (Chat
 /// nests them under `json_schema`, Responses does not).
 pub fn response_format(
     format: &Value,
@@ -543,11 +580,7 @@ pub fn response_format(
             Some("json_schema") => {
                 let schema = spec["schema"].clone();
                 check_schema(&schema, &format!("{path}.schema"))?;
-                ResponseFormat::JsonSchema {
-                    name: spec["name"].as_str().unwrap_or("response").to_string(),
-                    schema,
-                    strict: spec["strict"].as_bool().unwrap_or(false),
-                }
+                ResponseFormat::JsonSchema(schema)
             }
             _ => {
                 return Err(ApiError::invalid(
@@ -616,13 +649,28 @@ mod tests {
     }
 
     #[test]
+    fn seeds_are_integers() {
+        let seed = |v: Value| opt_seed(&json!({"seed": v}), "seed");
+        assert_eq!(seed(json!(7)).unwrap(), Some(7));
+        assert_eq!(seed(json!(-1)).unwrap(), Some(u64::MAX));
+        assert_eq!(seed(Value::Null).unwrap(), None);
+        for bad in [json!("7"), json!(1.5)] {
+            assert_eq!(seed(bad).unwrap_err().param.as_deref(), Some("seed"));
+        }
+    }
+
+    #[test]
     fn xapi_schema_depth_limit() {
         let mut schema = json!({"type": "string"});
         for _ in 0..MAX_SCHEMA_DEPTH {
             schema = json!({"type": "object", "properties": {"x": schema}});
         }
-        let error = check_schema(&schema, "tools[0]").unwrap_err();
-        assert_eq!(error.param.as_deref(), Some("tools[0]"));
+        let error = check_schema(&schema, "response_format").unwrap_err();
+        assert_eq!(error.param.as_deref(), Some("response_format"));
+        // A tool is never refused for its schema: it is only not enforced.
+        let tool = json!({"name": "deep", "parameters": schema});
+        let tool = function_tool(&tool, "tools[0]", "parameters", None).unwrap();
+        assert!(check_tool(&tool, "tools[0]").is_ok());
         assert!(check_schema(&json!({"type": "object", "properties": {}}), "t").is_ok());
     }
 
@@ -666,7 +714,7 @@ mod tests {
         let format = json!({"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}, "strict": true}});
         assert!(matches!(
             response_format(&format, &format["json_schema"], "response_format").unwrap(),
-            ResponseFormat::JsonSchema { strict: true, .. }
+            ResponseFormat::JsonSchema(_)
         ));
     }
 

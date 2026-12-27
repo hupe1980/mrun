@@ -1,4 +1,4 @@
-//! Speculative decoding's runtime side (006): the prompt-lookup [`Drafter`] and the [`Pace`]
+//! Speculative decoding's runtime side: the prompt-lookup [`Drafter`] and the [`Pace`]
 //! that decides whether drafting pays on this request.
 //!
 //! Agents resend their history, so the prompt holds the files and replies a reply copies from.
@@ -105,7 +105,7 @@ impl Drafter {
             return Vec::new();
         };
         let len = (matched - 1).clamp(1, max).min(n - 1 - end);
-        // Image tokens are inputs only (009 FR-008): a draft ends before one.
+        // Image tokens are inputs only: a draft ends before one.
         self.tokens[end + 1..end + 1 + len]
             .iter()
             .copied()
@@ -153,7 +153,7 @@ fn mix(average: Option<f64>, sample: f64) -> f64 {
 }
 
 impl Pace {
-    /// Whether to draft now: once a plain step has set the rate to beat (030: a drafter
+    /// Whether to draft now: once a plain step has set the rate to beat (a drafter
     /// drafts every round, so no plain step would come otherwise), and not while paused.
     pub fn drafting(&self) -> bool {
         self.skip == 0 && self.plain.is_some()

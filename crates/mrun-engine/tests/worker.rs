@@ -10,7 +10,6 @@ use nuvec::{Device, default_stream, with_stream};
 // Each request owns its cache. A failed or cancelled call drops all handles.
 // The two layouts both have 1024 KV channels. At 16 positions a single
 // zero-filled tensor crosses Nuvec's lazy 64 KiB fill threshold.
-const LIMIT: u64 = 4 * 65536;
 
 fn request(
     (heads, kv, width): (i32, i32, i32),
@@ -22,7 +21,7 @@ fn request(
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    let mut cache = LayerKv::bounded_f32(kv as u32, width as u32, 16, LIMIT)?;
+    let mut cache = LayerKv::zeroed(kv as u32, width as u32, 16, tensor::Dtype::Float32)?;
     let mut result = Vec::new();
     let mut offset = 0;
     for &len in chunks {
@@ -124,11 +123,8 @@ fn projection(k: usize, n: usize, tokens: usize) -> tensor::Result<()> {
 }
 
 fn refusal() {
-    assert!(LayerKv::bounded_f32(8, 128, 16, LIMIT - 1).is_err());
-    assert!(LayerKv::bounded_f32(u32::MAX, u32::MAX, 16, u64::MAX).is_err());
-    assert!(LayerKv::bounded_f32(0, 128, 16, LIMIT).is_err());
     assert!(Array::try_from_f32(&[1.], &[2]).is_err());
-    let mut cache = LayerKv::bounded_f32(1, 2, 2, 64).unwrap();
+    let mut cache = LayerKv::zeroed(1, 2, 2, tensor::Dtype::Float32).unwrap();
     let a = Array::try_from_f32(&[3., 4.], &[1, 1, 1, 2]).unwrap();
     let b = Array::try_from_f32(&[5., 6.], &[1, 1, 1, 2]).unwrap();
     let bad = Array::try_from_f32(&[9.], &[1]).unwrap();
@@ -140,6 +136,7 @@ fn refusal() {
             .0
             .contains("use float16")
     );
+    assert!(LayerKv::zeroed(0, 128, 16, dtype).is_err());
     assert!(LayerKv::zeroed(u32::MAX, 2, 2, dtype).is_err());
     assert!(LayerKv::zeroed(i32::MAX as u32, i32::MAX as u32, 2, dtype).is_err());
     let mut state = SeqState::new(&[false], 1, 2, dtype);
@@ -194,8 +191,8 @@ fn bf16_cast_preserves_subnormals_and_rounds_ties_to_even() {
     let inputs = cases.map(|(bits, _)| f32::from_bits(bits));
     let expected = cases.map(|(_, bits)| bits);
     let mut devices = vec![Device::cpu()];
-    if tensor::metal_available() {
-        devices.push(Device::gpu(0));
+    if tensor::gpu_available() {
+        devices.push(nuvec::default_device());
     }
     for device in devices {
         with_stream(device, || {
@@ -217,8 +214,8 @@ fn bf16_cast_preserves_subnormals_and_rounds_ties_to_even() {
 fn cached_attention() {
     let previous = default_stream();
     let mut devices = vec![Device::cpu()];
-    if tensor::metal_available() {
-        devices.push(Device::gpu(0));
+    if tensor::gpu_available() {
+        devices.push(nuvec::default_device());
     }
     for worker in devices {
         with_stream(worker, || {
@@ -268,32 +265,25 @@ fn cached_attention() {
 fn refused_worker_preserves_stream_before_loading_weights() {
     use mrun_engine::{LoadOptions, NuvecEngine, NuvecLoadError};
     let previous = default_stream();
-    for backend in [tensor::Backend::Cuda, tensor::Backend::Cpu] {
-        let result = NuvecEngine::load(
-            std::path::Path::new("missing-checkpoint"),
-            LoadOptions {
-                backend,
-                ..Default::default()
-            },
-        );
-        match backend {
-            tensor::Backend::Cuda => {
-                assert!(matches!(result, Err(NuvecLoadError::Tensor(e)) if e.0.contains("CUDA")))
-            }
-            _ => assert!(matches!(result, Err(NuvecLoadError::Config { .. }))),
-        }
-        assert_eq!(previous, default_stream());
-    }
+    let result = NuvecEngine::load(
+        std::path::Path::new("missing-checkpoint"),
+        LoadOptions {
+            backend: tensor::Backend::Cpu,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(result, Err(NuvecLoadError::Config { .. })));
+    assert_eq!(previous, default_stream());
 }
 
 #[test]
 fn workers_keep_independent_streams() {
-    if !tensor::metal_available() {
+    if !tensor::gpu_available() {
         return;
     }
     let barrier = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
-        for device in [Device::cpu(), Device::gpu(0)] {
+        for device in [Device::cpu(), nuvec::default_device()] {
             let barrier = &barrier;
             scope.spawn(move || {
                 with_stream(device, || {
@@ -454,12 +444,12 @@ fn pinned_qwen3_projection() {
 #[test]
 fn tails_cannot_cross_worker_backends() {
     use mrun_engine::state::SeqState;
-    if !tensor::metal_available() {
+    if !tensor::gpu_available() {
         return;
     }
     for (from, to) in [
-        (Device::cpu(), Device::gpu(0)),
-        (Device::gpu(0), Device::cpu()),
+        (Device::cpu(), nuvec::default_device()),
+        (nuvec::default_device(), Device::cpu()),
     ] {
         let new = || SeqState::new(&[false], 1, 2, tensor::Dtype::Float32);
         let (mut original, tail) = with_stream(from, || {
@@ -481,11 +471,12 @@ fn tails_cannot_cross_worker_backends() {
 /// within a word, between words, and across the two affine groups.
 #[test]
 fn packed_single_row_preserves_code_order() {
-    for backend in ["cpu", "metal"] {
-        if backend == "metal" && !tensor::metal_available() {
-            continue;
-        }
-        with_stream(Device::from_backend(backend).unwrap(), || {
+    let mut devices = vec![Device::cpu()];
+    if tensor::gpu_available() {
+        devices.push(nuvec::default_device());
+    }
+    for device in devices {
+        with_stream(device, || {
             let code = |i: u32| (i + i / 8) % 16;
             let words: Vec<_> = (0..128)
                 .step_by(8)
@@ -521,13 +512,4 @@ fn packed_single_row_preserves_code_order() {
             assert_eq!(product(&reversed), 29940.);
         });
     }
-}
-
-#[cfg(not(all(target_os = "linux", feature = "cuda")))]
-#[test]
-fn unsupported_cuda_probe_leaves_stream_unchanged() {
-    let previous = default_stream();
-    assert!(Device::from_backend("cuda").is_err());
-    assert!(nuvec::memory::cuda_device_info().is_err());
-    assert_eq!(default_stream(), previous);
 }

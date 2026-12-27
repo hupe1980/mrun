@@ -1,4 +1,4 @@
-//! 018 CLI additions the UI host reads: `pull --json` against a mock hub on 127.0.0.1,
+//! What the UI host reads from the CLI: `pull --json` against a mock hub on 127.0.0.1,
 //! `ls --all --json` and `connect <client> --json` in a temporary home. No real network.
 
 use axum::extract::{Request, State};
@@ -211,7 +211,7 @@ async fn pull_json_without_yes_prints_confirm_and_needs_yes() {
             physical: 5 * GIB / 2,
             recommended_working_set: 5 * GIB / 2,
             available: None,
-            estimated: false,
+            source: mrun_engine::budget::MemorySource::Metal,
         }),
         free_space: Some(u64::MAX),
     };
@@ -354,7 +354,7 @@ fn connect_json_shows_state_then_what_write_and_restore_did() {
     assert!(!profile.exists());
 }
 
-/// 020 FR-008: `connect --json`'s `blocks` are exactly what `mrun connect <client>` prints, for
+/// `connect --json`'s `blocks` are exactly what `mrun connect <client>` prints, for
 /// the print-only clients too.
 #[test]
 fn connect_json_blocks_are_the_printed_blocks() {

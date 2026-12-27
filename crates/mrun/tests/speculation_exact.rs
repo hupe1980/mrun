@@ -1,10 +1,10 @@
-//! Speculative decoding is exact on real models (006 SC-001): a copy-heavy request decodes the
+//! Speculative decoding is exact on real models: a copy-heavy request decodes the
 //! same tokens with speculation off and on, greedy and seeded, through the runtime's loop on
 //! the GPU, and speculation drafts and keeps tokens on the way.
 //!
 //! Ignored by default (a few minutes on the GPU; the models must be pulled):
 //! `cargo test -p mrun --test speculation_exact -- --ignored` (`MRUN_SPEC_EXACT_MODELS`,
-//! comma-separated, default `qwen3.5,qwen3.6`). A pulled DFlash drafter (030) drafts as `serve`
+//! comma-separated, default `qwen3.5,qwen3.6`). A pulled DFlash drafter drafts as `serve`
 //! would load it; `MRUN_SPEC_DRAFTER=off` measures prompt lookup alone.
 
 #![cfg(feature = "engine")]
@@ -47,10 +47,10 @@ const COPY: &str =
 /// A request that copies nothing.
 const PROSE: &str =
     "Write a short story about a lighthouse keeper who finds a message in a bottle.";
-/// New code (030 SC-002): nothing to copy from the prompt.
+/// New code: nothing to copy from the prompt.
 const CODE: &str = "Write a Rust function that parses an ISO 8601 date like 2026-11-16 into a \
      (year, month, day) tuple, returning None on invalid input, with unit tests.";
-/// The prompt of nuvec's `scripts/bench_dflash.py` (030 SC-003: nuvec-lm 0.14.0 keeps 200 of 388
+/// The prompt of nuvec's `scripts/bench_dflash.py` (nuvec-lm 0.14.0 keeps 200 of 388
 /// drafts on `qwen3.5` with this drafter).
 const NUVEC: &str = "Natalia sold clips to 48 of her friends in April, and then she sold half as \
      many clips in May. How many clips did Natalia sell altogether in April and May?";
@@ -252,7 +252,7 @@ fn counts_mismatched_tokens_and_truncated_sequences() {
     assert_eq!(token_differences(&[7, 8], &[7]), 1);
 }
 
-/// SC-002/SC-003: decode speed with speculation off and on, per reply kind. Plain and speculative
+/// Decode speed with speculation off and on, per reply kind. Plain and speculative
 /// runs alternate and the median of their ratios is reported, so a shared Mac's load drifts out.
 #[test]
 #[ignore = "about 10 minutes on the GPU with pulled models (the Mac must be idle)"]

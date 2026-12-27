@@ -2,11 +2,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hupe1980/mrun/crates/mrun/bench/result.schema.json",
   "title": "mrun bench run result",
-  "description": "Hand-written contract of `mrun bench` results (005 data model, D038, D041, D044, D045, D053). Version 3: per-system lossy_kv, speculation, lanes and numerics; turn class, offset, gap and unreused; concurrent cells; splice hit rate per client; session and per-kind comparisons; comparability different-numerics. Version 2 added whole-session exclusion, the natural-stop quality pass, the canary truncation check and paired comparisons with bootstrap intervals.",
+  "description": "Hand-written contract of `mrun bench` results. Version 4: method.replies (recorded or own replies in the replayed history), own_replies per agent cell and drifted per comparison. Version 3: per-system lossy_kv, speculation, lanes and numerics; turn class, offset, gap and unreused; concurrent cells; splice hit rate per client; session and per-kind comparisons; comparability different-numerics. Version 2 added whole-session exclusion, the natural-stop quality pass, the canary truncation check and paired comparisons with bootstrap intervals.",
   "type": "object",
   "properties": {
     "schema_version": {
-      "const": 3
+      "const": 4
     },
     "started_at": {
       "type": "string"
@@ -571,6 +571,23 @@
                 "rate"
               ]
             }
+          },
+          "own_replies": {
+            "type": "object",
+            "properties": {
+              "carried": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "forced": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "carried",
+              "forced"
+            ]
           }
         },
         "required": [
@@ -656,7 +673,8 @@
             "enum": [
               "mrun-faster",
               "mrun-slower",
-              "within-noise"
+              "within-noise",
+              "too-few"
             ]
           },
           "headline": {
@@ -669,6 +687,10 @@
               "branching",
               "session"
             ]
+          },
+          "drifted": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "required": [
@@ -689,6 +711,12 @@
       "properties": {
         "replay": {
           "const": "in-order"
+        },
+        "replies": {
+          "enum": [
+            "recorded",
+            "own"
+          ]
         },
         "reps": {
           "type": "object",
@@ -723,6 +751,7 @@
       },
       "required": [
         "replay",
+        "replies",
         "reps",
         "resamples",
         "seed"

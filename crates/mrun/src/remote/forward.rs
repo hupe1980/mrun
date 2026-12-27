@@ -4,7 +4,7 @@
 //! [`sse::relay`], which sends keepalives while the upstream is silent and turns a failed
 //! upstream into one API error event. A non-streaming request waits for the upstream and returns
 //! its status and body. Only the body and a bearer go upstream: no client headers, no query
-//! string (D055: `?beta=true` and `anthropic-beta` stay local).
+//! string (`?beta=true` and `anthropic-beta` stay local).
 
 use super::sse::{self, ByteStream, EventTransform, Keepalive, UpstreamError};
 use crate::api::model::{ApiError, ApiKind, ErrorKind};
@@ -163,6 +163,29 @@ enum Sent {
     Unreachable(String),
 }
 
+/// ` (type, param)` of an error body, for the log.
+fn error_kind(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).unwrap_or_default();
+    let error = if value["error"].is_object() {
+        &value["error"]
+    } else {
+        &value
+    };
+    let plain = |key: &str| {
+        error[key].as_str().filter(|s| {
+            s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-[]".contains(&b))
+        })
+    };
+    let parts: Vec<&str> = ["type", "param"].into_iter().filter_map(plain).collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
 /// Sends the request, and once more with the corrected body when `retry` fixes a 400.
 async fn send(
     upstream: Upstream,
@@ -210,19 +233,12 @@ async fn send(
             body = Some(corrected);
             continue;
         }
-        // The one trace of a failed request (no prompt content: the status and the error text).
-        let message = super::sse::body_message(&text);
-        let detail = if message.is_empty() {
-            format!(
-                "no message; body {:?}",
-                text.chars().take(300).collect::<String>()
-            )
-        } else {
-            message
-        };
+        // The one trace of a failed request: vLLM's messages quote the request, so only the
+        // error's kind.
         eprintln!(
-            "mrun: {} answered {status}: {detail}",
-            upstream.request_url(&path)
+            "mrun: {} answered {status}{}",
+            upstream.request_url(&path),
+            error_kind(&text)
         );
         return Sent::Status(status, bytes, content_type);
     }
@@ -267,6 +283,13 @@ async fn whole(sent: Sent, options: Options) -> Response {
     let (status, content_type, bytes) = match sent {
         Sent::Unreachable(message) => return unreachable(message),
         Sent::Status(status, bytes, content_type) => {
+            let error = UpstreamError::from_body(status, &String::from_utf8_lossy(&bytes));
+            if error.is_overflow() {
+                return super::error_response(
+                    options.api,
+                    &ApiError::new(ErrorKind::ContextLengthExceeded, error.message),
+                );
+            }
             (status, content_type.unwrap_or_else(json), bytes)
         }
         Sent::Ok(response) => {
@@ -367,7 +390,7 @@ fn limit_field(api: Option<ApiKind>, body: &Value) -> Option<&'static str> {
     }
 }
 
-/// mrun clamps an output limit to the remaining context (002); vLLM refuses it instead. The
+/// mrun clamps an output limit to the remaining context; vLLM refuses it instead. The
 /// retry lowers the limit to `max_model_len - input - 1` when vLLM's 400 names the input size.
 pub fn clamp_retry(api: Option<ApiKind>, body: Value, max_model_len: u32) -> Option<Retry> {
     let field = limit_field(api, &body)?;
@@ -389,6 +412,19 @@ pub fn clamp_retry(api: Option<ApiKind>, body: Value, max_model_len: u32) -> Opt
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_log_names_an_errors_kind_and_never_quotes_the_request() {
+        let body = json!({"error": {"message": "invalid: 'my secret code'", "type": "BadRequestError",
+            "param": "messages[0].content"}});
+        assert_eq!(
+            error_kind(&body.to_string()),
+            " (BadRequestError, messages[0].content)"
+        );
+        let odd = json!({"message": "x", "type": "a b", "param": null});
+        assert_eq!(error_kind(&odd.to_string()), "");
+        assert_eq!(error_kind("my secret code"), "");
+    }
 
     #[test]
     fn context_overflow_retries_with_the_remaining_room() {

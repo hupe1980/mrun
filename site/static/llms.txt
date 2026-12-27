@@ -1,0 +1,33 @@
+# mrun
+
+> mrun runs AI models on your own computer, for chat and for coding agents such as Claude Code, Codex and OpenCode. It runs on Macs with Apple Silicon and on Linux with an NVIDIA GPU. It is free and open source (MIT or Apache-2.0).
+
+- Install on a Mac: `brew install hupe1980/tap/mrun`. On Linux: `cargo install mrun`.
+- Start a coding agent with a local model: `mrun launch claude-code` (or `codex`, `opencode`).
+- APIs on http://127.0.0.1:8484: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages.
+
+## Start
+
+- [Getting started](https://hupe1980.github.io/mrun/docs/getting-started/): requirements, install, first chat, first agent
+- [Clients](https://hupe1980.github.io/mrun/docs/clients/): Claude Code, Codex, OpenCode, Crush, Zed and others
+- [Models](https://hupe1980.github.io/mrun/docs/models/): supported models and the context each gets
+- [NVIDIA GPUs](https://hupe1980.github.io/mrun/docs/nvidia/): Linux requirements, install and speeds
+- [FAQ](https://hupe1980.github.io/mrun/docs/faq/)
+
+## Reference
+
+- [CLI](https://hupe1980.github.io/mrun/docs/cli/): commands, flags, exit and error codes
+- [API](https://hupe1980.github.io/mrun/docs/api/): endpoints, headers, warnings
+- [Configuration](https://hupe1980.github.io/mrun/docs/configuration/): config file, environment variables, paths
+- [Memory](https://hupe1980.github.io/mrun/docs/memory/): the budget and the context that fits
+- [Prefix cache](https://hupe1980.github.io/mrun/docs/prefix-cache/): what is reused and why a miss happened
+
+## More
+
+- [The window](https://hupe1980.github.io/mrun/docs/ui/)
+- [MCP and skills](https://hupe1980.github.io/mrun/docs/mcp-and-skills/)
+- [Mac pool](https://hupe1980.github.io/mrun/docs/pool/): one model across several Macs
+- [Remote GPU](https://hupe1980.github.io/mrun/docs/cloud/): a rented RunPod GPU
+- [Benchmarks](https://hupe1980.github.io/mrun/docs/benchmarks/)
+- [How it works](https://hupe1980.github.io/mrun/docs/how-it-works/)
+- [Source code](https://github.com/hupe1980/mrun)

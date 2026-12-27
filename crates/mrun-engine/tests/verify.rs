@@ -1,4 +1,4 @@
-//! Speculative verification is serial decoding (006 FR-001, FR-002, SC-001): on every tiny
+//! Speculative verification is serial decoding: on every tiny
 //! fixture, on Metal (the verify pass) and on the CPU, greedy and seeded (top-p, repetition penalty), a verify of
 //! drafts that are right, wrong at each position, reusing a pending step or cut short by the
 //! reservation keeps exactly the tokens serial decoding samples, and every later step has serial
@@ -10,7 +10,7 @@
 mod common;
 
 use common::{Device, Reference, assert_bitwise, load, logprobs, on_each_device, prefill};
-use mrun_engine::{Engine, NuvecEngine, Sampling};
+use mrun_engine::{Engine, FailPoint, NuvecEngine, Sampling};
 
 const FAMILIES: [&str; 4] = [
     "tiny_qwen3_moe",
@@ -164,6 +164,32 @@ fn verifies_as_serial_decoding(device: Device) {
                 &sampling,
                 &what("after a pending step"),
             );
+
+            // A verify that fails has changed nothing: the retry is serial decoding.
+            for pending in [false, true] {
+                let (mut engine, last) = prompted(name, device, LIMIT);
+                let mut done = 0;
+                let mut token = last;
+                if pending {
+                    let step = engine.forward(last).unwrap();
+                    token = engine.sample(step, &sampling, None).unwrap();
+                    done = 1;
+                }
+                let before = (engine.len(), engine.allocated());
+                let draft = &serial.tokens[done..done + 4];
+                engine.fail_next(FailPoint::SampleReadback);
+                assert!(engine.verify(token, draft, &sampling).is_err());
+                assert_eq!((engine.len(), engine.allocated()), before);
+                let got = engine.verify(token, draft, &sampling).unwrap().tokens;
+                assert_eq!(got, serial.tokens[done..=done + 4], "{}", what("a retry"));
+                continues(
+                    &mut engine,
+                    &serial,
+                    done + 5,
+                    &sampling,
+                    &what("after a retry"),
+                );
+            }
 
             // A reservation with room for four more positions (`last` and three drafts): the
             // pass shortens the draft (serial decoding would fail like `forward`; the runtime

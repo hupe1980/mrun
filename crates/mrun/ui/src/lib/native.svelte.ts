@@ -1,4 +1,4 @@
-// The native shell (019 contract): in `mrun ui`'s window the page can ask the shell to drag or
+// The native shell (contract): in `mrun ui`'s window the page can ask the shell to drag or
 // zoom the window and to show a native context menu. In a browser the same menu renders in the
 // page, so every caller writes one `contextMenu(...)` and never checks where it runs.
 

@@ -1,4 +1,4 @@
-//! Images in prompts (009): what arrives inline (PNG, JPEG, WebP, GIF), checked, sized by mrun's
+//! Images in prompts: what arrives inline (PNG, JPEG, WebP, GIF), checked, sized by mrun's
 //! own rule `resize_v1` and turned into the patches the vision tower reads. Sizing needs only the
 //! header, so an image whose state is reused is never decoded.
 
@@ -33,38 +33,7 @@ pub struct Image {
 impl Image {
     /// Checks `bytes` and sizes them for a tower with `token_px`-pixel tokens.
     pub fn new(bytes: Vec<u8>, token_px: u32) -> Result<Self, String> {
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return Err(format!(
-                "image is {} MiB; at most 20 MiB",
-                bytes.len().div_ceil(1 << 20)
-            ));
-        }
-        let reader = image::ImageReader::new(Cursor::new(&bytes[..]))
-            .with_guessed_format()
-            .map_err(|e| e.to_string())?;
-        match reader.format() {
-            Some(
-                image::ImageFormat::Png
-                | image::ImageFormat::Jpeg
-                | image::ImageFormat::WebP
-                | image::ImageFormat::Gif,
-            ) => {}
-            _ => return Err("not a PNG, JPEG, WebP or GIF image".into()),
-        }
-        let (width, height) = reader
-            .into_dimensions()
-            .map_err(|e| format!("unreadable image: {e}"))?;
-        if width == 0 || height == 0 {
-            return Err("image has no pixels".into());
-        }
-        if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-            return Err(format!(
-                "image is {width} × {height}; at most 50 megapixels"
-            ));
-        }
-        if width.max(height) / width.min(height).max(1) > MAX_ASPECT {
-            return Err(format!("image is {width} × {height}; too narrow to read"));
-        }
+        let (_, width, height) = header(&bytes)?;
         let (rows, columns) = grid(width, height, token_px);
         let mut hash = Sha256::new();
         hash.update(&bytes);
@@ -88,15 +57,7 @@ impl Image {
 
     /// Decodes, resizes (Catmull-Rom) and cuts the image into the tower's patches.
     pub fn pixels(&self, vision: &Vision) -> Result<Pixels, String> {
-        let mut reader = image::ImageReader::new(Cursor::new(&self.bytes[..]))
-            .with_guessed_format()
-            .map_err(|e| e.to_string())?;
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(MAX_IMAGE_PIXELS * 8);
-        reader.limits(limits);
-        let decoded = reader
-            .decode()
-            .map_err(|e| format!("unreadable image: {e}"))?;
+        let decoded = decode(&self.bytes)?;
         let (h, w) = (
             self.rows * vision.token_px(),
             self.columns * vision.token_px(),
@@ -141,6 +102,63 @@ impl Image {
     }
 }
 
+/// The format, width and height of `bytes`, from the header alone, within every limit.
+fn header(bytes: &[u8]) -> Result<(image::ImageFormat, u32, u32), String> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "image is {} MiB; at most 20 MiB",
+            bytes.len().div_ceil(1 << 20)
+        ));
+    }
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let format = match reader.format() {
+        Some(
+            f @ (image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Gif),
+        ) => f,
+        _ => return Err("not a PNG, JPEG, WebP or GIF image".into()),
+    };
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| format!("unreadable image: {e}"))?;
+    if width == 0 || height == 0 {
+        return Err("image has no pixels".into());
+    }
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        return Err(format!(
+            "image is {width} × {height}; at most 50 megapixels"
+        ));
+    }
+    if width.max(height) / width.min(height).max(1) > MAX_ASPECT {
+        return Err(format!("image is {width} × {height}; too narrow to read"));
+    }
+    Ok((format, width, height))
+}
+
+fn decode(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 8);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| format!("unreadable image: {e}"))
+}
+
+/// Reads an image to its last pixel and returns its media type as its bytes say. For images that
+/// stay in a conversation: one that fails only when the model reaches it fails every later turn.
+pub fn verify(bytes: &[u8]) -> Result<&'static str, String> {
+    let (format, ..) = header(bytes)?;
+    decode(bytes)?;
+    Ok(format.to_mime_type())
+}
+
 /// `resize_v1`: both sides rounded to whole tokens, aspect kept, between `MIN_IMAGE_TOKENS` and
 /// `MAX_IMAGE_TOKENS` tokens (Qwen2-VL's `smart_resize` with those bounds).
 pub fn grid(width: u32, height: u32, token_px: u32) -> (u32, u32) {
@@ -180,10 +198,10 @@ pub fn base64_decode(data: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    pub(crate) fn png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
         let mut out = Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png).unwrap();
@@ -241,6 +259,21 @@ mod tests {
         let red = Image::new(png(64, 64, [255, 0, 0, 255]), 32).unwrap();
         let px = red.pixels(&VISION).unwrap();
         assert_eq!(&px.data[..3], &[1.0, -1.0, -1.0]);
+    }
+
+    #[test]
+    fn verify_reads_past_the_header() {
+        let whole = png(64, 64, [1, 2, 3, 255]);
+        assert_eq!(verify(&whole), Ok("image/png"));
+        let cut = &whole[..whole.len() / 2];
+        assert!(Image::new(cut.to_vec(), 32).is_ok(), "the header is fine");
+        assert!(verify(cut).unwrap_err().starts_with("unreadable image"));
+        assert!(verify(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_err());
+        assert!(
+            verify(&png(2010, 10, [0; 4]))
+                .unwrap_err()
+                .contains("narrow")
+        );
     }
 
     #[test]

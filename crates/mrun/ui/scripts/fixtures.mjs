@@ -1,5 +1,7 @@
-// Fixed data for `npm run shots` (019 FR-018): one Mac, one model, every tone of recompute, so
+// Fixed data for `npm run shots`: one Mac, one model, every tone of recompute, so
 // before/after screenshots differ only where the page changed.
+
+import { readFileSync } from "node:fs";
 
 const gib = 1024 ** 3;
 const finished = (id, f) => ({
@@ -25,7 +27,7 @@ export const status = {
   last: null,
   requests: [
     { id: 12, api: "messages", lane: 0, phase: "prefill", prompt_tokens: 30000, cached: 17600, progress: 24000, cause: null, unreused: 0, generated: 0, decode_tps: null, age_ms: 900 },
-    // A title request beside it (011).
+    // A title request beside it.
     { id: 13, api: "messages", lane: 1, phase: "generating", prompt_tokens: 1840, cached: 1700, progress: 1840, cause: null, unreused: 0, generated: 9, decode_tps: 47.2, age_ms: 400 },
   ],
   finished: [
@@ -75,7 +77,7 @@ export const apps = [
 ];
 
 /** The file the shots attach to a chat. */
-// Cloud in the window (024): the catalog priced with a key, one added model, a start on its way.
+// Cloud in the window: the catalog priced with a key, one added model, a start on its way.
 const gpu = (id, name, memory_gb, secure_per_hr, secure_stock, community_per_hr = null) => ({
   id, name, memory_gb, secure_per_hr, community_per_hr, secure_stock, community_stock: community_per_hr ? "High" : null,
 });
@@ -92,11 +94,12 @@ export const cloud = {
     gpu("NVIDIA RTX PRO 6000 Blackwell Server Edition", "RTX PRO 6000", 96, 1.89, "Medium"),
   ],
   status: { pods: [], relay: null, key: "keychain" },
+  limits: { idle_stop: "30m", max_runtime: "8h", volume_dc: null },
   added: [{ repo: "org/my-finetune", weights_bytes: 30.4e9 }],
 };
 
 export const cloudJob = {
-  id: "j9", kind: "cloud-up", target: "Qwen/Qwen3.6-35B-A3B-FP8|NVIDIA L40S|secure", state: "running", error: null,
+  id: "j9", kind: "cloud-up", target: "Qwen/Qwen3.6-35B-A3B-FP8|NVIDIA L40S|secure|0.86", state: "running", error: null,
   progress: { file: "", bytes: 12.4e9, total: 35.1e9, rate: 0, eta_s: null, step: "loading", text: "loading: 12.4 GB of weights on disk" },
 };
 
@@ -114,7 +117,7 @@ export const sourceFile = `pub fn parse(input: &str) -> Result<Ast, Error> {
 }
 `;
 
-export const modelInfo = { id: "qwen3.6", defaults: { temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0 }, thinking: true };
+export const modelInfo = { id: "qwen3.6", defaults: { temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0 }, thinking: true, input_modalities: ["text", "image"] };
 
 const frame = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 
@@ -148,7 +151,7 @@ export function thinking() {
   ];
 }
 
-// Session replay (025): a Claude Code session of 140 requests (a main tool loop, two subagents,
+// Session replay: a Claude Code session of 140 requests (a main tool loop, two subagents,
 // side requests, a 6-minute break, two misses worth fixing) and an older chat.
 export function sessions(n = 140) {
   const requests = [];
@@ -209,13 +212,13 @@ export const excerpt = {
   after: "11.9s\\nrunning 448 tests\\ntest result: ok. 448 passed\"}]}, {\"role\": \"assistant\", …",
 };
 
-// Mac pool (026): four MacBooks in an office, one on Wi-Fi.
+// Mac pool: four MacBooks in an office, one on Wi-Fi.
 const pgib = 1024 ** 3;
-const thisMac = { mac_id: "ben0000000000000", name: "Ben's MacBook Pro", chip: "Apple M4 Max", memory_bytes: 48 * pgib };
+const thisMac = { mac_id: "b41c7e02d95a3f68", name: "Ben's MacBook Pro", chip: "Apple M4 Max", memory_bytes: 48 * pgib };
 const poolMembers = [
-  { mac_id: "anna000000000000", name: "Anna's MacBook Pro", chip: "Apple M4 Pro", memory_bytes: 48 * pgib, power: "adapter", address: "10.0.0.5:8485", state: "serving" },
-  { mac_id: "chris00000000000", name: "Chris's MacBook Pro", chip: "Apple M3 Max", memory_bytes: 36 * pgib, power: "adapter", address: "10.0.0.7:8485", state: "serving" },
-  { mac_id: "dana000000000000", name: "Dana's MacBook Air", chip: "Apple M3", memory_bytes: 24 * pgib, power: "battery", address: "10.0.0.9:8485", state: "serving" },
+  { mac_id: "5e90d3b7a1c2486f", name: "Anna's MacBook Pro", chip: "Apple M4 Pro", memory_bytes: 48 * pgib, power: "adapter", address: "10.0.0.5:8485", state: "serving" },
+  { mac_id: "c8f2610e7b4d9a35", name: "Chris's MacBook Pro", chip: "Apple M3 Max", memory_bytes: 36 * pgib, power: "adapter", address: "10.0.0.7:8485", state: "serving" },
+  { mac_id: "07ad95e4f3b81c62", name: "Dana's MacBook Air", chip: "Apple M3", memory_bytes: 24 * pgib, power: "battery", address: "10.0.0.9:8485", state: "serving" },
 ];
 const stage = (mac, first, end, used, budget, ms, link = null) => ({
   mac_id: mac.mac_id, name: mac.name, first, end, weights_bytes: used * 0.86, state_bytes: used * 0.1, scratch_bytes: used * 0.04, budget, fits: true, short_bytes: 0, ms_per_token: ms,
@@ -223,7 +226,7 @@ const stage = (mac, first, end, used, budget, ms, link = null) => ({
 });
 export const poolPlan = {
   model: "qwen3.8-235b", fits: true, context_tokens: 98304, speed: { low: 11.4, high: 14.9 },
-  pace: { kind: "link", mac_id: "dana000000000000", name: "Dana's MacBook Air", share: 0.31 }, numerics_match: false, refusal: null,
+  pace: { kind: "link", mac_id: "07ad95e4f3b81c62", name: "Dana's MacBook Air", share: 0.31 }, numerics_match: false, refusal: null,
   stages: [
     stage(thisMac, 0, 30, 36 * pgib, 40 * pgib, 18),
     stage(poolMembers[0], 30, 60, 37 * pgib, 40 * pgib, 19, ["thunderbolt", 0.24]),
@@ -236,12 +239,14 @@ export function poolView(mode) {
   switch (mode) {
     case "empty":
       return { this: thisMac, pool: null, joining: null, nearby: [
-        { name: "Platform team pool", host: "Chris's MacBook Pro", host_id: "chris00000000000", members: 3, model: "qwen3.8-235b", addresses: ["10.0.0.7:8485"] },
-        { name: "Dana's pool", host: "Dana's MacBook Air", host_id: "dana000000000000", members: 1, model: null, addresses: ["10.0.0.9:8485"] },
+        { name: "Platform team pool", host: "Chris's MacBook Pro", host_id: "c8f2610e7b4d9a35", members: 3, model: "qwen3.8-235b", addresses: ["10.0.0.7:8485"] },
+        // Two pools of one name: only the id tells them apart.
+        { name: "Dana's pool", host: "Dana's MacBook Air", host_id: "e13b70c9d2468fa5", members: 2, model: null, addresses: ["10.0.0.12:8485"] },
+        { name: "Dana's pool", host: "Dana's MacBook Air", host_id: "07ad95e4f3b81c62", members: 1, model: null, addresses: ["10.0.0.9:8485"] },
       ] };
     case "join":
       return { this: thisMac, pool: host({ members: poolMembers.slice(0, 2).map((m) => ({ ...m, state: "joined" })), waiting: [
-        { mac_id: "dana000000000000", name: "Dana's MacBook Air", chip: "Apple M3", memory_bytes: 24 * pgib, power: "battery", code: "482913", waiting_s: 4 },
+        { mac_id: "07ad95e4f3b81c62", name: "Dana's MacBook Air", chip: "Apple M3", memory_bytes: 24 * pgib, power: "battery", code: "482913", waiting_s: 4 },
       ] }), joining: null };
     case "open":
       return { this: thisMac, pool: host({}), joining: null };
@@ -249,7 +254,7 @@ export function poolView(mode) {
       return { this: thisMac, pool: host({ model: "qwen3.8-235b", plan: poolPlan, members: poolMembers }), joining: null };
     case "lost":
       return { this: thisMac, pool: host({ model: "qwen3.8-235b", plan: poolPlan, degraded: "Dana's MacBook Air stopped answering", recovery: { wait: "Dana's MacBook Air", smaller: "qwen3.6" },
-        members: poolMembers.map((m) => (m.mac_id.startsWith("dana") ? { ...m, state: "lost" } : m)) }), joining: null };
+        members: poolMembers.map((m) => (m.mac_id === "07ad95e4f3b81c62" ? { ...m, state: "lost" } : m)) }), joining: null };
   }
 }
 
@@ -273,7 +278,7 @@ export const configView = {
   warnings: [],
 };
 
-// Tools (028): mrun's own workspace tools caged to a project, fetch, and a remote server.
+// Tools: mrun's own workspace tools caged to a project, fetch, and a remote server.
 export const mcpList = {
   path: "/Users/you/.mrun/mcp.json",
   errors: [],
@@ -287,6 +292,7 @@ export const mcpList = {
       tools: ["read", "write", "edit", "glob", "grep", "bash"].map((name) => ({ name, qualified: `workspace__${name}`, description: `${name} in the workspace`, input_schema: { type: "object" } })),
     },
     { name: "fetch", kind: "stdio", command: "mrun mcp serve fetch", env: [], sandbox: false, tools: [{ name: "fetch", qualified: "fetch__fetch", description: "Fetch a web page", input_schema: { type: "object" } }] },
+    { name: "browser", kind: "stdio", command: "mrun mcp serve browser --allow-local", env: [], sandbox: false, tools: [{ name: "browser_screenshot", qualified: "browser__browser_screenshot", description: "Take a screenshot", input_schema: { type: "object" } }] },
     {
       name: "github",
       kind: "http",
@@ -298,16 +304,27 @@ export const mcpList = {
   ],
 };
 
-/** A reply that runs the tests through the workspace's bash tool. */
-export function toolUse() {
+/** A reply that calls one tool. */
+function calling(words, name, input) {
   return [
     frame("message_start", { type: "message_start", message: { usage: { input_tokens: 412, cache_read_input_tokens: 2300, output_tokens: 0 } } }),
-    ...["I’ll ", "run ", "the ", "parser’s ", "tests ", "first."].map((text) => frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })),
-    frame("content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "workspace__bash", input: {} } }),
-    frame("content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"command":"cargo test -p parser"}' } }),
+    ...words.map((text) => frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })),
+    frame("content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name, input: {} } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } }),
     frame("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 24 } }),
     frame("message_stop", { type: "message_stop" }),
   ];
 }
+
+/** A reply that runs the tests through the workspace's bash tool. */
+export const toolUse = () => calling(["I’ll ", "run ", "the ", "parser’s ", "tests ", "first."], "workspace__bash", { command: "cargo test -p parser" });
+
+/** A reply that takes a screenshot with the browser, and what the browser returns. */
+export const screenshotUse = () => calling(["Let ", "me ", "look ", "at ", "the ", "page."], "browser__browser_screenshot", {});
+export const screenshot = {
+  text: "screenshot 2200 × 1440 of http://localhost:3000/",
+  is_error: false,
+  images: [{ media: "image/png", data: readFileSync(new URL("../../../../site/static/screenshots/models.png", import.meta.url)).toString("base64") }],
+};
 
 export const testRun = { text: "running 14 tests\ntest empty_input ... FAILED\n\nfailures:\n  index out of bounds: the len is 0 but the index is 0\n[exit 101]", is_error: true };

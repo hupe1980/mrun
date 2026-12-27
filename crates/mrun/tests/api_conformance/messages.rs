@@ -146,7 +146,7 @@ async fn msg_context_overflow_prompt_too_long() {
 
 #[tokio::test]
 async fn msg_unmet_memory_is_prompt_too_long_not_overloaded() {
-    // FR-043: unmet memory after the cache was shed is the capacity class, never 529.
+    // Unmet memory after the cache was shed is the capacity class, never 529.
     let setup = Setup {
         state_tokens: Some(64),
         ..Setup::default()
@@ -206,7 +206,7 @@ async fn msg_ping_during_silence() {
 
 #[tokio::test]
 async fn xapi_ping_while_a_tool_call_buffers() {
-    // D033: a buffered tool call sends no bytes while its tokens arrive; keepalives follow the
+    // A buffered tool call sends no bytes while its tokens arrive; keepalives follow the
     // last byte sent, not the engine's events (tokens every 20 ms, keepalive after 150 ms).
     let call = "<tool_call>\n{\"name\": \"Read\", \"arguments\": {\"file_path\": \"/src/a/long/path.rs\"}}\n</tool_call>";
     let server = common::start_with(&[call], slow(150, 60_000, 20)).await;
@@ -251,7 +251,7 @@ async fn msg_overloaded_529_retry_after_int() {
 
 #[tokio::test]
 async fn xapi_streaming_waits_past_the_deadline_non_streaming_does_not() {
-    // D052: a streaming request receives keepalives while queued and has no deadline; a
+    // A streaming request receives keepalives while queued and has no deadline; a
     // non-streaming one fails after `queue_wait` (150 ms here; the first reply takes ~2 s).
     let server = common::start_with(
         &["busy busy busy busy", "streamed", "never"],
@@ -455,7 +455,7 @@ async fn msg_diagnostics_and_context_management_ignored() {
 
 #[tokio::test]
 async fn msg_claude_code_fields_accepted() {
-    // D055: every field Claude Code sends is accepted; unknown ones are ignored (and logged).
+    // Every field Claude Code sends is accepted; unknown ones are ignored (and logged).
     let server = common::start(&["ok"]).await;
     let mut body = user("hi");
     body["output_config"] = json!({"effort": "xhigh", "task_budget": {"tokens": 1000}});
@@ -505,14 +505,36 @@ async fn msg_prompt_too_long_is_invalid_request() {
 }
 
 #[tokio::test]
-async fn msg_thinking_budget_accepted_not_enforced() {
-    // D032: `budget_tokens` is accepted; nothing is forced, the model closes its own block.
-    let server = common::start(&["<think>\nabcdefghij</think>\n\nDone."]).await;
+async fn msg_permanent_errors_say_not_to_retry() {
+    let server = common::start(&["ok"]).await;
+    let bad = json!({"max_tokens": 5, "messages": []});
+    let long = user(&"x".repeat(20_000));
+    for body in [bad, long] {
+        let reply = server.post("/v1/messages", &body).await;
+        assert_eq!(reply.status, 400);
+        assert_eq!(reply.headers["x-should-retry"], "false", "{}", reply.text);
+    }
+    let reply = server.post("/v1/messages", &user("hi")).await;
+    assert!(!reply.headers.contains_key("x-should-retry"));
+}
+
+#[tokio::test]
+async fn msg_thinking_budget_ends_the_block() {
+    let text = "<think>\nabcdefghij</think>\n\nDone.";
+    let server = common::start(&[text, text, text]).await;
     let mut body = user("think briefly");
-    body["thinking"] = json!({"type": "enabled", "budget_tokens": 5});
+    // Counted in tokens of the byte tokenizer: a newline and ten letters fit.
+    body["thinking"] = json!({"type": "enabled", "budget_tokens": 11});
     let reply = server.post("/v1/messages", &body).await.json();
     assert_eq!(reply["content"][0]["thinking"], "abcdefghij", "{reply}");
     assert_eq!(reply["content"][1]["text"], "Done.");
+    // One less: only `</think>` may follow, so the scripted engine refuses the last letter.
+    body["thinking"]["budget_tokens"] = json!(10);
+    assert_eq!(server.post("/v1/messages", &body).await.status, 500);
+    // A budget that reaches the output limit (Claude Code's default) needs no mask.
+    body["thinking"]["budget_tokens"] = json!(5);
+    body["max_tokens"] = json!(6);
+    assert_eq!(server.post("/v1/messages", &body).await.status, 200);
 }
 
 #[tokio::test]
@@ -550,14 +572,8 @@ async fn msg_tool_reference_inline_no_prefix_change() {
 
     let mut unknown = second.clone();
     unknown["messages"][2]["content"][0]["content"][0]["tool_name"] = json!("nope");
-    let reply = server.post("/v1/messages", &unknown).await;
-    assert_eq!(reply.status, 400);
-    assert!(
-        reply.json()["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("nope")
-    );
+    // The tool's server went away since: the session goes on, with less in the prompt.
+    assert!(count(&unknown).await < count(&second).await);
 
     let mut all_deferred = first.clone();
     all_deferred["tools"] = json!([tools[1]]);
@@ -611,7 +627,7 @@ async fn cache_report_status_and_clear() {
 
     // The tool result: this Qwen3-style template renders an empty think block in the generation
     // header but not in history, so the previous reply re-renders differently. Inside the
-    // current turn the recorded reply is spliced in (D051): the prompt and the generated reply
+    // current turn the recorded reply is spliced in: the prompt and the generated reply
     // are all reused.
     let second = json!({"max_tokens": 50, "system": "S", "tools": tools, "messages": [
         {"role": "user", "content": "first question"},
@@ -769,7 +785,7 @@ async fn xapi_no_prompt_content_in_metadata() {
 
 #[tokio::test]
 async fn xapi_miss_report_carries_unreused_gap_and_ring_in_headers_comment_and_status() {
-    // FR-022: a dropped short tail (below the branch minimum) makes the return to it `evicted`
+    // A dropped short tail (below the branch minimum) makes the return to it `evicted`
     // with the dropped tokens `unreused`, in headers, the stream comment and `/mrun/status`.
     let server = common::start(&["a", "b", "c", "d", "e"]).await;
     let body = |user: &str, stream: bool| {
@@ -839,7 +855,7 @@ async fn xapi_miss_report_carries_unreused_gap_and_ring_in_headers_comment_and_s
 
 #[tokio::test]
 async fn xapi_miss_report_carries_the_hybrid_restore_gap() {
-    // FR-022: an edit at the end of a long assistant message diverges far behind the nearest
+    // An edit at the end of a long assistant message diverges far behind the nearest
     // checkpoint (the user message before it): the gap is reported with the cause.
     let setup = Setup {
         hybrid: true,
@@ -874,7 +890,7 @@ async fn xapi_miss_report_carries_the_hybrid_restore_gap() {
 
 #[tokio::test]
 async fn msg_missing_max_tokens_defaults_min_remaining_32768() {
-    // FR-015 (D052): `max_tokens` may be missing; the default is min(remaining, 32,768).
+    // `max_tokens` may be missing; the default is min(remaining, 32,768).
     for (capacity, small) in [(4096_u32, true), (65_536, false)] {
         let server = common::start_with(
             &["ok"],

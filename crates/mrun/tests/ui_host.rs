@@ -1,4 +1,4 @@
-//! The UI host (018 contracts/ui-host.md): security refusals, the page without its key, the
+//! The UI host (contracts/ui-host.md): security refusals, the page without its key, the
 //! proxy to the server, and actions that run exactly the command Copy as Command shows.
 
 use axum::Router;
@@ -171,7 +171,7 @@ async fn the_proxy_streams_the_server_and_reports_it_down() {
         .await
         .unwrap();
     assert_eq!(status["schema_version"], 1);
-    // 025: session replay's two routes, behind the key.
+    // Session replay's two routes, behind the key.
     let get_json = |path: &'static str| async move {
         let response = get_with(port, path, Some(TOKEN)).send().await.unwrap();
         response.json::<serde_json::Value>().await.unwrap()
@@ -213,7 +213,7 @@ async fn the_proxy_streams_the_server_and_reports_it_down() {
     assert_eq!(stream.headers()["x-mrun-cache-cached"], "7");
     let text = stream.text().await.unwrap();
     assert!(text.starts_with(": mrun {\"cached\":7"), "{text}");
-    // 020 R2: the chat's token counts.
+    // The chat's token counts.
     let counted: serde_json::Value = client()
         .post(format!("http://127.0.0.1:{port}/v1/messages/count_tokens"))
         .bearer_auth(TOKEN)
@@ -271,6 +271,10 @@ async fn chats_are_refused_until_keeping_is_chosen() {
         "the page cannot set last_model"
     );
     assert_eq!(put(port).send().await.unwrap().status(), 204);
+    // A chat with images is larger than axum's 2 MB default.
+    let large = serde_json::json!({"id": "0123456789abcdef", "title": "t", "updated": "2026-11-01",
+        "messages": [{"image": "A".repeat(4 << 20)}]});
+    assert_eq!(put(port).json(&large).send().await.unwrap().status(), 204);
     let list: serde_json::Value = get_with(port, "/app/chats", Some(TOKEN))
         .send()
         .await
@@ -412,7 +416,7 @@ async fn wait_job(port: u16, id: &str) -> serde_json::Value {
     job
 }
 
-/// 019 FR-008, FR-016: Models runs `ls` for the window's server port, answers from its cache
+/// Models runs `ls` for the window's server port, answers from its cache
 /// while refreshing, `fresh=1` waits for a run, and a finished pull drops the cache.
 #[cfg(unix)]
 #[tokio::test]
@@ -493,7 +497,7 @@ async fn listings_answer_from_the_cache_and_refresh() {
     assert_eq!(agents().await.unwrap().headers()["x-mrun-stale"], "1");
 }
 
-/// 020 FR-006: the plan is `pull <repo> --dry-run --json`'s event, a refusal is its error
+/// The plan is `pull <repo> --dry-run --json`'s event, a refusal is its error
 /// event, and Copy as Command shows the dry run.
 #[cfg(unix)]
 #[tokio::test]
@@ -566,7 +570,7 @@ async fn the_plan_is_the_clis_dry_run() {
     assert_eq!(bad.status(), 400);
 }
 
-/// 020 FR-008: Other apps are `connect <app> --port <port> --json` of Zed and Crush.
+/// Other apps are `connect <app> --port <port> --json` of Zed and Crush.
 #[cfg(unix)]
 #[tokio::test]
 async fn other_apps_are_the_print_only_targets() {
@@ -596,7 +600,7 @@ async fn other_apps_are_the_print_only_targets() {
     );
 }
 
-/// 020 FR-009, SC-006: an export lands in the downloads directory whatever its name, is
+/// An export lands in the downloads directory whatever its name, is
 /// numbered when the name is taken, and is refused over 10 MB.
 #[tokio::test]
 async fn exports_stay_in_downloads_and_are_numbered() {
@@ -736,7 +740,7 @@ async fn quitting_ejects_only_the_model_the_window_started() {
 
 #[tokio::test]
 async fn tools_list_without_secrets_call_and_allow() {
-    // 028: the window's tool routes.
+    // The window's tool routes.
     let dir = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("a.txt"), "hello").unwrap();
@@ -798,7 +802,7 @@ async fn tools_list_without_secrets_call_and_allow() {
         .await
         .unwrap();
     assert_eq!(again.status(), 409);
-    // Search with Exa needs no key and no dialog (029).
+    // Search with Exa needs no key and no dialog.
     let search: serde_json::Value = client()
         .post(url("/app/mcp/add"))
         .bearer_auth(TOKEN)

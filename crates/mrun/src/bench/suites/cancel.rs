@@ -1,4 +1,4 @@
-//! Cancellation latency, mrun only (005 FR-001, FR-004): at each of the random interruption
+//! Cancellation latency, mrun only: at each of the random interruption
 //! points a streamed request is dropped (during prefill, or after a random number of content
 //! events), and the sample is the time from the disconnect to the first byte of the next
 //! request, a one-token reply to a short prompt.

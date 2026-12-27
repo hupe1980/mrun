@@ -1,6 +1,6 @@
-//! System memory pressure (D031): a background thread reads macOS's
+//! System memory pressure: a background thread reads macOS's
 //! `kern.memorystatus_vm_pressure_level` with `sysctlbyname` once a second and raises the gauge when the level rises;
-//! the generation loop takes the pending level between prefill chunks and every 64 decode tokens,
+//! the generation loop takes the pending level between prefill chunks and decode rounds,
 //! and the cache sheds stored state. Elsewhere nothing raises it.
 
 use std::sync::Arc;

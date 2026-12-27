@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packages a release tarball (008 data model ReleaseArtifact):
+# Packages a release tarball (data model ReleaseArtifact):
 #   mrun-X.Y.Z/{bin/mrun, LICENSE-MIT, LICENSE-APACHE, NOTICE,
 #               completions/{mrun.bash, _mrun, mrun.fish}}
 # plus SHA256SUMS. Usage: scripts/release/package.sh <version> <target-dir> <out-dir>
@@ -25,7 +25,7 @@ cp LICENSE-MIT LICENSE-APACHE NOTICE "${stage}/"
 tarball="${out_dir}/${name}-macos-arm64.tar.gz"
 # No extended attributes (macOS tags every file with com.apple.provenance, which bsdtar would
 # archive and restore on the user's Mac), no AppleDouble `._` files, and root:wheel as the owner
-# instead of the build user (008 local release dry run).
+# instead of the build user (local release dry run).
 if tar --version 2>/dev/null | grep -q bsdtar; then
   owner=(--no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname root --gname wheel)
 else

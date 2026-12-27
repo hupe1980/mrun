@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  /** What the sheet starts: a catalog offer or a model the user added (024). */
+  /** What the sheet starts: a catalog offer or a model the user added. */
   export interface CloudPick {
     repo: string;
     weights_bytes: number;
@@ -12,14 +12,15 @@
 </script>
 
 <script lang="ts">
-  // Run a model on a rented GPU (024 US1), one sheet: the GPU with its price, Community Cloud
+  // Run a model on a rented GPU, one sheet: the GPU with its price, Community Cloud
   // only when asked, what leaves the Mac and when billing ends, then a four-step stepper while
   // `mrun cloud up` works. The key is asked here once, if none is set, and kept in the Keychain.
-  import { ask } from "../lib/ask.svelte";
+  import { modal } from "../lib/modal";
   import { host } from "../lib/api";
   import { bytes, context, fittingGpus, perHour, type Cloud } from "../lib/format";
   import { jobs } from "../lib/jobs.svelte";
   import { live } from "../lib/live.svelte";
+  import { stopPod } from "../lib/pod";
   import Symbol from "./Symbol.svelte";
 
   let { pick, onclose, onstarted }: { pick: CloudPick; onclose: () => void; onstarted: () => void } = $props();
@@ -37,10 +38,11 @@
   let showAll = $state(false);
   const chosen = $derived(choices.find((c) => c.gpu.id === chosenId) ?? choices[0]);
   const shown = $derived(showAll ? choices : choices.slice(0, 4));
-  const target = $derived(chosen ? `${pick.repo}|${chosen.gpu.id}|${cloud}` : "");
+  const target = $derived(chosen ? `${pick.repo}|${chosen.gpu.id}|${cloud}|${chosen.price}` : "");
 
   // A pod already rented: mrun keeps one per account.
   const other = $derived(listing?.status.pods.find((p) => p.model !== pick.repo));
+  const limits = $derived(listing?.limits);
   const localServer = $derived(live.app?.server.running && !live.remote ? (live.status?.model?.id ?? "the local server") : null);
 
   type Stage = "key" | "choose" | "starting" | "failed";
@@ -72,7 +74,7 @@
     if (!key) return;
     checkingKey = true;
     keyError = null;
-    // The key leaves page state as soon as it is sent (024 FR-005).
+    // The key leaves page state as soon as it is sent.
     secret = "";
     try {
       const done = await jobs.run("cloud-login", "", false, key);
@@ -91,6 +93,7 @@
     if (!chosen || other) return;
     error = null;
     startTarget = target;
+    cancelling = false;
     stage = "starting";
     try {
       const done = await jobs.run("cloud-up", startTarget, true);
@@ -106,6 +109,12 @@
     }
   }
 
+  let cancelling = $state(false);
+  async function cancelStart() {
+    cancelling = true;
+    await jobs.cancel("cloud-up", startTarget);
+  }
+
   async function copyCommand() {
     if (!target) return;
     const { text } = await host.command("cloud-up", target);
@@ -115,25 +124,13 @@
   }
 
   async function stopOther() {
-    if (!(await ask("Stop the pod?", "Stop Pod", { detail: "Billing ends; the model loads again next time.", destructive: true }))) return;
-    await jobs.run("cloud-down", "", true);
-  }
-
-  function key(e: KeyboardEvent) {
-    if (e.key === "Escape" && stage !== "starting") onclose();
-    if (e.key === "Enter" && stage === "choose" && chosen && !other && !(e.target instanceof HTMLButtonElement)) {
-      e.preventDefault();
-      void start();
-    }
+    error = (await stopPod()) ?? null;
   }
 
   const short = $derived(pick.repo.split("/").pop() ?? pick.repo);
 </script>
 
-<svelte:window onkeydown={key} />
-
-<div class="scrim" role="presentation" onclick={() => stage !== "starting" && onclose()}></div>
-<div class="sheet glass" role="dialog" aria-modal="true" aria-labelledby="cloud-title">
+<dialog class="sheet glass" use:modal={() => stage !== "starting" && onclose()} aria-labelledby="cloud-title">
   <header>
     <div class="mark" aria-hidden="true"><Symbol name="cloud" size={26} weight={1.8} /></div>
     <div>
@@ -158,6 +155,7 @@
     {#if other}
       <p class="notice"><Symbol name="warning" size={14} /> A pod already serves {other.model ?? "another model"}. mrun rents one at a time.
         <button class="btn" onclick={stopOther} disabled={jobs.running("cloud-down", "")}>{jobs.running("cloud-down", "") ? "Stopping…" : "Stop Pod"}</button></p>
+      {#if error}<p class="error" role="alert"><Symbol name="warning" size={13} /> {error}</p>{/if}
     {/if}
     {#if !listing}
       <p class="muted">Asking RunPod for prices…</p>
@@ -189,8 +187,9 @@
     {/if}
     <ul class="facts">
       <li><Symbol name="cloud" size={13} /> Your prompts and code go to RunPod while it runs.</li>
-      <li><Symbol name="stop" size={11} /> Stops itself after 30 idle minutes, at most 8 hours. Billed per second.</li>
-      {#if localServer}<li class="warn"><Symbol name="warning" size={13} /> Replaces {localServer} on this Mac while it runs.</li>{/if}
+      <li><Symbol name="stop" size={11} /> {limits?.idle_stop && limits.max_runtime ? `Stops itself after ${limits.idle_stop} without a request, at most ${limits.max_runtime}.` : "Stops itself when idle."} Billed per second.</li>
+      {#if limits?.volume_dc}<li><Symbol name="download" size={13} /> Caches the weights on a network volume in {limits.volume_dc}, billed until you delete it.</li>{/if}
+      {#if localServer}<li class="warn"><Symbol name="warning" size={13} /> {localServer} keeps serving until the pod is ready, then the pod replaces it.</li>{/if}
     </ul>
     <div class="footer">
       <button class="btn plain" disabled={!chosen} onclick={copyCommand}><Symbol name={copied ? "check" : "copy"} size={13} /> {copied ? "Copied" : "Copy as Command"}</button>
@@ -223,11 +222,11 @@
       <div class="footer">
         <span class="grow"></span>
         <button class="btn" onclick={onclose}>Hide</button>
-        <button class="btn" onclick={() => jobs.cancel("cloud-up", startTarget)}>Cancel Start</button>
+        <button class="btn" disabled={cancelling} onclick={cancelStart}>{cancelling ? "Giving the pod back…" : "Cancel Start"}</button>
       </div>
     {:else}
       <p class="error" role="alert"><Symbol name="warning" size={14} /> {error}</p>
-      <p class="muted small">A failed start leaves no pod running.</p>
+      <p class="muted small">A failed start gives its pod back; if one is left, it is named above.</p>
       <div class="footer">
         <span class="grow"></span>
         <button class="btn" onclick={onclose}>Close</button>
@@ -235,21 +234,12 @@
       </div>
     {/if}
   {/if}
-</div>
+</dialog>
 
 <style>
-  /* Not capped like the place's other direct children (App's .scroll rule). */
-  .scrim {
-    position: fixed;
-    inset: 0;
-    max-width: none !important;
-    margin: 0 !important;
-    z-index: 50;
-    background: rgba(0, 0, 0, 0.22);
-  }
+
   .sheet {
     position: fixed;
-    z-index: 51;
     left: 50%;
     top: 50%;
     transform: translate(-50%, -50%);

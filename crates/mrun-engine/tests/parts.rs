@@ -1,4 +1,4 @@
-//! Parts of a model (026 T003): every split of the tiny checkpoints into a head part and a tail
+//! Parts of a model: every split of the tiny checkpoints into a head part and a tail
 //! part, chained, gives the whole model's logits bit for bit, and each part reads only its own
 //! tensors.
 
@@ -12,7 +12,7 @@ use mrun_engine::tensor::{self, Array, Device};
 use mrun_engine::testing;
 use std::path::Path;
 
-fn load(dir: &Path, part: Part) -> Box<dyn Model> {
+fn load(dir: &Path, part: Part) -> Model {
     let config: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
     let family = FamilyConfig::from_config(&config).unwrap();
@@ -21,7 +21,7 @@ fn load(dir: &Path, part: Part) -> Box<dyn Model> {
         .filter(|t| t.is_object())
         .unwrap_or(&config);
     let weights = Weights::load(dir, |name| !unused_tensor(name) && part.keeps(name)).unwrap();
-    models::build(family.family.name, &config, text, weights, part).unwrap()
+    models::build(&family, &config, text, weights, part).unwrap()
 }
 
 fn layers(dir: &Path) -> (usize, u32, u32) {
@@ -34,7 +34,7 @@ fn layers(dir: &Path) -> (usize, u32, u32) {
 }
 
 /// Runs `ids` through layers `range` of `model` on fresh state.
-fn run(model: &dyn Model, x: Array, range: std::ops::Range<usize>, dir: &Path) -> Array {
+fn run(model: &Model, x: Array, range: std::ops::Range<usize>, dir: &Path) -> Array {
     let (_, kv_heads, head_dim) = layers(dir);
     let mut x = x;
     for i in range {
@@ -56,7 +56,7 @@ fn check(dir: &Path) {
     let ids = Array::try_from_u32(&[1, 5, 9, 2, 7, 3], &[1, 6]).unwrap();
     let whole = load(dir, Part::whole(n));
     let expected = whole
-        .logits(&run(whole.as_ref(), whole.embed(&ids).unwrap(), 0..n, dir))
+        .logits(&run(&whole, whole.embed(&ids).unwrap(), 0..n, dir))
         .unwrap()
         .to_vec_f32()
         .unwrap();
@@ -77,8 +77,8 @@ fn check(dir: &Path) {
                 head: false,
             },
         );
-        let x = run(head.as_ref(), head.embed(&ids).unwrap(), 0..split, dir);
-        let x = run(tail.as_ref(), x, split..n, dir);
+        let x = run(&head, head.embed(&ids).unwrap(), 0..split, dir);
+        let x = run(&tail, x, split..n, dir);
         let got = head.logits(&x).unwrap().to_vec_f32().unwrap();
         let same = expected
             .iter()
@@ -140,7 +140,7 @@ fn a_part_outside_the_layers_is_refused() {
             physical: 16 * mrun_engine::budget::GIB,
             recommended_working_set: 16 * mrun_engine::budget::GIB,
             available: None,
-            estimated: false,
+            source: mrun_engine::budget::MemorySource::Metal,
         }),
         ..Default::default()
     };

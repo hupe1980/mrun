@@ -1,5 +1,5 @@
 //! `mrun --version`: version, commit, build date, the engine's version and platform, embedded at
-//! build time; printing it opens no socket (008 FR-004, FR-011; 022 contract `cli-output`).
+//! build time; printing it opens no socket (contract `cli-output`).
 
 use mrun_engine::engine::BackendInfo;
 
@@ -7,7 +7,7 @@ use mrun_engine::engine::BackendInfo;
 /// without the engine). The GPU part needs the Metal device: `mrun --version` prints [`long`].
 pub const LONG: &str = env!("BUILD_MRUN_VERSION_LONG");
 
-/// `mrun --version`: [`LONG`] plus the GPU family, how the kernels are provided (016 FR-009) and
+/// `mrun --version`: [`LONG`] plus the GPU family, how the kernels are provided and
 /// whether the NAX kernels run, and why not: `…, gpu <family>, kernels <precompiled|runtime>, nax
 /// <on|off (<reason>)>`. It opens the Metal device (no socket); without an engine it is [`LONG`].
 pub fn long() -> String {
@@ -27,7 +27,7 @@ pub fn long() -> String {
     }
 }
 
-/// The build's engine (016 FR-008), `None` without one.
+/// The build's engine, `None` without one.
 pub fn backend() -> Option<BackendInfo> {
     #[cfg(feature = "engine")]
     {

@@ -1,4 +1,4 @@
-//! Why a request was not served entirely from cached state (003, D053): cached and processed
+//! Why a request was not served entirely from cached state: cached and processed
 //! tokens, the divergence position with its message index and role, the restore gap, the tokens
 //! that could have been reused (`unreused`) and a cause.
 
@@ -7,7 +7,7 @@ use crate::chat::prompt::{RenderedPrompt, Role};
 /// A hybrid resume further than this behind the match is reported as [`Cause::Gap`].
 pub const GAP_CAUSE: u32 = 256;
 
-/// Miss causes in precedence order (highest first), D053.
+/// Miss causes in precedence order (highest first).
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Cause {
     /// `--no-cache`.
@@ -21,13 +21,12 @@ pub enum Cause {
     New,
     /// A hybrid resumed from a checkpoint more than [`GAP_CAUSE`] tokens behind the match.
     Gap,
-    /// The prompt differs at an image (009): other bytes, or text where an image was.
+    /// The prompt differs at an image: other bytes, or text where an image was.
     Image,
 }
 
 impl Cause {
-    /// Every cause in precedence order: the one list `/metrics` and `/mrun/status` label from
-    /// (012 FR-013).
+    /// Every cause in precedence order: the one list `/metrics` and `/mrun/status` label from.
     pub const ALL: [Self; 6] = [
         Self::Disabled,
         Self::Evicted,
@@ -88,7 +87,7 @@ pub struct MissReport {
     pub cause: Option<Cause>,
 }
 
-/// Token ids around a divergence (025): what the closest stored path held from it, what the
+/// Token ids around a divergence: what the closest stored path held from it, what the
 /// prompt has from it, and the prompt just before it. Kept in memory with the request's history
 /// record and decoded only when `/mrun/requests/{id}/excerpt` asks.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

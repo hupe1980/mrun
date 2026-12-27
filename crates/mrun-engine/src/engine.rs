@@ -15,25 +15,25 @@ pub enum LayerKind {
 /// (`engine.backend`, `numerics.backend`) and bench records report it.
 pub const BACKEND: &str = "nuvec";
 
-/// Numerics class of the GPU and kernels (FR-027, D044): bits can differ between classes, so
-/// exactness comparisons, parity references, persisted state (007) and benchmark results carry it
+/// Numerics class of the GPU and kernels: bits can differ between classes, so
+/// exactness comparisons, parity references, persisted state and benchmark results carry it
 /// beside the model identity.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Numerics {
     /// nuvec runs its NAX (M5 Neural Accelerator) kernels, which change the bits.
     pub nax: bool,
-    /// GPU architecture from the device info (e.g. `applegpu_g16s`), `cpu` without Metal.
+    /// GPU architecture (e.g. `applegpu_g16s`, `cuda-sm89`), `cpu` without a GPU.
     pub gpu_arch: String,
 }
 
-/// How the GPU kernels are provided (016 FR-009).
+/// How the GPU kernels are provided.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kernels {
     /// A Metal library compiled at build time and embedded in the binary.
     Precompiled,
-    /// Shader sources embedded and compiled when the process starts.
+    /// Compiled when the process first uses them: from shader sources, or by the NVIDIA driver.
     Runtime,
-    /// No Metal support in this build.
+    /// No GPU support in this build.
     Unavailable,
 }
 
@@ -48,13 +48,31 @@ impl Kernels {
     }
 }
 
-/// The tensor backend of a build (016 FR-008): what `--version`, `doctor`, `/mrun/status` and
+/// The tensor backend of a build: what `--version`, `doctor`, `/mrun/status` and
 /// bench records report besides [`BACKEND`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BackendInfo {
     /// nuvec's crate version.
     pub version: &'static str,
     pub kernels: Kernels,
+}
+
+/// The NVIDIA GPU in use.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CudaGpu {
+    pub name: String,
+    /// As `nvidia-smi -L` prints it; `CUDA_VISIBLE_DEVICES` takes it.
+    pub uuid: String,
+    /// The driver's release, when known.
+    pub driver: Option<String>,
+}
+
+/// Why a Linux build uses no NVIDIA GPU.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NoCuda {
+    /// No GPU is visible: none in the machine, no driver, or hidden by `CUDA_VISIBLE_DEVICES`.
+    pub absent: bool,
+    pub reason: String,
 }
 
 impl Numerics {
@@ -83,7 +101,7 @@ impl std::fmt::Display for Numerics {
     }
 }
 
-/// The calibrated time bound of [`ModelInfo::chunk_len`] (FR-007, D050): at each measured depth,
+/// The calibrated time bound of [`ModelInfo::chunk_len`]: at each measured depth,
 /// a chunk length whose layer took at most [`LAYER_TIME_BOUND_MS`]: the memory-bound
 /// [`chunk_len`] itself where that was fast enough, else the longest multiple of
 /// [`CHUNK_ALIGN`] that was. Fixed for the process (and persisted per device, model and
@@ -97,9 +115,8 @@ pub struct TimeLen {
 
 /// Chunk lengths are multiples of this (or the memory bound itself).
 pub const CHUNK_ALIGN: u32 = 128;
-/// One layer of a prefill chunk may take at most this long (FR-007, D059): a cancel waits for
-/// about one layer in flight (measured p95 93–150 ms with layers up to 235 ms), so SC-004's
-/// 300 ms gate is the real check.
+/// One layer of a prefill chunk may take at most this long: a cancel waits for
+/// about one layer in flight (measured p95 93–150 ms with layers up to 235 ms).
 pub const LAYER_TIME_BOUND_MS: u32 = 250;
 
 impl TimeLen {
@@ -179,17 +196,17 @@ pub struct ModelInfo {
     /// Bytes of recurrent state across all linear layers; 0 for attention-only models.
     pub recurrent_bytes: u64,
     pub eos_tokens: Vec<u32>,
-    /// Numerics class the engine runs with (FR-027).
+    /// Numerics class the engine runs with.
     pub numerics: Numerics,
-    /// Calibrated time bound on chunk lengths (FR-007); unbounded until calibrated.
+    /// Calibrated time bound on chunk lengths; unbounded until calibrated.
     pub time_len: TimeLen,
-    /// The vision tower when the engine reads images (009).
+    /// The vision tower when the engine reads images.
     pub vision: Option<Vision>,
-    /// The DFlash drafter when one is loaded (030).
+    /// The DFlash drafter when one is loaded.
     pub drafter: Option<Drafter>,
 }
 
-/// A loaded DFlash drafter (030).
+/// A loaded DFlash drafter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Drafter {
     /// Its directory's name (`z-lab--Qwen3.5-9B-DFlash` in the store) or the repo.
@@ -202,12 +219,12 @@ pub struct Drafter {
     pub window: u32,
 }
 
-/// The most image tokens one image takes (009 FR-002): larger images are scaled down to it.
+/// The most image tokens one image takes: larger images are scaled down to it.
 pub const MAX_IMAGE_TOKENS: u32 = 2_560;
 /// The fewest image tokens one image takes; smaller images are scaled up to it.
 pub const MIN_IMAGE_TOKENS: u32 = 64;
 
-/// What the runtime needs to prepare images for the engine's tower (009).
+/// What the runtime needs to prepare images for the engine's tower.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Vision {
     /// Bytes of the tower's weights.
@@ -227,7 +244,7 @@ impl Vision {
     }
 }
 
-/// One image of the selected lane's sequence (009): its tokens `[start, start + height ·
+/// One image of the selected lane's sequence: its tokens `[start, start + height ·
 /// width)` of a merged grid, and the key the runtime encoded it under.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ImageSpan {
@@ -248,7 +265,7 @@ pub struct Pixels {
 }
 
 impl ModelInfo {
-    /// Prefill chunk length at `depth` for this model on this machine (FR-007):
+    /// Prefill chunk length at `depth` for this model on this machine:
     /// `max(128, min(chunk_len(depth), time_len(depth)))`.
     pub fn chunk_len(&self, depth: u32) -> u32 {
         chunk_len(depth)
@@ -266,19 +283,19 @@ impl ModelInfo {
     }
 }
 
-/// The term of the budget formula that binds (D062).
+/// The term of the budget formula that binds.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Binding {
-    /// Metal's recommended working set.
+    /// The GPU's recommended working set.
     #[default]
     WorkingSet,
-    /// `physical − 2 GiB`.
+    /// Physical memory minus the system's guard.
     Physical,
     /// Available memory minus the safety margin: other processes hold the rest.
     Available,
     /// `--budget-gib` lowered it.
     Flag,
-    /// `--context` set it to what that many tokens need (027).
+    /// `--context` set it to what that many tokens need.
     Context,
 }
 
@@ -305,18 +322,17 @@ impl std::fmt::Display for Binding {
 pub struct MemoryBudget {
     pub physical: u64,
     pub recommended_working_set: u64,
-    /// What macOS could hand out without swapping at startup (free + inactive + purgeable +
-    /// speculative pages, D062); `None` where it is not read (not macOS).
+    /// What was available at startup ([`crate::budget::DeviceMemory::available`]).
     pub available: Option<u64>,
-    /// `min(recommended working set, physical − 2 GiB, available − margin)`, lowered by the
-    /// override (D062).
+    /// `min(recommended working set, physical − guard, available − margin)`, lowered by the
+    /// override.
     pub budget: u64,
     /// Which term of the formula `budget` is.
     pub binding: Binding,
     pub weights: u64,
     pub scratch: u64,
-    /// The depth scratch's position-dependent terms are taken at: the capacity-limited depth
-    /// (FR-017), the fixed point of capacity and scratch.
+    /// The depth scratch's position-dependent terms are taken at: the capacity-limited depth,
+    /// the fixed point of capacity and scratch.
     pub scratch_depth: u32,
     /// `budget − weights − scratch`: the bound on [`Engine::allocated`].
     pub state_capacity_bytes: u64,
@@ -345,8 +361,10 @@ impl Sampling {
         repetition_penalty: 1.0,
     };
 
+    /// Temperature 0, or so low that only the most likely token has any chance: dividing by it
+    /// would overflow the logits' half-precision dtype.
     pub fn is_greedy(&self) -> bool {
-        self.temperature == 0.0
+        self.temperature < 1e-3
     }
 
     /// Rejects values that would produce NaN logits or an empty candidate set.
@@ -609,7 +627,17 @@ pub fn verify_serially<E: Engine + ?Sized>(
     let mut committed = Vec::with_capacity(draft.len() + 1);
     let mut token = last;
     for expected in draft.iter().map(Some).chain([None]) {
-        let step = engine.forward(token)?;
+        let step = match engine.forward(token) {
+            Ok(step) => step,
+            // What was decoded stands, as when `verify` shortens a draft: failing now would have
+            // the caller feed it again.
+            Err(EngineError::NeedsMemory { .. } | EngineError::ReservationExceeded { .. })
+                if !committed.is_empty() =>
+            {
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         token = engine.sample(step, sampling, None)?;
         committed.push(token);
         if expected != Some(&token) {
@@ -623,9 +651,9 @@ pub fn verify_serially<E: Engine + ?Sized>(
     })
 }
 
-/// Most lanes an engine runs (011).
+/// Most lanes an engine runs.
 pub const MAX_LANES: usize = 4;
-/// Context each lane must be able to hold for a lane count to fit (011 FR-001, FR-008).
+/// Context each lane must be able to hold for a lane count to fit.
 pub const MIN_LANE_TOKENS: u32 = 32_768;
 
 /// One lane's sample in [`Engine::sample_lanes`].
@@ -649,7 +677,7 @@ pub enum ChunkProgress {
 }
 
 /// Primitive operations on the single live sequence plus stored checkpoints and segments
-/// (contract v2, D028). The runtime owns the chunk loop, the chunk plan, checkpoint placement,
+/// (contract v2). The runtime owns the chunk loop, the chunk plan, checkpoint placement,
 /// memory-pressure handling and `NeedsMemory` retries.
 ///
 /// Every allocating call checks `budget().state_capacity_bytes − allocated()` first and returns
@@ -682,7 +710,7 @@ pub trait Engine {
     /// cancelled, and like an error the state (allocation included) is as before the call.
     fn prefill_chunk(&mut self, tokens: &[u32], cancel: &CancelToken) -> Result<bool, EngineError>;
 
-    /// Replaces the selected lane's images (009). Prefill tokens at or above `info().vocab`
+    /// Replaces the selected lane's images. Prefill tokens at or above `info().vocab`
     /// inside a span are its image rows; features already encoded for a key are kept.
     fn set_media(&mut self, spans: &[ImageSpan]) -> Result<(), EngineError> {
         if spans.is_empty() {
@@ -721,7 +749,7 @@ pub trait Engine {
         sampling: &Sampling,
         mask: Option<&TokenMask>,
     ) -> Result<u32, EngineError>;
-    /// Draft tokens [`Engine::verify`] takes at most; 0: this engine has no verify pass (006).
+    /// Draft tokens [`Engine::verify`] takes at most; 0: this engine has no verify pass.
     fn max_draft(&self) -> u32 {
         0
     }
@@ -745,7 +773,7 @@ pub trait Engine {
         }
         verify_serially(self, last, draft, sampling)
     }
-    /// Up to `max` draft tokens after `last` from the engine's own drafter (030), for
+    /// Up to `max` draft tokens after `last` from the engine's own drafter, for
     /// [`Engine::verify`]; empty when it has none or nothing to draft from. Never changes state.
     fn draft(&mut self, last: u32, max: u32) -> Result<Vec<u32>, EngineError> {
         let _ = (last, max);
@@ -755,7 +783,8 @@ pub trait Engine {
     fn top_logprobs(&mut self, step: &Step, n: usize) -> Result<Vec<(u32, f32)>, EngineError>;
 
     /// Cuts the live state to `len`. Position-bound state allows only `len == len()` (after a
-    /// pending step: `len() − 1`) or 0 (zeroes it); otherwise `NotTrimmable`. Capacity more than
+    /// pending step: `len() − 1`), 0 (zeroes it) or, right after a [`Engine::verify`], any
+    /// position from its start on; otherwise `NotTrimmable`. Capacity more than
     /// [`GROWTH`] beyond the new length is released.
     fn trim(&mut self, len: u32) -> Result<(), EngineError>;
 
@@ -783,7 +812,7 @@ pub trait Engine {
     /// panic).
     fn reset_all(&mut self);
 
-    // Lanes (011): every primitive above acts on the selected lane; lane 0 after load.
+    // Lanes: every primitive above acts on the selected lane; lane 0 after load.
 
     /// Lanes this engine runs.
     fn lanes(&self) -> usize {
@@ -798,24 +827,16 @@ pub trait Engine {
         assert_eq!(lane, 0, "a one-lane engine");
     }
     /// One forward for the `(lane, last)` rows (distinct lanes): each row's step equals
-    /// `forward(last)` on its lane, bit for bit. `Err((row, e))`: row `row` failed; the other
-    /// rows may have stepped (their steps are lost, their pending steps rolled back). The
-    /// selected lane is unchanged.
+    /// `forward(last)` on its lane, bit for bit. `Err((row, e))`: row `row` failed and no row has
+    /// stepped, so the caller may free memory and retry all of them. The selected lane is
+    /// unchanged. The default serves a one-lane engine.
     fn forward_lanes(&mut self, rows: &[(usize, u32)]) -> Result<Vec<Step>, (usize, EngineError)> {
-        let selected = self.lane();
-        let mut steps = Vec::with_capacity(rows.len());
-        for (i, &(lane, last)) in rows.iter().enumerate() {
-            self.select(lane);
-            match self.forward(last) {
-                Ok(step) => steps.push(step),
-                Err(e) => {
-                    self.select(selected);
-                    return Err((i, e));
-                }
-            }
-        }
-        self.select(selected);
-        Ok(steps)
+        let &[(0, last)] = rows else {
+            panic!("a one-lane engine steps one row, not {}", rows.len());
+        };
+        self.forward(last)
+            .map(|step| vec![step])
+            .map_err(|e| (0, e))
     }
     /// Each pick as `sample` on its lane computes it. The selected lane is unchanged.
     fn sample_lanes(&mut self, picks: Vec<Pick<'_>>) -> Vec<Result<u32, EngineError>> {
@@ -1030,14 +1051,15 @@ mod tests {
     }
 
     #[test]
-    fn greedy_is_temperature_zero() {
-        assert!(Sampling::GREEDY.is_greedy());
-        assert!(
-            !Sampling {
-                temperature: 0.7,
+    fn greedy_is_temperature_zero_or_next_to_it() {
+        let greedy = |temperature| {
+            Sampling {
+                temperature,
                 ..Sampling::GREEDY
             }
             .is_greedy()
-        );
+        };
+        assert!(greedy(0.0) && greedy(1e-30) && greedy(1e-6));
+        assert!(!greedy(0.001) && !greedy(0.7));
     }
 }

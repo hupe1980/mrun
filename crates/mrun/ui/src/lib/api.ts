@@ -2,9 +2,9 @@
 // per-start token, which arrives in the URL fragment (never sent to a server) and lives in this
 // tab's sessionStorage (contracts/ui-host.md §Security).
 
-import type { AgentEntry, AppEntry, AppState, Chat, CloudListing, ConfigView, Denial, Excerpt, Job, McpList, Miss, ModelEntry, Offer, Plan, PoolPlan, PoolView, Prefs, Sessions, Speculation, Status } from "./types";
+import type { AgentEntry, AppEntry, AppState, Chat, CloudListing, ConfigView, Denial, Excerpt, Job, McpList, Miss, ModelEntry, Offer, Plan, Picture, PoolPlan, PoolView, Prefs, Sessions, Speculation, Status } from "./types";
 
-/** Where `search` sends queries (029). */
+/** Where `search` sends queries. */
 export type SearchProvider = "exa" | "brave" | "searxng";
 /** Where the browser may go: every site, also this Mac's servers, or sites asked for. */
 export type BrowserReach = "any" | "local" | "only";
@@ -61,7 +61,7 @@ const json = (method: string, body: unknown): RequestInit => ({
 });
 
 /**
- * A listing the host caches (019 R9): the cached value at once, marked stale while the host
+ * A listing the host caches: the cached value at once, marked stale while the host
  * refreshes it; `fresh` waits for the refresh.
  */
 async function listing<T>(path: string, fresh: boolean): Promise<{ value: T; stale: boolean }> {
@@ -70,7 +70,7 @@ async function listing<T>(path: string, fresh: boolean): Promise<{ value: T; sta
   return { value: (await response.json()) as T, stale: response.headers.get("x-mrun-stale") === "1" };
 }
 
-/** The server's own token count for a Messages body (`count_tokens`: no queue, 002). */
+/** The server's own token count for a Messages body (`count_tokens`: no queue). */
 export async function countTokens(body: Record<string, unknown>): Promise<number> {
   const r = await call<{ input_tokens: number }>("/v1/messages/count_tokens", json("POST", body));
   return r.input_tokens;
@@ -117,10 +117,10 @@ export const host = {
   checkLaunch: (client: string, signal: AbortSignal) =>
     call<LaunchCheck>(`/app/launch-check/${encodeURIComponent(client)}`, { signal, cache: "no-store" }),
   status: () => call<Status>("/mrun/status"),
-  /** Session replay (025): every kept session, and the records after `since`. */
+  /** Session replay: every kept session, and the records after `since`. */
   sessions: (since?: number) => call<Sessions>(since === undefined ? "/mrun/sessions" : `/mrun/sessions?since=${since}`),
   excerpt: (id: number) => call<Excerpt>(`/mrun/requests/${id}/excerpt`),
-  /** Mac pool (026): this Mac's pool, waiting joins and (browsing) the pools nearby. */
+  /** Mac pool: this Mac's pool, waiting joins and (browsing) the pools nearby. */
   pool: (browse = false) => call<PoolView>(browse ? "/mrun/pool?browse=true" : "/mrun/pool"),
   poolPlan: (model: string) => call<PoolPlan>(`/mrun/pool/plan?model=${encodeURIComponent(model)}`),
   state: () => call<AppState>("/app/state"),
@@ -152,10 +152,10 @@ export const host = {
   exportChat: (name: string, text: string) => call<{ path: string }>("/app/export", json("POST", { name, text })),
   open: (what: "config" | "log" | "chats" | "mcp" | "url", url?: string) =>
     call<void>("/app/open", json("POST", { what, url })),
-  /** Tools (028): the servers of mcp.json; `start` lists their tools, `refresh` rereads the file. */
+  /** Tools: the servers of mcp.json; `start` lists their tools, `refresh` rereads the file. */
   mcp: (mode: "" | "start" | "refresh" = "") => call<McpList>(mode ? `/app/mcp?${mode}=true` : "/app/mcp"),
   mcpCall: (server: string, tool: string, args: unknown) =>
-    call<{ text: string; is_error: boolean; denials?: Denial[] }>("/app/mcp/call", json("POST", { server, tool, arguments: args })),
+    call<{ text: string; is_error: boolean; images?: Picture[]; denials?: Denial[] }>("/app/mcp/call", json("POST", { server, tool, arguments: args })),
   mcpAllow: (server: string, fix: NonNullable<Denial["fix"]>) => call<{ command: string }>("/app/mcp/allow", json("POST", { server, fix })),
   mcpImport: (client: "claude-code" | "claude-desktop") => call<{ added: string[] }>("/app/mcp/import", json("POST", { client })),
   mcpAdd: (kit: "workspace" | "fetch" | "browser" | "search", dir?: string, provider?: SearchProvider, reach?: BrowserReach) =>
@@ -177,8 +177,8 @@ export type StreamEvent =
   | { type: "tool_args"; index: number; json: string };
 
 /**
- * Streams `POST /v1/messages` (the public API every agent uses, FR-007). Aborting `signal` drops
- * the connection, which is how the server learns to stop (D052).
+ * Streams `POST /v1/messages` (the public API every agent uses). Aborting `signal` drops
+ * the connection, which is how the server learns to stop.
  */
 export async function* streamMessages(
   body: Record<string, unknown>,

@@ -9,7 +9,7 @@
 //! restoring a checkpoint or segment that does not match the live sequence is detected on the
 //! next use.
 
-use mrun_engine::budget::{self, BudgetError, DeviceMemory, Overrides, RESERVED_CHECKPOINTS};
+use mrun_engine::budget::{self, BudgetError, DeviceMemory, Overrides};
 use mrun_engine::ledger::Ledger;
 use mrun_engine::{
     CancelToken, Checkpoint, CheckpointId, ChunkProgress, Engine, EngineError, LayerKind,
@@ -104,10 +104,10 @@ impl FamilyProfile {
             physical,
             recommended_working_set: physical,
             available: None,
-            estimated: false,
+            source: mrun_engine::budget::MemorySource::Metal,
         };
         let top = budget::plan(device, Overrides::default())?;
-        budget::with_state_capacity(top, self.weights, &|_| scratch, &info)
+        budget::with_state_capacity(top, self.weights, &|_| scratch, &info, 1)
     }
 }
 
@@ -123,7 +123,7 @@ struct StoredSegment {
     recurrent: Option<Vec<u32>>,
 }
 
-/// A lane's own fields while another lane is selected (011).
+/// A lane's own fields while another lane is selected.
 #[derive(Debug, Default)]
 struct LaneSlot {
     script: Vec<u32>,
@@ -133,7 +133,7 @@ struct LaneSlot {
     current: Option<u64>,
 }
 
-/// A prefill chunk run a few layers at a time (011).
+/// A prefill chunk run a few layers at a time.
 #[derive(Debug)]
 struct InFlight {
     lane: usize,
@@ -158,6 +158,8 @@ pub struct ScriptedEngine {
     /// Cancels once this many prefill layers have run in total (one-shot).
     pub cancel_after_layers: Option<u64>,
     pub panic_on_forward: bool,
+    /// Panics as a request is admitted.
+    pub panic_on_limit: bool,
     /// The next move (`detach_tail` or `attach`) fails half-way (one-shot).
     pub fail_next_move: bool,
     /// Sleep before each sampled token (keepalive, deadline and disconnect tests).
@@ -174,14 +176,14 @@ pub struct ScriptedEngine {
     pub chunks: Vec<(u32, u32)>,
     /// Highest `allocated()` seen (memory-bound tests).
     pub peak_allocated: u64,
-    /// Draft tokens a verify takes (006); 0, the default, keeps the runtime from drafting. Its
+    /// Draft tokens a verify takes; 0, the default, keeps the runtime from drafting. Its
     /// verify is serial decoding with the trim window of a verify pass.
     pub max_draft: u32,
     /// The selected lane; `script`, `next`, `tokens`, `recurrent` and `current` are its.
     lane: usize,
     /// Every lane's slot but the selected one's.
     parked: Vec<Option<LaneSlot>>,
-    /// Each lane's chunk in flight (011: a shorter prompt may take over between layers).
+    /// Each lane's chunk in flight (a shorter prompt may take over between layers).
     in_flight: Vec<Option<InFlight>>,
     /// Lanes of every `forward_lanes` call, in order (scheduler tests).
     pub batches: Vec<Vec<usize>>,
@@ -227,7 +229,7 @@ impl ScriptedEngine {
         };
         let budget = MemoryBudget {
             state_capacity_bytes: u64::from(capacity) * KV_BYTES
-                + recurrent * (1 + RESERVED_CHECKPOINTS),
+                + budget::position_bound_reserve(recurrent, 1),
             kv_capacity_tokens: capacity,
             ..MemoryBudget::default()
         };
@@ -265,6 +267,7 @@ impl ScriptedEngine {
             current: None,
             cancel_after_layers: None,
             panic_on_forward: false,
+            panic_on_limit: false,
             fail_next_move: false,
             step_delay: None,
             layer_delay: None,
@@ -421,6 +424,7 @@ impl Engine for ScriptedEngine {
     }
 
     fn set_limit(&mut self, total: u32) -> Result<(), EngineError> {
+        assert!(!self.panic_on_limit, "scripted panic");
         self.ledger.set_limit(total)
     }
 
@@ -660,18 +664,34 @@ impl Engine for ScriptedEngine {
     fn forward_lanes(&mut self, rows: &[(usize, u32)]) -> Result<Vec<Step>, (usize, EngineError)> {
         self.batches
             .push(rows.iter().map(|&(lane, _)| lane).collect());
+        self.ledger.usable().map_err(|e| (0, e))?;
         let selected = self.lane;
-        let mut steps = Vec::with_capacity(rows.len());
+        // As the engine: room for every row first, so that on an error no row has stepped.
+        let mut grown = Vec::new();
         for (i, &(lane, last)) in rows.iter().enumerate() {
             self.select(lane);
-            match self.forward(last) {
-                Ok(step) => steps.push(step),
+            if self.ledger.pending().is_some_and(|p| p.token == last) {
+                continue;
+            }
+            match self.grow(1) {
+                Ok(before) => grown.push((lane, before)),
                 Err(e) => {
+                    for (lane, before) in grown {
+                        self.select(lane);
+                        self.ledger.set_capacity(before);
+                    }
                     self.select(selected);
                     return Err((i, e));
                 }
             }
         }
+        let steps = rows
+            .iter()
+            .map(|&(lane, last)| {
+                self.select(lane);
+                self.forward(last).expect("grown above")
+            })
+            .collect();
         self.select(selected);
         Ok(steps)
     }

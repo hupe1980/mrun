@@ -1,4 +1,4 @@
-//! `mrun` without a command: the server, the pulled models and the next three commands (D037).
+//! `mrun` without a command: the server, the pulled models and the next three commands.
 
 use crate::cli::server::{self, Health};
 use crate::hub::{self, Ctx, aliases};
@@ -12,7 +12,11 @@ pub fn run() -> u8 {
         .map(|m| match ctx.device {
             Some(device) => {
                 let fit = m.fit(device);
-                let estimated = if device.estimated { ", estimated" } else { "" };
+                let estimated = if device.estimated() {
+                    ", estimated"
+                } else {
+                    ""
+                };
                 if fit.fits {
                     format!("{} (fits: {} tokens{estimated})", m.name(), fit.max_context)
                 } else {
@@ -99,7 +103,7 @@ pub fn render(
         ],
         Health::Failed(_) => [
             ("mrun logs", "what went wrong"),
-            ("mrun doctor", "check this Mac and the models"),
+            ("mrun doctor", "check this machine and the models"),
             ("mrun ls", "the models here and whether they fit"),
         ],
         Health::Down if pulled.is_empty() => [
@@ -107,8 +111,8 @@ pub fn render(
                 "mrun launch claude-code",
                 "pull, serve and start Claude Code in one step",
             ),
-            (pull.as_str(), "only download this Mac's default model"),
-            ("mrun doctor", "check this Mac"),
+            (pull.as_str(), "only download this machine's default model"),
+            ("mrun doctor", "check this machine"),
         ],
         Health::Down => [
             (

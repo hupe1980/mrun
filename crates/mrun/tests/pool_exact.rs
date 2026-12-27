@@ -1,4 +1,4 @@
-//! A pool is exact with a real model (026 T016, SC-003, SC-004): a small pulled model split
+//! A pool is exact with a real model: a small pulled model split
 //! between this process (the host: embeddings, the first half of the layers, head) and a child
 //! process (a stage: the second half), joined by the ring over loopback on the GPU, gives the same
 //! greedy tokens and bit-identical log-probabilities as the whole model in one process, for a
@@ -98,7 +98,9 @@ fn a_split_real_model_replies_as_the_whole_model() {
             end: layers(),
             head: false,
         }));
-        stage.set_pipe(Some(connect(&nodes(&ports), 1, &[5; 32], false).unwrap()));
+        stage.set_pipe(Some(
+            connect(&nodes(&ports), 1, &[5; 32], false, || false).unwrap(),
+        ));
         serve_stage(&mut stage).unwrap();
         return;
     }
@@ -138,7 +140,7 @@ fn a_split_real_model_replies_as_the_whole_model() {
         end: half,
         head: true,
     }));
-    let pipe = connect(&nodes(&ports), 0, &[5; 32], false).unwrap();
+    let pipe = connect(&nodes(&ports), 0, &[5; 32], false, || false).unwrap();
     let mut pool = PoolEngine::new(host, pipe, u64::MAX, Default::default());
     let split = script(&mut pool);
     drop(pool);

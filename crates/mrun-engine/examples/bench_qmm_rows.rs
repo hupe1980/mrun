@@ -1,4 +1,4 @@
-//! Batched quantized-matmul bandwidth probe (011 T001a, research R16): times nuvec's
+//! Batched quantized-matmul bandwidth probe: times nuvec's
 //! `quantized_matmul` and `gather_qmm` on the weight shapes of real models with `[1, B, hidden]`
 //! inputs at B = 1, 2, 4, and models the aggregate decode ratio of B lanes.
 //!
@@ -230,12 +230,12 @@ fn run() -> Result<(), String> {
             other => return Err(format!("unexpected argument {other}")),
         }
     }
-    if !tensor::metal_available() {
-        return Err("needs Metal".into());
+    if !tensor::gpu_available() {
+        return Err("needs a GPU".into());
     }
     println!(
         "{} · {}",
-        tensor::gpu_info_string(c"device_name").unwrap_or_default(),
+        tensor::gpu_name().unwrap_or_default(),
         tensor::numerics()
     );
     for (model, projs) in models() {

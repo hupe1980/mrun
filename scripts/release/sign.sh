@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ad-hoc signs the binary and verifies it (Developer ID and notarization are Later, D025).
+# Ad-hoc signs the binary and verifies it (Developer ID and notarization are Later).
 # Usage: scripts/release/sign.sh <path-to-mrun>
 set -euo pipefail
 

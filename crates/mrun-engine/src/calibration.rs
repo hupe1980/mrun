@@ -1,9 +1,9 @@
-//! `chunk_len` calibration (FR-007, D050): at warm-up the engine times one layer of the
+//! `chunk_len` calibration: at warm-up the engine times one layer of the
 //! memory-bound chunk at a few depths up to the capacity and derives [`TimeLen`], the longest
 //! multiple of 128 tokens whose layer takes at most [`LAYER_TIME_BOUND_MS`]. The result is fixed
 //! for the process and persisted in `~/.mrun/calibration.toml` per (device, family,
 //! quantization, numerics class, model identity), so later starts reuse it and chunk plans stay
-//! identical across restarts (007 keys on them).
+//! identical across restarts (keys on them).
 //!
 //! The search and the file need no tensor backend; the engine supplies the timer.
 
@@ -16,7 +16,7 @@ use crate::engine::{CHUNK_ALIGN, LAYER_TIME_BOUND_MS, Numerics, TimeLen, chunk_l
 
 /// Depths the calibration times, below the capacity; the last reachable chunk start
 /// (`capacity − 128`) is added. 4K and 8K are timed so that, where they pass, prompts up to 8K
-/// keep the memory-bound 2,048 split (the mlx-lm parity set, SC-001).
+/// keep the memory-bound 2,048 split (the mlx-lm parity set).
 pub const DEPTHS: [u32; 8] = [0, 4096, 8192, 16_384, 32_768, 65_536, 131_072, 262_144];
 
 /// The depths to time for a token capacity of `capacity`.

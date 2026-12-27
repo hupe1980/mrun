@@ -1,5 +1,5 @@
 // Live state the whole window shares: the server's status and the host's state, polled once a
-// second while the window is visible (FR-005), paused while it is hidden.
+// second while the window is visible, paused while it is hidden.
 
 import { HostError, host } from "./api";
 import { serverState } from "./format";
@@ -12,7 +12,7 @@ class Live {
   /** The host refused the page's token (an old tab): it must be reopened from mrun. */
   unauthorized = $state(false);
   models = $state<ModelEntry[] | null>(null);
-  /** Kept across visits, so a place shows its last rows at once (019 US4). */
+  /** Kept across visits, so a place shows its last rows at once. */
   agents = $state<AgentEntry[] | null>(null);
   cloud = $state<CloudListing | null>(null);
   #timer: ReturnType<typeof setInterval> | null = null;

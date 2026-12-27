@@ -1,4 +1,4 @@
-//! DFlash drafter (030): a small Qwen3-style stack that reads the target's hidden states after a
+//! DFlash drafter: a small Qwen3-style stack that reads the target's hidden states after a
 //! few of its layers and proposes a block of tokens in one forward pass. A port of nuvec-lm
 //! 0.14.0's `DFlashDrafter` (DFlash v1, itself checked against z-lab's MLX reference), on mrun's
 //! own target graph.
@@ -11,8 +11,8 @@
 //!   sliding layers as z-lab's reference); the drafter's final norm and the target's output
 //!   projection (without its final norm) give logits, and rows 1..=n their argmax.
 //!
-//! The drafter only proposes: 006's verify keeps what plain decoding samples, so its state may be
-//! stale, partial or empty without changing any output (030 FR-003). [`DraftContext`] keeps at
+//! The drafter only proposes: verification keeps what plain decoding samples, so its state may be
+//! stale, partial or empty without changing any output. [`DraftContext`] keeps at
 //! most the last window of positions and repairs itself: a write below its end cuts it there, a
 //! write past its end restarts it.
 
@@ -75,11 +75,7 @@ impl DFlashConfig {
                 ));
             }
         }
-        let int = |k: &str| {
-            c[k].as_i64()
-                .filter(|&v| v > 0)
-                .ok_or_else(|| invalid(k, "is missing or not positive"))
-        };
+        let int = |k: &str| super::common::int(c, k);
         let setting = |k: &str| {
             let d = &c["dflash_config"];
             if d[k].is_null() { &c[k] } else { &d[k] }
@@ -133,13 +129,15 @@ impl DFlashConfig {
             .collect::<Option<Vec<_>>>()
             .filter(|ids| !ids.is_empty() && ids.windows(2).all(|w| w[0] < w[1]))
             .ok_or_else(|| invalid("target_layer_ids", "must be ascending layer indices"))?;
+        let (heads, head_dim) = (int("num_attention_heads")?, int("head_dim")?);
+        super::common::product("head_dim", &[heads, head_dim])?;
         Ok(Self {
-            hidden: int("hidden_size")? as i32,
-            intermediate: int("intermediate_size")? as i32,
+            hidden: int("hidden_size")?,
+            intermediate: int("intermediate_size")?,
             layers,
-            heads: int("num_attention_heads")? as i32,
-            kv_heads: int("num_key_value_heads")? as i32,
-            head_dim: int("head_dim")? as i32,
+            heads,
+            kv_heads: int("num_key_value_heads")?,
+            head_dim,
             eps: c["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
             rope_theta: rope as f32,
             rope_scale: super::common::rope_scale(scaling)?,
@@ -416,7 +414,7 @@ impl DFlash {
     pub fn draft(
         &self,
         ctx: &DraftContext,
-        model: &dyn Model,
+        model: &Model,
         anchor: u32,
         at: u32,
         n: usize,
@@ -565,16 +563,6 @@ impl DraftContext {
     /// The first and end position held.
     pub fn span(&self) -> (u32, u32) {
         (self.start, self.end)
-    }
-
-    /// Bytes held by the buffers.
-    pub fn bytes(&self) -> u64 {
-        let size = |a: &Array| a.size() as u64 * a.dtype().size();
-        self.layers
-            .iter()
-            .flatten()
-            .map(|(k, v)| size(k) + size(v))
-            .sum()
     }
 
     /// Drops every position.

@@ -1,4 +1,4 @@
-//! Remote GPU mode (013, D064): what the in-pod agent (`mrun agent`) and the local relay
+//! Remote GPU mode: what the in-pod agent (`mrun agent`) and the local relay
 //! (`mrun serve --relay`) share: forwarding a request upstream with keepalives and abort on
 //! disconnect, the per-API keepalive and error events, bearer checks and random tokens.
 

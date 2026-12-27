@@ -1,4 +1,4 @@
-//! Lanes on the real engine through the worker (011 SC-004): requests running at once on two
+//! Lanes on the real engine through the worker: requests running at once on two
 //! lanes of a tiny model (one decoding while the other reads its prompt a layer at a time, then
 //! both decoding in one batched, pipelined step) produce exactly the tokens each produces alone.
 
@@ -21,8 +21,8 @@ impl DecodeHook for ToTheLimit {
     fn ignore_eos(&self) -> bool {
         true
     }
-    fn masks(&self) -> bool {
-        false
+    fn unmasked(&self, draft: &[u32]) -> usize {
+        draft.len()
     }
 }
 
@@ -101,7 +101,7 @@ fn two_lanes_give_each_request_its_solo_tokens() {
     assert_eq!(finished_b.stats.generated_tokens, 30);
 }
 
-/// Experiment: memory after each round of a two-lane soak on the GPU (011 SC-005).
+/// Experiment: memory after each round of a two-lane soak on the GPU.
 #[test]
 #[ignore = "experiment"]
 fn memory_follows_the_ledger_over_many_rounds() {
@@ -117,7 +117,7 @@ fn memory_follows_the_ledger_over_many_rounds() {
                         physical: 16 << 30,
                         recommended_working_set: 16 << 30,
                         available: None,
-                        estimated: false,
+                        source: mrun_engine::budget::MemorySource::Metal,
                     }),
                     ..Default::default()
                 },

@@ -3,7 +3,7 @@
 //! shared Hugging Face hub cache (`models--org--name/{blobs,snapshots,refs}`) is only read: pulls
 //! import from it, and an unpulled repo there still loads by name.
 //!
-//! Resolution order (004 contract): existing path, then a manifest (alias or repo id), then a
+//! Resolution order (contract): existing path, then a manifest (alias or repo id), then a
 //! repo id already in the HF cache.
 
 pub mod aliases;
@@ -15,7 +15,7 @@ pub mod verify;
 
 use crate::errors::{CliError, Code};
 use mrun_engine::ModelInfo;
-use mrun_engine::budget::{self, DeviceMemory, Overrides};
+use mrun_engine::budget::{self, DeviceMemory, MemorySource, Overrides};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -74,7 +74,7 @@ impl Paths {
         self.mrun_home.join("manifests")
     }
 
-    /// Cache of file hashes used by 001's identity function.
+    /// Cache of file hashes used to identify a model.
     pub fn identity_cache(&self) -> PathBuf {
         self.mrun_home.join("identity.toml")
     }
@@ -220,7 +220,7 @@ impl Ctx {
         .with_budget(budget)
     }
 
-    /// The machine as `--budget-gib` makes it look (D060): the working set lowered to `budget`
+    /// The machine as `--budget-gib` makes it look: the working set lowered to `budget`
     /// (never raised), so the default pick and fit follow the lowered budget as the load will.
     /// This is how small Macs are simulated on the qualification Mac.
     pub fn with_budget(mut self, budget: Option<u64>) -> Self {
@@ -231,27 +231,20 @@ impl Ctx {
     }
 }
 
-/// This machine's memory. On a Mac with Metal it is the device's own figure, Metal's device info
-/// (`recommendedMaxWorkingSetSize`), the same number the engine budgets with, so `pull`, `ls`,
-/// `show` and `launch` fit before a load as the load will. Only without a Metal device (Linux, a
-/// build without the engine) does it fall back to the system's numbers, marked `estimated`.
+/// The memory models run in here: the GPU's own figures (Metal's working set, an NVIDIA GPU's
+/// memory), the same the engine budgets with, so `pull`, `ls`, `show` and `launch` fit before a
+/// load as the load will. Only without a GPU (or in a build without the engine) are they the
+/// system's, marked estimated.
 pub fn device_memory() -> Option<DeviceMemory> {
     #[cfg(feature = "engine")]
-    if let Some((physical, recommended_working_set)) = mrun_engine::tensor::device_memory()
-        && recommended_working_set > 0
-    {
-        return Some(DeviceMemory {
-            physical,
-            recommended_working_set,
-            available: mrun_engine::sysmem::available(),
-            estimated: false,
-        });
+    if let Some(device) = mrun_engine::tensor::device_memory() {
+        return Some(device);
     }
     system_memory()
 }
 
 /// `51.5 GB physical, 40.2 GB working set (Metal)`: the memory figures and where they come
-/// from, for `show` and `doctor` (FR-004, FR-018).
+/// from, for `show` and `doctor`.
 pub fn describe_memory(device: DeviceMemory) -> String {
     let available = device
         .available
@@ -267,10 +260,14 @@ pub fn describe_memory(device: DeviceMemory) -> String {
 
 /// Where [`device_memory`]'s working set comes from.
 pub fn memory_source(device: DeviceMemory) -> &'static str {
-    if device.estimated {
-        "estimated: wired limit or 2/3 of physical"
-    } else {
-        "Metal recommended working set"
+    match device.source {
+        MemorySource::Metal => "Metal recommended working set",
+        MemorySource::Cuda => "the GPU's own memory",
+        MemorySource::CudaShared => "shared by the GPU and the system",
+        MemorySource::System if cfg!(target_os = "macos") => {
+            "estimated: wired limit or 2/3 of physical"
+        }
+        MemorySource::System => "estimated: system memory, no GPU",
     }
 }
 
@@ -296,7 +293,7 @@ fn system_memory() -> Option<DeviceMemory> {
             sysctl("iogpu.wired_limit_mb").unwrap_or(0),
         ),
         available: mrun_engine::sysmem::available(),
-        estimated: true,
+        source: MemorySource::System,
     })
 }
 
@@ -306,7 +303,7 @@ fn system_memory() -> Option<DeviceMemory> {
 }
 
 /// Share of physical memory (⅔) the fallback assumes Metal recommends. One conservative share for
-/// every size (D048: no RAM-size boundaries); Metal's own figure is at least this on the
+/// every size (no RAM-size boundaries); Metal's own figure is at least this on the
 /// machines measured (67 % on 16 GB, 78 % on 48 GB).
 pub const ESTIMATED_WORKING_SET_SHARE: f64 = 2.0 / 3.0;
 
@@ -377,7 +374,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantization: Option<Quantization>,
     pub files: Vec<ManifestFile>,
-    /// A part (026): only the files of layers `[first, end)` (0-based), for a pool stage.
+    /// A part: only the files of layers `[first, end)` (0-based), for a pool stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<[usize; 2]>,
 }
@@ -463,7 +460,7 @@ impl Manifest {
     }
 
     /// Weight bytes the engine loads: an alias's pinned number, else the `*.safetensors`
-    /// sizes; the vision tower is loaded (009), so both include it.
+    /// sizes; the vision tower is loaded, so both include it.
     pub fn loaded_weights(&self) -> u64 {
         match aliases::pinned(&self.repo, &self.revision) {
             Some(alias) => alias.loaded_weights(),
@@ -476,7 +473,7 @@ impl Manifest {
         fit(device, self.loaded_weights(), &self.model_info())
     }
 
-    /// The fields 001's budget functions read.
+    /// The fields the budget functions read.
     pub fn model_info(&self) -> ModelInfo {
         model_info(
             &self.family,
@@ -498,7 +495,7 @@ impl Manifest {
     }
 }
 
-/// A [`ModelInfo`] with only the fields 001's budget functions read.
+/// A [`ModelInfo`] with only the fields the budget functions read.
 pub fn model_info(
     family: &str,
     kv_bytes_per_token: u64,
@@ -606,7 +603,7 @@ pub fn not_found(name: &str, local: &[Manifest]) -> CliError {
         .map(|m| m.name().to_string())
         .chain(aliases::ALIASES.iter().map(|a| a.name.to_string()));
     let suggestion = known
-        .map(|candidate| (edit_distance(name, &candidate), candidate))
+        .map(|candidate| (crate::util::edit_distance(name, &candidate), candidate))
         .filter(|(distance, _)| *distance <= 2)
         .min();
     let error = CliError::new(Code::ModelNotFound, format!("model '{name}' not found"));
@@ -617,23 +614,6 @@ pub fn not_found(name: &str, local: &[Manifest]) -> CliError {
         )),
         (None, None) => error.hint("run 'mrun ls' to see local models, or 'mrun pull <org/name>'"),
     }
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut previous = row[0];
-        row[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let current = row[j + 1];
-            row[j + 1] = (previous + usize::from(ca != *cb))
-                .min(row[j] + 1)
-                .min(current + 1);
-            previous = current;
-        }
-    }
-    row[b.len()]
 }
 
 /// First 7 characters of a commit.
@@ -724,7 +704,7 @@ pub fn check(paths: &Paths, manifest: &mut Manifest) -> verify::Status {
 /// The model to serve when none is named: the per-machine default alias when it is pulled, else
 /// the largest pulled model that fits, else the default alias (which then needs a pull). E040
 /// when memory is known, no alias leaves [`aliases::DEFAULT_MIN_CONTEXT`] tokens of context and
-/// no pulled model fits. Memory other processes hold does not change the pick (D062): the
+/// no pulled model fits. Memory other processes hold does not change the pick: the
 /// load refuses with E041 instead, naming what to quit or the smaller model.
 pub fn default_model(ctx: &Ctx) -> Result<String, CliError> {
     let Some(device) = ctx.device.map(DeviceMemory::ignoring_available) else {
@@ -750,17 +730,17 @@ pub fn default_model(ctx: &Ctx) -> Result<String, CliError> {
     Err(CliError::new(
         Code::DoesNotFit,
         format!(
-            "no model leaves {} tokens of context on this Mac: {} leaves {} in a budget of {}",
+            "no model leaves {} tokens of context on this machine: {} leaves {} in a budget of {}",
             aliases::DEFAULT_MIN_CONTEXT,
             smallest.name,
             fit.max_context,
             human_bytes(fit.budget)
         ),
     )
-    .hint("pass --model with a smaller model; a Mac with more memory leaves more context"))
+    .hint("pass --model with a smaller model; a machine with more memory leaves more context"))
 }
 
-/// Memory fit on a device (001 budget functions, the family's scratch estimate).
+/// Memory fit on a device (budget functions, the family's scratch estimate).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Fit {
     pub budget: u64,
@@ -769,11 +749,11 @@ pub struct Fit {
     pub fits: bool,
     /// Tokens of context that fit; 0 when the model does not fit.
     pub max_context: u32,
-    /// What any context costs (027).
+    /// What any context costs.
     pub memory: Cost,
 }
 
-/// The memory a model needs for `tokens` of context before loading (027): `fixed` (weights,
+/// The memory a model needs for `tokens` of context before loading: `fixed` (weights,
 /// scratch, position-bound state and its checkpoints) plus `per_token` (attention state and the
 /// scratch that grows with depth). [`budget_needed`] is [`Cost::at`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -786,7 +766,9 @@ impl Cost {
     pub fn of(weights: u64, info: &ModelInfo) -> Self {
         let scratch = scratch_model(&info.family);
         Self {
-            fixed: weights + scratch.fixed + budget::position_bound_reserve(info.recurrent_bytes),
+            fixed: weights
+                + scratch.fixed
+                + budget::position_bound_reserve(info.recurrent_bytes, 1),
             per_token: info.kv_bytes_per_token + scratch.per_position,
         }
     }
@@ -796,13 +778,13 @@ impl Cost {
     }
 }
 
-/// Fit with the default budget (the recommended working set, D048).
+/// Fit with the default budget (the recommended working set).
 pub fn fit(device: DeviceMemory, weights: u64, info: &ModelInfo) -> Fit {
     fit_with(device, None, weights, info)
 }
 
 /// The scratch the hub plans a model with before it is loaded: the family's alias estimate,
-/// fixed plus per position, solved against the capacity by the engine (D048).
+/// fixed plus per position, solved against the capacity by the engine.
 fn scratch_model(family: &str) -> budget::LinearScratch {
     budget::LinearScratch {
         fixed: aliases::scratch_estimate(family),
@@ -811,7 +793,7 @@ fn scratch_model(family: &str) -> budget::LinearScratch {
 }
 
 /// Fit with an optional budget override in bytes (`--budget-gib`; it can only lower the
-/// budget), through the engine's capacity function (D048).
+/// budget), through the engine's capacity function.
 pub fn fit_with(device: DeviceMemory, budget: Option<u64>, weights: u64, info: &ModelInfo) -> Fit {
     let scratch = scratch_model(&info.family);
     let mut fit = Fit {
@@ -844,10 +826,10 @@ pub fn budget_needed(tokens: u32, weights: u64, info: &ModelInfo) -> u64 {
     Cost::of(weights, info).at(tokens)
 }
 
-/// D062: refuses (E041) before any weight is read when the model's weights, scratch and state
+/// Refuses (E041) before any weight is read when the model's weights, scratch and state
 /// for [`budget::DEFAULT_ALIAS_MIN_TOKENS`] (at most its maximum position) exceed the available
 /// memory less the margin, naming the largest other processes. Unknown available memory (not
-/// macOS) passes: the budget then follows D048.
+/// macOS) passes: the budget then follows the working set.
 pub fn check_available(
     device: DeviceMemory,
     name: &str,
@@ -861,7 +843,12 @@ pub fn check_available(
     if need <= room {
         return Ok(());
     }
-    let others = mrun_engine::sysmem::processes();
+    // `ps` knows the system's memory, not a GPU's.
+    let others = if device.dedicated() {
+        Vec::new()
+    } else {
+        mrun_engine::sysmem::processes()
+    };
     Err(memory_short(
         name,
         need,
@@ -905,9 +892,14 @@ pub fn memory_short(
             );
             budget_needed(floor_tokens(&info), alias.loaded_weights(), &info) <= room
         });
+    let quit = if device.dedicated() {
+        "Stop other programs that use the GPU ('nvidia-smi' lists them)"
+    } else {
+        "Quit some"
+    };
     let hint = match smaller {
-        Some(alias) => format!("Quit some, or use {}.", alias.name),
-        None => "Quit some and rerun; no smaller model fits either.".to_string(),
+        Some(alias) => format!("{quit}, or use {}.", alias.name),
+        None => format!("{quit} and rerun; no smaller model fits either."),
     };
     CliError::new(
         Code::MemoryShort,
@@ -916,7 +908,7 @@ pub fn memory_short(
             gib(need),
             gib(room),
             gib(device.available.unwrap_or(0)),
-            gib(budget::margin(device.physical))
+            gib(device.margin())
         ),
     )
     .hint(hint)
@@ -927,7 +919,7 @@ pub const TARGET_48GB: DeviceMemory = DeviceMemory {
     physical: 48 * budget::GIB,
     recommended_working_set: 48 * budget::GIB / 100 * 78,
     available: None,
-    estimated: false,
+    source: MemorySource::Metal,
 };
 
 /// `4.6 GB`, `512 MB` (decimal units, as disk tools show them).
@@ -1151,7 +1143,7 @@ mod tests {
     fn the_working_set_estimate_follows_the_wired_limit_or_one_share() {
         let gib = budget::GIB;
         assert_eq!(estimated_working_set(48 * gib, 40_000), 40_000 << 20);
-        // One share at every size: no RAM-size boundary (D048).
+        // One share at every size: no RAM-size boundary.
         for size in [8, 16, 36, 37, 48, 128] {
             assert_eq!(
                 estimated_working_set(size * gib, 0),
@@ -1195,18 +1187,18 @@ mod tests {
             physical: 8 * budget::GIB,
             recommended_working_set: 5 * budget::GIB,
             available: None,
-            estimated: false,
+            source: MemorySource::Metal,
         });
         let error = default_model(&small).unwrap_err();
         assert_eq!(error.code, Code::DoesNotFit, "{error}");
-        // `--budget-gib` at a 16 GB Mac's working set picks what that Mac picks (D060).
+        // `--budget-gib` at a 16 GB Mac's working set picks what that Mac picks.
         let empty = tempfile::tempdir().unwrap();
         let mut target = test_support::ctx(empty.path(), "http://unused");
         target.device = Some(DeviceMemory {
             physical: 51_539_607_552,
             recommended_working_set: 40_200_896_512,
             available: None,
-            estimated: false,
+            source: MemorySource::Metal,
         });
         assert_eq!(default_model(&target).unwrap(), "qwen3.6");
         let simulated = target.with_budget(Some(11_453_250_000));
@@ -1219,7 +1211,7 @@ mod tests {
         );
     }
 
-    /// D062: other processes holding memory refuse the load with E041 and the numbers; they
+    /// Other processes holding memory refuse the load with E041 and the numbers; they
     /// do not change the default pick.
     #[test]
     fn short_available_memory_is_refused_with_the_largest_processes() {
@@ -1228,7 +1220,7 @@ mod tests {
             physical: 48 * budget::GIB,
             recommended_working_set: 40_200_896_512,
             available,
-            estimated: false,
+            source: MemorySource::Metal,
         };
         let alias = aliases::ALIASES
             .iter()
@@ -1319,7 +1311,7 @@ mod tests {
             physical: 16 * budget::GIB,
             recommended_working_set: 16 * budget::GIB,
             available: None,
-            estimated: false,
+            source: MemorySource::Metal,
         };
         assert_eq!(fit(wired, 1, &info).budget, 14 * budget::GIB);
         // An override above the automatic budget is refused, not raised.

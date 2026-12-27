@@ -1,8 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseFrame } from "../src/lib/api";
 import { bytes, cause, fittingGpus, keptWords, needGb, percent, perHour, perPass, phaseLine, reuseSentence, spend, stopWord, stopsIn, tokens, tone, uptime } from "../src/lib/format";
 
-describe("tones (019 FR-005, SC-003)", () => {
+describe("tones", () => {
   it("amber only for what nobody intended", () => {
     const at = (role: string) => ({ index: 3, role });
     const expected = [
@@ -12,13 +12,13 @@ describe("tones (019 FR-005, SC-003)", () => {
       { cause: "diverged", message: at("user") },
       // A running lane carries no role: no evidence, no amber.
       { cause: "diverged", message: null },
-      // A follow-up's re-rendered reply, resumed at its header (021).
+      // A follow-up's re-rendered reply, resumed at its header.
       { cause: "diverged", message: at("assistant"), unreused: 3 },
     ] as const;
     const attention = [
       { cause: "evicted", message: null },
       { cause: "disabled", message: null },
-      // The same, recomputed from the user message's start (020 R9).
+      // The same, recomputed from the user message's start.
       { cause: "diverged", message: at("assistant"), unreused: 7981 },
       { cause: "diverged", message: at("tool") },
       { cause: "diverged", message: at("system") },
@@ -29,7 +29,7 @@ describe("tones (019 FR-005, SC-003)", () => {
     expect(cause({ cause: "diverged", message: at("assistant"), divergence: 1 })).toBe("reply re-rendered at message 4 (assistant)");
   });
 
-  it("groups every count of a thousand or more (SC-004)", () => {
+  it("groups every count of a thousand or more", () => {
     expect(tokens(221819)).toBe("221,819");
     expect(tokens(999)).toBe("999");
   });
@@ -139,5 +139,16 @@ describe("context length (027)", () => {
     expect(contextTarget("qwen3.6", 65536)).toBe("qwen3.6|65536");
     expect(contextTarget("qwen3.6", null)).toBe("qwen3.6");
     expect(targetModel("qwen3.6|65536")).toBe("qwen3.6");
+  });
+});
+
+describe("the machine's name", () => {
+  it("is a computer on Linux, where there is no pool", async () => {
+    vi.resetModules();
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    expect(await import("../src/lib/machine")).toMatchObject({ isMac: false, here: "this computer" });
+    vi.unstubAllGlobals();
+    vi.resetModules();
+    expect(await import("../src/lib/machine")).toMatchObject({ isMac: true, here: "this Mac" });
   });
 });

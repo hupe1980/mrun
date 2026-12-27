@@ -35,14 +35,14 @@ export function percent(part: number, whole: number): string {
   return `${p >= 99.5 && part < whole ? 99 : Math.round(p)} %`;
 }
 
-/** The D053 cause of a miss, as a sentence fragment. */
+/** The cause of a miss, as a sentence fragment. */
 export function cause(miss: Pick<Miss, "cause" | "message" | "divergence">): string {
   const at = miss.message ? `message ${miss.message.index + 1} (${miss.message.role})` : null;
   switch (miss.cause as Cause | null) {
     case "diverged":
       if (!at) return "the conversation changed";
       if (miss.message!.role === "user") return `edited at ${at}`;
-      // Templates re-render earlier replies; the server resumes at their header (021).
+      // Templates re-render earlier replies; the server resumes at their header.
       if (miss.message!.role === "assistant") return `reply re-rendered at ${at}`;
       return `client changed ${at}`;
     case "evicted":
@@ -62,14 +62,14 @@ export function cause(miss: Pick<Miss, "cause" | "message" | "divergence">): str
 
 export type Tone = "expected" | "attention";
 
-/** Unreused tokens the server itself calls a gap (`GAP_CAUSE`, 003). */
+/** Unreused tokens the server itself calls a gap (`GAP_CAUSE`). */
 const GAP_TOKENS = 256;
 
 /**
- * Whether a recompute deserves attention (019 data model): only what nobody intended, a cache
+ * Whether a recompute deserves attention (data model): only what nobody intended, a cache
  * eviction, a disabled cache, or a client re-sending an earlier tool or system message
  * differently. New conversations, appended tokens, a person's own edit, checkpoint resumes and
- * a re-rendered reply that costs at most a gap (021) are expected.
+ * a re-rendered reply that costs at most a gap are expected.
  */
 export function tone(
   miss: (Pick<Miss, "cause" | "message"> & { unreused?: number | null }) | null | undefined,
@@ -132,12 +132,12 @@ export function phaseLine(r: Request): string {
   }
 }
 
-/** Tokens per forward pass with speculative decoding (006): "2.9 tokens per pass". */
+/** Tokens per forward pass with speculative decoding: "2.9 tokens per pass". */
 export function perPass(s: Speculation): string {
   return `${((s.accepted + s.passes) / s.passes).toFixed(1)} tokens per pass`;
 }
 
-/** Who drafted (030): "drafted by DFlash" or "drafted from the prompt". */
+/** Who drafted: "drafted by DFlash" or "drafted from the prompt". */
 export function draftedBy(drafter: string | null | undefined): string {
   return drafter === "dflash" ? "drafted by DFlash" : "drafted from the prompt";
 }
@@ -169,7 +169,7 @@ export function stopWord(stop: string): string {
 }
 
 /**
- * A model to add (020 FR-006): `org/name[@rev]` or a Hugging Face model URL, as `org/name[@rev]`;
+ * A model to add: `org/name[@rev]` or a Hugging Face model URL, as `org/name[@rev]`;
  * `null` for anything else, which never reaches the network.
  */
 export function repoFromInput(input: string): string | null {
@@ -180,7 +180,7 @@ export function repoFromInput(input: string): string | null {
   return new RegExp(`^${part}/${part}(?:@[A-Za-z0-9._-]+)?$`).test(s) ? s : null;
 }
 
-/** A chat as Markdown (020 FR-009): what was said, the files, the thoughts collapsed, and each
+/** A chat as Markdown: what was said, the files, the thoughts collapsed, and each
  * reply's stats line. */
 export function exportMarkdown(chat: Chat, fence: (name: string, text: string) => string): string {
   const out = [`# ${chat.title}`, "", [chat.model, chat.updated.slice(0, 10)].filter(Boolean).join(" · ")];
@@ -204,7 +204,7 @@ export function exportMarkdown(chat: Chat, fence: (name: string, text: string) =
   return `${out.join("\n")}\n`;
 }
 
-/** Where a chat matches a search (020 FR-010): `null`, the title, or ~60 characters of text. */
+/** Where a chat matches a search: `null`, the title, or ~60 characters of text. */
 export function searchHit(chat: Chat, query: string): { excerpt: string | null } | null {
   const q = query.trim().toLowerCase();
   if (!q) return { excerpt: null };
@@ -240,7 +240,7 @@ export function uptime(s: number): string {
   return `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ""}`;
 }
 
-/** GPU memory a model outside the catalog needs: weights + 20 % + 4 GB for context (024). */
+/** GPU memory a model outside the catalog needs: weights + 20 % + 4 GB for context. */
 export function needGb(weightsBytes: number): number {
   return Math.ceil((weightsBytes / 1e9) * 1.2 + 4);
 }
@@ -254,7 +254,7 @@ export interface GpuChoice {
 }
 
 /**
- * The GPUs to offer (024 FR-002): with a price in `cloud`, fitting (`fits`, the catalog's ids,
+ * The GPUs to offer: with a price in `cloud`, fitting (`fits`, the catalog's ids,
  * else at least `need` GB), in stock first, then cheapest.
  */
 export function fittingGpus(gpus: Gpu[], cloud: Cloud, fit: { fits?: string[]; need?: number }): GpuChoice[] {
@@ -272,7 +272,7 @@ export function stopsIn(idleS: number | null | undefined, idleStopS = 1800): num
   return Math.max(0, Math.ceil((idleStopS - idleS) / 60));
 }
 
-/** What to do about a miss (025 inspector): one sentence per cause and role. */
+/** What to do about a miss (inspector): one sentence per cause and role. */
 export function hint(miss: Pick<Miss, "cause" | "message">): string {
   switch (miss.cause) {
     case "evicted":

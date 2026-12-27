@@ -3,8 +3,7 @@
 //! optional per-event transform, and one API error event when the upstream fails.
 //!
 //! The relay owns the upstream stream: when the client goes away the server drops the relay,
-//! which drops the upstream response and closes its connection (the upstream aborts the request,
-//! 013 FR-009).
+//! which drops the upstream response and closes its connection (the upstream aborts the request).
 
 use crate::api::model::ApiKind;
 use crate::api::sse;
@@ -25,9 +24,18 @@ pub struct UpstreamError {
 }
 
 impl UpstreamError {
+    /// The prompt does not fit the model's context.
+    pub fn is_overflow(&self) -> bool {
+        self.message.starts_with(TOO_LONG)
+    }
+
     /// From a non-2xx status and its body (`error.message`, `message` or `detail`, else text).
     pub fn from_body(status: u16, body: &str) -> Self {
         let message = body_message(body);
+        let message = match status {
+            400 | 413 => prompt_too_long(&message).unwrap_or(message),
+            _ => message,
+        };
         Self {
             status: Some(status),
             // A client shows the message alone: never an empty one.
@@ -38,6 +46,36 @@ impl UpstreamError {
             },
         }
     }
+}
+
+const TOO_LONG: &str = "prompt is too long";
+
+/// vLLM says in many ways that a prompt does not fit; clients compact only on the wording and
+/// codes of the hosted APIs. mrun's own message when `message` is one of vLLM's, with the token
+/// counts it names.
+fn prompt_too_long(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    if lower.starts_with(TOO_LONG) {
+        return Some(message.to_string());
+    }
+    let limit = ["maximum context length", "maximum model length"]
+        .iter()
+        .find_map(|marker| lower.find(marker))?;
+    let first_number = |text: &str| -> Option<u32> {
+        text.split(|c: char| !c.is_ascii_digit())
+            .find(|digits| !digits.is_empty())?
+            .parse()
+            .ok()
+    };
+    let maximum = first_number(&lower[limit..]);
+    let input = super::forward::input_tokens_in(&lower)
+        .or_else(|| first_number(&lower[lower.find("(length ")?..]));
+    Some(match (input, maximum) {
+        // The output limit does not fit, the prompt does.
+        (Some(input), Some(maximum)) if input < maximum => return None,
+        (Some(input), Some(maximum)) => format!("{TOO_LONG}: {input} tokens > {maximum} maximum"),
+        _ => format!("{TOO_LONG}: {message}"),
+    })
 }
 
 /// The message of an error body in any of the three APIs' shapes or FastAPI's.
@@ -105,7 +143,7 @@ impl Keepalive {
         }
     }
 
-    /// The keepalive frame (002 formats: Messages `ping`, Chat an empty-`choices` chunk,
+    /// The keepalive frame (formats: Messages `ping`, Chat an empty-`choices` chunk,
     /// Responses `response.in_progress`; an SSE comment where no format applies yet).
     pub fn frame(&self) -> String {
         match self.api {
@@ -146,6 +184,11 @@ impl Keepalive {
     /// One error event in the API's stream format.
     pub fn error_frame(&self, error: &UpstreamError) -> String {
         let (anthropic, openai, code) = match error.status {
+            _ if error.is_overflow() => (
+                "invalid_request_error",
+                "invalid_request_error",
+                "context_length_exceeded",
+            ),
             Some(400 | 404 | 413 | 422) => (
                 "invalid_request_error",
                 "invalid_request_error",
@@ -223,7 +266,7 @@ pub fn map_event_json(event: &str, f: impl FnOnce(&mut Value)) -> String {
 }
 
 /// Position and length of the first event terminator (`\n\n` or `\r\n\r\n`).
-fn boundary(buf: &[u8]) -> Option<(usize, usize)> {
+pub fn boundary(buf: &[u8]) -> Option<(usize, usize)> {
     let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
     let crlf = buf
         .windows(4)
@@ -360,6 +403,32 @@ mod tests {
 
     use super::*;
     use std::time::Instant as StdInstant;
+
+    #[test]
+    fn a_context_overflow_reads_as_the_hosted_apis_do() {
+        let of = |message: &str| {
+            UpstreamError::from_body(400, &json!({"error": {"message": message}}).to_string())
+        };
+        for message in [
+            "The decoder prompt (length 70000) is longer than the maximum model length of 65536. Make sure that `max_model_len` is no smaller than the number of text tokens.",
+            "This model's maximum context length is 65536 tokens. However, your request has 70000 input tokens. Please reduce the length of the input messages.",
+            "prompt is too long: 70000 tokens > 65536 maximum",
+        ] {
+            let error = of(message);
+            assert_eq!(
+                error.message,
+                "prompt is too long: 70000 tokens > 65536 maximum"
+            );
+            for api in [ApiKind::Chat, ApiKind::Responses, ApiKind::Messages] {
+                let frame = Keepalive::new(Some(api), "m", false).error_frame(&error);
+                let code = frame.contains("context_length_exceeded");
+                assert_eq!(code, api != ApiKind::Messages, "{frame}");
+            }
+        }
+        assert!(of("The prompt exceeds the maximum context length.").is_overflow());
+        assert!(!of("bad tool").is_overflow());
+        assert!(!of("This model's maximum context length is 65536 tokens and your request has 40000 input tokens (32000 > 65536 - 40000).").is_overflow());
+    }
 
     fn chunks(items: Vec<(u64, &'static str)>) -> ByteStream {
         Box::pin(futures_util::stream::unfold(

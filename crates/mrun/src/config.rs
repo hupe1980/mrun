@@ -1,4 +1,4 @@
-//! Configuration sources (004 FR-021, 017 FR-003), later sources winning: built-in defaults, the
+//! Configuration sources, later sources winning: built-in defaults, the
 //! config file (shared top-level keys, then the command's table), `MRUN_<FLAG>` environment
 //! variables, flags. Flags and their variables are declared on the clap arguments; the file's
 //! values become those arguments' default values (`apply`), so clap resolves the order itself.
@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use crate::util::edit_distance;
 use clap::{Arg, ArgAction, Command};
 
 /// Every `MRUN_*` variable mrun reads (`--record` has none by design).
-pub const KNOWN: [&str; 37] = [
+pub const KNOWN: [&str; 38] = [
     "MRUN_HOME",
     "MRUN_CONFIG",
     "MRUN_PORT",
@@ -29,9 +30,9 @@ pub const KNOWN: [&str; 37] = [
     "MRUN_REJECT_TOOL_IMAGES",
     "MRUN_DETACH",
     "MRUN_CALIBRATION_DEBUG",
-    // The window (018).
+    // The window.
     "MRUN_UI_PORT",
-    // Remote GPU mode (013): the relay and the in-pod agent and bootstrap.
+    // Remote GPU mode: the relay and the in-pod agent and bootstrap.
     "MRUN_POD_TOKEN",
     "MRUN_RELAY_TOKEN",
     "MRUN_AGENT_PORT",
@@ -39,6 +40,7 @@ pub const KNOWN: [&str; 37] = [
     "MRUN_IDLE_STOP",
     "MRUN_MAX_RUNTIME",
     "MRUN_FAILED_STOP",
+    "MRUN_LOAD_STALL",
     "MRUN_MAX_MODEL_LEN",
     "MRUN_MAX_NUM_SEQS",
     "MRUN_TOOL_PARSER",
@@ -50,14 +52,14 @@ pub const KNOWN: [&str; 37] = [
     "MRUN_AGENT_SHA256",
     "MRUN_AGENT_URL",
     "MRUN_BOOTSTRAP",
-    // The Keychain stand-in for tests (024).
+    // The Keychain stand-in for tests.
     "MRUN_KEYCHAIN_STUB",
-    // Mac pool (026).
+    // Mac pool.
     "MRUN_POOL_PORT",
 ];
 
 /// `MRUN_*` variables of the build (`crates/mrun/build.rs`): not read at runtime, but often still
-/// exported in the shell that built mrun, so they draw no warning (008 local release dry run).
+/// exported in the shell that built mrun, so they draw no warning (local release dry run).
 pub const BUILD_TIME: [&str; 1] = ["MRUN_BUILD_COMMIT"];
 
 /// Warnings for unknown `MRUN_*` names, with the closest known one.
@@ -71,8 +73,8 @@ pub fn unknown_variables(names: impl Iterator<Item = String>) -> Vec<String> {
         .map(|name| {
             let closest = KNOWN
                 .iter()
-                .min_by_key(|known| distance(&name, known))
-                .filter(|known| distance(&name, known) <= 3);
+                .min_by_key(|known| edit_distance(&name, known))
+                .filter(|known| edit_distance(&name, known) <= 3);
             match closest {
                 Some(known) => {
                     format!("warning: unknown variable {name} is ignored; did you mean {known}?")
@@ -83,25 +85,7 @@ pub fn unknown_variables(names: impl Iterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
-/// Levenshtein distance.
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut prev = row[0];
-        row[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let next = (row[j + 1] + 1)
-                .min(row[j] + 1)
-                .min(prev + usize::from(ca != *cb));
-            prev = row[j + 1];
-            row[j + 1] = next;
-        }
-    }
-    row[b.len()]
-}
-
-// ---- The config file (017) ----
+// ---- The config file ----
 
 /// The commands with settings: the table name and the subcommand path it configures.
 pub const TABLES: [(&str, &[&str]); 5] = [
@@ -112,28 +96,21 @@ pub const TABLES: [(&str, &[&str]); 5] = [
     ("bench", &["bench"]),
 ];
 
-/// Flags that are not settings (017 FR-004): confirmations, one-shot actions, output formats, and
+/// Flags that are not settings: confirmations, one-shot actions, output formats, and
 /// remote mode (`serve --relay`: a file must never make `serve` relay to a pod).
 pub const NOT_SETTINGS: [&str; 17] = [
     "yes", "dry-run", "check", "options", "json", "write", "restore", "out", "follow", "record",
     "trace", "info", "quiet", "verbose", "relay", "help", "version",
 ];
 
-/// Settings shared by several commands under one variable: top-level keys (017 FR-002).
+/// Settings shared by several commands under one variable: top-level keys.
 pub const SHARED: [(&str, &str); 3] = [
     ("port", "MRUN_PORT"),
     ("model", "MRUN_MODEL"),
     ("budget-gib", "MRUN_BUDGET_GIB"),
 ];
 
-/// Settings that take effect only with another (clap's `requires`, which clap does not expose).
-pub const NEEDS: [(&str, &str); 3] = [
-    ("cloud.max-price", "retry"),
-    ("cloud.any-cloud", "retry"),
-    ("cloud.agent-url", "agent-sha256"),
-];
-
-/// Names that look like secrets or addresses: never settings (017 FR-010, FR-011).
+/// Names that look like secrets or addresses: never settings.
 const SECRET_LIKE: [&str; 6] = ["api-key", "runpod-api-key", "token", "key", "host", "bind"];
 
 /// The kind of value a setting takes (from its flag's value parser).
@@ -172,12 +149,6 @@ impl Setting {
             Some(table) => format!("{table}.{}", self.name),
             None => self.name.clone(),
         }
-    }
-
-    /// The setting this one needs to take effect, if any.
-    pub fn needs(&self) -> Option<&'static str> {
-        let key = self.key();
-        NEEDS.iter().find(|(k, _)| *k == key).map(|(_, n)| *n)
     }
 }
 
@@ -280,7 +251,7 @@ fn paths(cmd: &Command, prefix: Vec<&'static str>, out: &mut Vec<Vec<&'static st
     }
 }
 
-/// The settable keys of `cli` (017 FR-004): the flags of each table's command that are
+/// The settable keys of `cli`: the flags of each table's command that are
 /// preferences, and the shared top-level keys on every command with their variable.
 pub fn settings(cli: &Command) -> Vec<Setting> {
     let mut out = Vec::new();
@@ -313,7 +284,7 @@ pub fn settings(cli: &Command) -> Vec<Setting> {
     out
 }
 
-/// Where the config file is (017 FR-001).
+/// Where the config file is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Location {
     /// `MRUN_CONFIG` is set and empty: no file.
@@ -379,7 +350,7 @@ pub struct ConfigFile {
     pub warnings: Vec<String>,
 }
 
-/// A config file that cannot be used: unreadable, not TOML, or an invalid value (017 FR-006).
+/// A config file that cannot be used: unreadable, not TOML, or an invalid value.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 #[error("{0}")]
 pub struct ConfigError(pub String);
@@ -394,7 +365,7 @@ fn line_col(text: &str, offset: usize) -> (usize, usize) {
 
 fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     known
-        .map(|k| (distance(name, k), k))
+        .map(|k| (edit_distance(name, k), k))
         .filter(|(d, _)| *d <= 3)
         .min_by_key(|(d, _)| *d)
         .map(|(_, k)| k)
@@ -529,15 +500,11 @@ fn unknown_key(
     let mut text = format!("{shown}:{line}: unknown key {key}");
     if SECRET_LIKE.contains(&name) {
         text.push_str(
-            "; secrets come from the environment (RUNPOD_API_KEY or .env), never from the config file, and mrun binds to 127.0.0.1 only",
+            "; secrets come from the environment (RUNPOD_API_KEY) or the macOS Keychain ('mrun cloud login'), never from the config file, and mrun binds to 127.0.0.1 only",
         );
         return text;
     }
-    if let Some(shared) = settings
-        .iter()
-        .find(|s| s.table.is_none() && s.name == name)
-    {
-        let _ = shared;
+    if settings.iter().any(|s| s.table.is_none() && s.name == name) {
         text.push_str("; this command has no such flag: set it at the top level of the file");
         return text;
     }
@@ -622,7 +589,7 @@ fn check_values(cli: &Command, setting: &Setting, values: &[String]) -> Result<(
     parse_with(arg, values)
 }
 
-/// A boolean preference flag as `--flag[=<BOOL>]`, defaulting to `default` (017 R4).
+/// A boolean preference flag as `--flag[=<BOOL>]`, defaulting to `default`.
 fn negatable(arg: Arg, default: String) -> Arg {
     arg.action(ArgAction::Set)
         .num_args(0..=1)
@@ -642,7 +609,7 @@ fn mut_at(cmd: Command, path: &[&'static str], f: &dyn Fn(Command) -> Command) -
     }
 }
 
-/// `cmd` with every boolean setting negatable and the file's values as defaults (017 R1, R4).
+/// `cmd` with every boolean setting negatable and the file's values as defaults.
 pub fn apply(mut cmd: Command, settings: &[Setting], file: &ConfigFile) -> Command {
     for setting in settings.iter().filter(|s| s.kind == Kind::Boolean) {
         for path in &setting.targets {
@@ -666,40 +633,15 @@ pub fn apply(mut cmd: Command, settings: &[Setting], file: &ConfigFile) -> Comma
             let values = value.values.clone();
             cmd = mut_at(cmd, path, &move |c: Command| {
                 let values = values.clone();
-                // A file value satisfies a required flag (`[cloud] model` makes `--model` optional).
-                c.mut_arg(id.clone(), move |a| {
-                    a.default_values(values).required(false)
-                })
-            });
-        }
-    }
-    // A file value counts as given for `requires` (clap ignores defaults there): `retry` in the
-    // file lets `--max-price` alone on the command line work.
-    for (key, needed) in NEEDS {
-        let Some(dependent) = settings.iter().find(|s| s.key() == key) else {
-            continue;
-        };
-        let satisfied = file.values.iter().any(|v| {
-            let s = &settings[v.setting];
-            s.table == dependent.table && s.name == needed
-        });
-        if !satisfied {
-            continue;
-        }
-        for path in &dependent.targets {
-            let id = dependent.arg.clone();
-            cmd = mut_at(cmd, path, &move |c: Command| {
-                c.mut_arg(id.clone(), |a| {
-                    a.requires(clap::builder::Resettable::<clap::Id>::Reset)
-                })
+                c.mut_arg(id.clone(), move |a| a.default_values(values))
             });
         }
     }
     cmd
 }
 
-/// The file's values by `(command path, arg id)`: line and flag form, for consent marks (FR-010)
-/// and the detached server (R5).
+/// The file's values by `(command path, arg id)`: line and flag form, for consent marks
+/// and the detached server.
 static FROM_FILE: OnceLock<FileValues> = OnceLock::new();
 
 /// `(command path, arg id)` → `(line, values)`.
@@ -728,8 +670,14 @@ pub fn from_file(command: &str, arg: &str) -> Option<usize> {
         .map(|(line, _)| *line)
 }
 
+/// The shared `port` of the file, when it sets one.
+pub fn file_port() -> Option<u16> {
+    let (_, values) = FROM_FILE.get()?.get(&("ps".into(), "port".into()))?;
+    values.first()?.parse().ok()
+}
+
 /// The file's values for `command` as flags (`--port=9000`), for a child process that must use
-/// this process's resolution without reading the file again (017 R5).
+/// this process's resolution without reading the file again.
 pub fn file_args(command: &str, settings: &[Setting]) -> Vec<String> {
     let Some(map) = FROM_FILE.get() else {
         return Vec::new();
@@ -788,7 +736,7 @@ pub struct Effective {
     pub overridden: Vec<(Source, Vec<String>)>,
 }
 
-/// The effective value of every setting (FR-007): a command table's own value only when the file
+/// The effective value of every setting: a command table's own value only when the file
 /// sets it there (shared keys are listed at the top).
 pub fn effective(
     settings: &[Setting],
@@ -876,7 +824,7 @@ mod tests {
         );
     }
 
-    // ---- The config file (017) ----
+    // ---- The config file ----
 
     use crate::cli::app::cli_command;
 
@@ -1079,14 +1027,7 @@ mod tests {
                         .unwrap_or_else(|| value.clone()),
                 };
                 let cmd = apply(cli.clone(), &settings, &file);
-                let mut given = vec![format!("--{}={flag}", setting.name)];
-                if let Some(needed) = setting.needs() {
-                    let other = settings
-                        .iter()
-                        .find(|s| s.table == setting.table && s.name == needed)
-                        .unwrap();
-                    given.push(format!("--{needed}={}", sample(other)));
-                }
+                let given = [format!("--{}={flag}", setting.name)];
                 let m = cmd
                     .try_get_matches_from(argv(&cli, path, &given, &setting.arg))
                     .unwrap_or_else(|e| panic!("{} {path:?}: {e}", setting.key()));
@@ -1132,24 +1073,6 @@ mod tests {
     }
 
     #[test]
-    fn a_needed_setting_from_the_file_satisfies_a_flag() {
-        let (cli, settings) = all();
-        let file = parse(
-            &cli,
-            Path::new("c.toml"),
-            "[cloud]\nretry = \"1h\"\nmodel = \"m\"\n",
-            &settings,
-        )
-        .unwrap();
-        let cmd = apply(cli.clone(), &settings, &file);
-        let m = cmd
-            .try_get_matches_from(["mrun", "cloud", "up", "--max-price=3"])
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(raw(&m, &["cloud", "up"], "retry"), ["1h"]);
-        assert_eq!(raw(&m, &["cloud", "up"], "max_price"), ["3"]);
-    }
-
-    #[test]
     fn values_of_the_wrong_kind_fail_with_file_and_line() {
         let cases = [
             (
@@ -1161,8 +1084,8 @@ mod tests {
                 "c.toml:2: cloud.idle-stop = \"soon\": 'soon' is not a duration",
             ),
             (
-                "[cloud]\nany-cloud = \"yes\"\n",
-                "c.toml:2: cloud.any-cloud = \"yes\": expected true or false",
+                "[cloud]\ncommunity = \"yes\"\n",
+                "c.toml:2: cloud.community = \"yes\": expected true or false",
             ),
             (
                 "[serve]\nqueue = \"many\"\n",
@@ -1213,7 +1136,7 @@ mod tests {
                 .unwrap()
                 .trim_end_matches('?');
             assert!(
-                distance(&typo, suggested) <= distance(&typo, &setting.name),
+                edit_distance(&typo, suggested) <= edit_distance(&typo, &setting.name),
                 "{typo}: {warning}"
             );
         }

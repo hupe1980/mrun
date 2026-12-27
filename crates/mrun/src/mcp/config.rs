@@ -1,4 +1,4 @@
-//! `~/.mrun/mcp.json` (028): the MCP servers mrun's chats may use, in the `mcpServers` format
+//! `~/.mrun/mcp.json`: the MCP servers mrun's chats may use, in the `mcpServers` format
 //! every MCP client reads, plus a `sandbox` block per local server. mrun writes the file only to
 //! import other clients' servers, add its own tools or record an allowed path or host, keeping it
 //! at mode 0600: env values and
@@ -47,10 +47,26 @@ pub enum Transport {
 /// may reach through the cage's proxy, and paths allowed one by one after a denial.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Sandbox {
+    /// The server's own folder under mrun's home: its workspace when the entry names none, and
+    /// where its package manager installs and caches.
+    pub private: PathBuf,
+    /// `None`: the private folder, writable.
     pub workspace: Option<PathBuf>,
     pub write: bool,
     pub hosts: Vec<String>,
     pub allow: Vec<Allowed>,
+}
+
+impl Sandbox {
+    /// The folder the server works in.
+    pub fn root(&self) -> &Path {
+        self.workspace.as_deref().unwrap_or(&self.private)
+    }
+
+    /// Whether it may write there: its own folder always, another when the entry says so.
+    pub fn writes(&self) -> bool {
+        self.write || self.workspace.is_none()
+    }
 }
 
 /// A path the user allowed after the sandbox stopped a server (procage's suggestion).
@@ -66,6 +82,19 @@ pub fn path(home: &Path) -> PathBuf {
     home.join("mcp.json")
 }
 
+/// The private folder of server `name`: names that differ get folders that differ.
+fn private_dir(home: &Path, name: &str) -> PathBuf {
+    let mut dir = String::new();
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            dir.push(b as char);
+        } else {
+            dir.push_str(&format!("%{b:02x}"));
+        }
+    }
+    home.join("mcp").join(dir)
+}
+
 /// The servers of `mcp.json`, in name order; a missing file is no servers. Entries that are
 /// neither a command nor a URL are skipped with their name in the error list.
 pub fn load(home: &Path) -> (Vec<Server>, Vec<String>) {
@@ -78,7 +107,7 @@ pub fn load(home: &Path) -> (Vec<Server>, Vec<String>) {
     let mut servers = Vec::new();
     let mut errors = Vec::new();
     for (name, entry) in servers_of(&file) {
-        match parse(&name, &entry) {
+        match parse(home, &name, &entry) {
             Some(server) => servers.push(server),
             None => errors.push(format!("{name}: neither a command nor a url")),
         }
@@ -113,7 +142,7 @@ pub fn expand(path: &str) -> PathBuf {
     }
 }
 
-fn parse(name: &str, entry: &Value) -> Option<Server> {
+fn parse(home: &Path, name: &str, entry: &Value) -> Option<Server> {
     if let Some(url) = entry["url"].as_str() {
         return Some(Server {
             name: name.into(),
@@ -129,6 +158,7 @@ fn parse(name: &str, entry: &Value) -> Option<Server> {
     let sandbox = match &entry["sandbox"] {
         Value::Bool(false) => None,
         block => Some(Sandbox {
+            private: private_dir(home, name),
             workspace: block["workspace"]
                 .as_str()
                 .map(expand)
@@ -192,7 +222,7 @@ impl Server {
         };
         view["name"] = self.name.clone().into();
         view["sandbox"] = self.sandbox.as_ref().map_or(Value::Bool(false), |s| {
-            json!({"workspace": s.workspace, "write": s.write, "hosts": s.hosts, "allow": s.allow})
+            json!({"workspace": s.root(), "write": s.writes(), "hosts": s.hosts, "allow": s.allow})
         });
         view
     }
@@ -231,13 +261,16 @@ fn write_file(home: &Path, file: &Map<String, Value>) -> Result<(), String> {
     std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let target = path(home);
     let temp = target.with_extension("json.tmp");
-    std::fs::write(&temp, text + "\n").map_err(|e| e.to_string())?;
+    // Private from its first byte; what an interrupted write left behind goes first.
+    let _ = std::fs::remove_file(&temp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| e.to_string())?;
-    }
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&temp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, (text + "\n").as_bytes()))
+        .map_err(|e| e.to_string())?;
     std::fs::rename(&temp, &target).map_err(|e| e.to_string())
 }
 
@@ -337,8 +370,8 @@ pub fn servers_in(file: &Path) -> Result<Vec<(String, Value)>, String> {
     Ok(servers_of(&value))
 }
 
-/// mrun's own tools (028): `workspace` in `root` (read, write, edit, glob, grep, bash; caged,
-/// writing allowed there), `fetch` (uncaged, every call names its host) and `browser` (pageon,
+/// mrun's own tools: `workspace` in `root` (read, write, edit, glob, grep, bash; caged,
+/// writing allowed there), `fetch` (uncaged; public addresses only, every call names its host) and `browser` (pageon,
 /// which sandboxes its pages). [`search`] and [`browser`] take options.
 pub fn builtin(kind: &str, root: Option<&Path>) -> Option<(String, Value)> {
     match (kind, root) {
@@ -450,7 +483,7 @@ pub fn browser(
     Ok(("browser".into(), entry))
 }
 
-/// mrun's `search` server (029) for a provider: `exa` (no key unless `EXA_API_KEY`), `brave`
+/// mrun's `search` server for a provider: `exa` (no key unless `EXA_API_KEY`), `brave`
 /// (`BRAVE_API_KEY`) or `searxng` (`url`). The key goes into the entry's `env`, never its args.
 pub fn search(
     provider: &str,
@@ -570,7 +603,8 @@ mod tests {
         assert_eq!(errors, ["bad: neither a command nor a url"]);
         let fs = servers.iter().find(|s| s.name == "fs").unwrap();
         let cage = fs.sandbox.as_ref().unwrap();
-        assert!(!cage.write);
+        assert_eq!(cage.root(), home.path().join("mcp/fs"));
+        assert!(cage.writes(), "its own folder");
         assert!(cage.hosts.contains(&"registry.npmjs.org".to_string()));
         assert!(
             servers
@@ -587,6 +621,25 @@ mod tests {
             assert!(!view.contains("s3cret"), "{view}");
         }
         assert_eq!(fs.public()["env"], json!(["TOKEN"]));
+    }
+
+    #[test]
+    fn a_named_workspace_is_read_only_and_every_server_has_its_own_folder() {
+        let home = Path::new("/h");
+        let server = |name: &str, entry: Value| parse(home, name, &entry).unwrap().sandbox.unwrap();
+        for entry in [
+            json!({"command": "x", "cwd": "/w"}),
+            json!({"command": "x", "sandbox": {"workspace": "/w"}}),
+        ] {
+            let named = server("a", entry);
+            assert_eq!((named.root(), named.writes()), (Path::new("/w"), false));
+        }
+        let dirs: std::collections::HashSet<PathBuf> = ["a", "..", "a/b", "a%2fb", "a b", "é"]
+            .into_iter()
+            .map(|name| server(name, json!({"command": "x"})).private)
+            .collect();
+        assert_eq!(dirs.len(), 6);
+        assert!(dirs.iter().all(|d| d.parent() == Some(Path::new("/h/mcp"))));
     }
 
     #[test]

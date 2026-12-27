@@ -1,7 +1,7 @@
 <script lang="ts">
   // mrun's signature view: a prompt as one thin bar, the part reused from earlier work solid,
-  // the part computed now light, and at the split, why (D053) in words. Exactly the server's
-  // numbers (FR-006).
+  // the part computed now light, and at the split, why in words. Exactly the server's
+  // numbers.
   import { cause, percent, reuseSentence, tokens, tone } from "../lib/format";
   import type { Miss } from "../lib/types";
 
@@ -15,7 +15,7 @@
   const share = $derived(total > 0 ? Math.min(1, cached / total) : 0);
   const computed = $derived(Math.max(0, total - cached));
   const why = $derived(miss?.cause && computed > 0 ? cause(miss) : null);
-  // Amber only for a recompute nobody intended (019 FR-005); expected ones stay grey.
+  // Amber only for a recompute nobody intended; expected ones stay grey.
   const attention = $derived(computed > 0 && tone(miss) === "attention");
 </script>
 

@@ -1,7 +1,7 @@
-//! Systems under test and their profiles (005 FR-007, FR-008, FR-014, FR-015): where each one
+//! Systems under test and their profiles: where each one
 //! listens, its health check, how its caches are reset before every repetition (an HTTP call or
 //! a manual restart pause), its recommended flags and model facts. Every request goes to the
-//! system's own URL: profile steps are paths, never hosts (FR-011).
+//! system's own URL: profile steps are paths, never hosts.
 
 use crate::api::model::ApiKind;
 use crate::bench::driver::IgnoreEos;
@@ -35,7 +35,7 @@ pub const BUNDLED: [(&str, &str); 7] = [
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub name: String,
-    /// The release the flags and endpoints were checked against (D038), `unpinned` otherwise.
+    /// The release the flags and endpoints were checked against, `unpinned` otherwise.
     #[serde(default = "unpinned")]
     pub release: String,
     /// False when the profile could not be checked: its cells stay out of headline claims.
@@ -59,15 +59,15 @@ pub struct Profile {
     pub ignore_eos: IgnoreEos,
     #[serde(default)]
     pub flags: Vec<String>,
-    /// Speculation method of the best exact configuration (FR-011, FR-015): `none`, `mtp`,
+    /// Speculation method of the best exact configuration: `none`, `mtp`,
     /// `dflash`, `pld`, `suffix`, `draft`, or as the system names it.
     #[serde(default = "no_speculation")]
     pub speculation: String,
-    /// Parallel sequences the start line configures (FR-014); mrun reads its own from
+    /// Parallel sequences the start line configures; mrun reads its own from
     /// `/mrun/status`.
     #[serde(default = "one_lane")]
     pub lanes: u32,
-    /// Overrides the KV-format rule when a format name does not tell (FR-015).
+    /// Overrides the KV-format rule when a format name does not tell.
     #[serde(default)]
     pub lossy_kv: Option<bool>,
     /// How to start it, shown at the switch pause.
@@ -105,13 +105,13 @@ pub struct ModelSpec {
     pub format: String,
     pub bits_per_weight: Option<f64>,
     pub kv_format: String,
-    /// Memory the model needs once loaded, in GiB, for the pre-start check (D062); without it
+    /// Memory the model needs once loaded, in GiB, for the pre-start check; without it
     /// bench scales mrun's model by `bits_per_weight`.
     #[serde(default)]
     pub memory_gib: Option<f64>,
 }
 
-/// A labeled second configuration of the same system (Splash `splash-bf16`).
+/// A labeled second configuration of the same system (Splash `splash-int8`).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Variant {
@@ -339,7 +339,7 @@ impl System {
         }
     }
 
-    /// mrun's lanes and numerics class from its `/mrun/status` (FR-011, FR-021): lanes from
+    /// mrun's lanes and numerics class from its `/mrun/status`: lanes from
     /// `lanes.configured` (absent: 1), numerics from `numerics {nax, gpu_family}` (absent:
     /// `nax: unknown`).
     pub async fn status_facts(&self, client: &reqwest::Client) -> (u32, Numerics, String) {
@@ -352,7 +352,7 @@ impl System {
         }
     }
 
-    /// The backend of an mrun relay (`/mrun/status` with a `pod`, 013), `None` for the local
+    /// The backend of an mrun relay (`/mrun/status` with a `pod`), `None` for the local
     /// engine.
     pub async fn remote_backend(&self, client: &reqwest::Client) -> Option<String> {
         let status = self.get(client, "/mrun/status").await.ok()?;
@@ -415,7 +415,7 @@ impl System {
         self.profile.manual_reset.is_some()
     }
 
-    /// Clears the system's caches before repetition `rep` (FR-014).
+    /// Clears the system's caches before repetition `rep`.
     pub async fn reset(&self, client: &reqwest::Client, rep: u32, interactive: bool) -> Reset {
         let record = |step: String, ok| Reset {
             system: self.name.clone(),
@@ -462,7 +462,7 @@ pub fn remote_backend(status: &Value) -> Option<String> {
     Some(status["backend"].as_str().unwrap_or("remote").to_string())
 }
 
-/// mrun's speculation method from a `/mrun/status` body (006, 030): `dflash` with its drafter,
+/// mrun's speculation method from a `/mrun/status` body: `dflash` with its drafter,
 /// `pld` (prompt lookup) otherwise when on, `none` when off or not reported.
 pub fn speculation(status: &Value) -> String {
     let speculation = &status["speculation"];
@@ -511,7 +511,7 @@ pub fn interactive() -> bool {
     std::io::stdin().is_terminal()
 }
 
-/// KV formats that are not exact (FR-007 "lossy KV").
+/// KV formats that are not exact.
 pub fn lossy_kv(kv_format: &str) -> bool {
     !matches!(
         kv_format.to_ascii_lowercase().as_str(),
@@ -552,9 +552,9 @@ mod tests {
         let omlx = Profile::bundled("omlx").unwrap();
         assert_eq!(omlx.apis, ["chat", "messages", "responses"]);
         let splash = System::parse("splash=http://127.0.0.1:8000").unwrap();
-        assert!(splash.describe(String::new(), 0).lossy_kv);
-        let bf16 = System::parse("splash-bf16=http://127.0.0.1:8000").unwrap();
-        assert!(!bf16.describe(String::new(), 0).lossy_kv);
+        assert!(!splash.describe(String::new(), 0).lossy_kv);
+        let int8 = System::parse("splash-int8=http://127.0.0.1:8000").unwrap();
+        assert!(int8.describe(String::new(), 0).lossy_kv);
         let llama = System::parse("llama.cpp=http://127.0.0.1:9931").unwrap();
         let described = llama.describe(String::new(), 0);
         assert_eq!(
@@ -624,9 +624,9 @@ mod tests {
         assert_eq!(s.profile.name, "llama.cpp");
         assert_eq!(s.ignore_eos(), IgnoreEos::Body);
         assert_eq!(s.describe("b1".into(), 32_768).flags[0], "-c 32768");
-        let bf16 = System::parse("splash-bf16=http://127.0.0.1:8000").unwrap();
-        assert_eq!(bf16.profile.model.kv_format, "bf16");
-        assert!(lossy_kv(
+        let int8 = System::parse("splash-int8=http://127.0.0.1:8000").unwrap();
+        assert_eq!(int8.profile.model.kv_format, "int8");
+        assert!(!lossy_kv(
             &Profile::bundled("splash").unwrap().model.kv_format
         ));
         let custom = System::parse("x=http://127.0.0.1:1,apis=chat+responses").unwrap();
@@ -635,14 +635,12 @@ mod tests {
         assert!(System::parse("x=http://a,colour=red").is_err());
         let all = System::all_bundled();
         assert_eq!(all[0].name, "mrun");
-        assert!(all.iter().any(|s| s.name == "splash-bf16"));
+        assert!(all.iter().any(|s| s.name == "splash-int8"));
         assert_eq!(all.len(), 8);
-        // The 0.1 competitors are pinned and verified (T022); Rapid-MLX and Splash are Later and
-        // stay unverified; mlx-lm runs synthetic cells only; Rapid-MLX runs agent cells over
-        // Messages.
+        // Every profile but Rapid-MLX is checked against a pinned release; mlx-lm runs
+        // synthetic cells only; Rapid-MLX runs agent cells over Messages.
         for s in &all {
-            let pinned =
-                ["mrun", "llama.cpp", "ollama", "omlx", "mlx-lm"].contains(&s.name.as_str());
+            let pinned = s.name != "rapid-mlx";
             assert_eq!(s.describe(String::new(), 0).verified, pinned, "{}", s.name);
         }
         let mlx_lm = all.iter().find(|s| s.name == "mlx-lm").unwrap();

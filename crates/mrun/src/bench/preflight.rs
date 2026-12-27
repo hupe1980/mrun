@@ -1,4 +1,4 @@
-//! D062: one server at a time, and only into memory that is there. Before a system is started
+//! One server at a time, and only into memory that is there. Before a system is started
 //! (the switch pause) no known inference server may still run and the available memory must
 //! hold its model plus the margin; once it runs, it must be the only one. Pure checks over what
 //! `ps` and `vm_stat` report; only server kinds and process names are printed, never arguments.

@@ -1,5 +1,5 @@
 <script lang="ts">
-  // One request of a session (025 US2): its numbers, why any part was computed, the text at the
+  // One request of a session: its numbers, why any part was computed, the text at the
   // divergence (cached, then sent) with only the change marked, and what to do about it.
   import { host } from "../lib/api";
   import { copyText } from "../lib/clipboard";

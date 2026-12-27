@@ -1,9 +1,10 @@
-//! `mrun run`: chat with a local model in the terminal (001 US1). Each turn is rendered by the
+//! `mrun run`: chat with a local model in the terminal. Each turn is rendered by the
 //! same renderer as the APIs and generated through the engine handle with `Session` reuse, so a
 //! follow-up only processes the new tokens.
 
+use crate::api::decode::{Content, DecodeOptions, ImageSource};
 use crate::api::model::{
-    ApiKind, AssistantPart, ChatRequest, GenEvent, Message, ReasoningCtl, ToolDef, ToolResult,
+    ApiKind, AssistantPart, ChatRequest, GenEvent, Message, ReasoningCtl, ToolDef,
 };
 use crate::chat::limits::MAX_PROMPT_BYTES;
 use crate::chat::render::{RenderContext, render};
@@ -12,9 +13,11 @@ use crate::chat::stop::StopMatcher;
 use crate::chat::syntax::registry::ChatSyntax;
 use crate::chat::syntax::{NO_TOKEN, ParseEnd, ParseOut, ParserConfig, Specials};
 use crate::cli::model::{self, OpenModel};
+use crate::cli::printable;
 use crate::cli::serve::Speculation;
-use crate::errors::{CliError, Exit};
+use crate::errors::{CliError, Code};
 use crate::hub::human_bytes;
+use crate::mcp::client::Outcome;
 use crate::runtime::generate::{Event, FinishReason, Finished, GenerateRequest};
 use crate::runtime::handle::{EngineHandle, Ticket};
 use mrun_engine::{MemoryBudget, ModelInfo, Sampling};
@@ -65,7 +68,7 @@ pub struct RunArgs {
     #[arg(long, env = "MRUN_CONTEXT", value_parser = crate::cli::model::parse_tokens,
         conflicts_with = "budget_gib")]
     pub context: Option<u32>,
-    /// Speculative decoding (006): `auto` drafts from the prompt and keeps only what plain
+    /// Speculative decoding: `auto` drafts from the prompt and keeps only what plain
     /// decoding would produce, while that is faster; `off` decodes one token per pass.
     #[arg(long, env = "MRUN_SPECULATION", value_enum, default_value_t = Speculation::Auto)]
     pub speculation: Speculation,
@@ -73,7 +76,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub info: bool,
     /// Tool servers of ~/.mrun/mcp.json the model may call (`workspace,fetch`); each call asks
-    /// first (028).
+    /// first.
     #[arg(long, value_delimiter = ',')]
     pub mcp: Vec<String>,
 }
@@ -122,11 +125,16 @@ fn check_args(args: &RunArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn usage(message: String) -> u8 {
+    CliError::new(Code::InvalidArguments, message)
+        .hint("see 'mrun run --help'")
+        .report()
+}
+
 /// Runs `mrun run`; returns the exit code.
 pub fn run(args: RunArgs) -> u8 {
     if let Err(error) = check_args(&args) {
-        eprintln!("error: {error}");
-        return Exit::Usage as u8;
+        return usage(error);
     }
     let name = match args
         .model
@@ -138,11 +146,15 @@ pub fn run(args: RunArgs) -> u8 {
     };
     let path = Path::new(&name);
     if path.exists() && !path.join("config.json").exists() {
-        eprintln!(
-            "error: {} is not a model directory (no config.json)\n  hint: point at a directory with config.json, tokenizer.json and *.safetensors",
-            path.display()
-        );
-        return Exit::Model as u8;
+        return CliError::new(
+            Code::ModelNotFound,
+            format!(
+                "{} is not a model directory (no config.json)",
+                path.display()
+            ),
+        )
+        .hint("point at a directory with config.json, tokenizer.json and *.safetensors")
+        .report();
     }
     let model = match model::open(&name) {
         Ok(model) => model,
@@ -150,8 +162,7 @@ pub fn run(args: RunArgs) -> u8 {
     };
     let sampling = args.sampling(model.defaults);
     if let Err(error) = sampling.validate() {
-        eprintln!("error: {error}");
-        return Exit::Usage as u8;
+        return usage(error);
     }
     if let Err(error) = model::preflight(&model, args.context) {
         return error.report();
@@ -171,10 +182,7 @@ pub fn run(args: RunArgs) -> u8 {
                 chat.request.tools = defs;
                 chat.tools = Some(tools);
             }
-            Err(error) => {
-                eprintln!("error: {error}");
-                return Exit::Usage as u8;
-            }
+            Err(error) => return usage(error),
         }
     }
     chat.interrupt = Interrupt::install();
@@ -229,7 +237,7 @@ fn print_info(model: &OpenModel, handle: &EngineHandle) {
     );
 }
 
-/// `iogpu.wired_limit_mb` when it has been raised (non-zero), read once (FR-016).
+/// `iogpu.wired_limit_mb` when it has been raised (non-zero), read once.
 fn raised_wired_limit() -> Option<u64> {
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -317,7 +325,7 @@ fn info_text(
     out
 }
 
-/// Ctrl-C during `run` (US2): the first press cancels the running request (the prompt's
+/// Ctrl-C during `run`: the first press cancels the running request (the prompt's
 /// completed chunks stay cached); a second within a second, or one while no request runs,
 /// exits (130).
 #[derive(Clone, Debug, Default)]
@@ -399,16 +407,44 @@ impl Interrupt {
     }
 }
 
-/// The most tool rounds one turn may take (028 FR-005).
+/// The most tool rounds one turn may take.
 const ROUNDS: usize = 20;
 
-/// The terminal chat's tool servers (028): started now, stopped with the chat.
+/// The most bytes of images tools may add to one chat; later ones become a note.
+const MAX_TOOL_IMAGE_BYTES: usize = 12 << 20;
+
+/// Adds a call's result to `request`; its images when the model reads them (`vision`: pixels per
+/// token side), else a placeholder each, as the APIs do.
+fn push_result(request: &mut ChatRequest, id: String, outcome: Outcome, vision: Option<u32>) {
+    let options = DecodeOptions {
+        vision,
+        ..Default::default()
+    };
+    let mut held: usize = request.images.iter().map(|i| i.image.bytes.len()).sum();
+    let mut content = Content::of(outcome.text);
+    for image in &outcome.images {
+        held += image.data.len() / 4 * 3;
+        let placed = if held > MAX_TOOL_IMAGE_BYTES {
+            Err("this chat holds 12 MB of images".to_string())
+        } else {
+            content
+                .tool_image(options, ImageSource::Base64(&image.data), "content")
+                .map_err(|e| e.message)
+        };
+        if let Err(why) = placed {
+            content.line(&format!("[image not sent: {why}]"));
+        }
+    }
+    content.push_result(request, id, outcome.is_error);
+}
+
+/// The terminal chat's tool servers: started now, stopped with the chat.
 struct Tools {
     runtime: tokio::runtime::Runtime,
     registry: crate::mcp::Registry,
     /// Qualified name → (server, tool).
     names: std::collections::HashMap<String, (String, String)>,
-    /// Tools the user answered "always" for.
+    /// Tools the user answered "always" for; one that takes a `url`, for that host only.
     always: std::collections::HashSet<String>,
     next: u32,
     /// Where answers come from: stdin (tests script them).
@@ -459,9 +495,7 @@ impl Tools {
                     name: q.into(),
                     description: t["description"].as_str().unwrap_or("").into(),
                     schema: t["input_schema"].clone(),
-                    strict: false,
-                    deferred: false,
-                    namespace: None,
+                    ..Default::default()
                 });
             }
             let host = s["host"]
@@ -484,10 +518,10 @@ impl Tools {
         ))
     }
 
-    /// Asks, runs and returns one call's result (as the model gets it).
-    fn run(&mut self, name: &str, raw_args: &str) -> (String, bool) {
+    /// Asks, runs and returns one call's result.
+    fn run(&mut self, name: &str, raw_args: &str) -> Outcome {
         let Some((server, tool)) = self.names.get(name).cloned() else {
-            return (format!("No tool {name} is on in this chat."), true);
+            return Outcome::error(format!("No tool {name} is on in this chat."));
         };
         let args: serde_json::Value = match serde_json::from_str(if raw_args.trim().is_empty() {
             "{}"
@@ -495,23 +529,44 @@ impl Tools {
             raw_args
         }) {
             Ok(v) => v,
-            Err(_) => return ("The arguments were not valid JSON.".into(), true),
+            Err(_) => return Outcome::error("The arguments were not valid JSON."),
         };
+        let shown = printable(&args.to_string()).into_owned();
+        let whole = shown.chars().count() <= ARGS_SHOWN;
         eprintln!(
-            "\n  ⚙ {server} › {tool}  {}",
-            one_line(&args.to_string(), 200)
+            "\n  ⚙ {} › {}  {}",
+            printable(&server),
+            printable(&tool),
+            one_line(&shown, ARGS_SHOWN)
         );
-        if !self.always.contains(name) {
-            eprint!("  Run it? [y]es / [a]lways / [n]o: ");
-            let _ = std::io::stderr().flush();
-            match (self.answer)().as_deref().map(str::trim) {
+        let host = args["url"]
+            .as_str()
+            .map(|url| printable(&crate::mcp::config::host_of(url)).into_owned());
+        let always = format!("{name} {}", host.as_deref().unwrap_or_default());
+        if !self.always.contains(&always) {
+            let always_for = host
+                .as_ref()
+                .map(|host| format!(" for {host}"))
+                .unwrap_or_default();
+            let view = if whole { "" } else { " / [v]iew all of it" };
+            let mut answer;
+            loop {
+                eprint!("  Run it? [y]es / [a]lways{always_for}{view} / [n]o: ");
+                let _ = std::io::stderr().flush();
+                answer = (self.answer)();
+                if whole || !matches!(answer.as_deref().map(str::trim), Some("v" | "V" | "view")) {
+                    break;
+                }
+                eprintln!("{shown}");
+            }
+            match answer.as_deref().map(str::trim) {
                 Some("y" | "Y" | "yes") => {}
                 Some("a" | "A" | "always") => {
-                    self.always.insert(name.to_string());
+                    self.always.insert(always);
                 }
                 _ => {
                     eprintln!("  ✗ denied");
-                    return ("The user declined this call.".into(), true);
+                    return Outcome::error("The user declined this call.");
                 }
             }
         }
@@ -520,9 +575,17 @@ impl Tools {
             .block_on(self.registry.call(&server, &tool, args));
         let lines = outcome.text.lines().count();
         if outcome.is_error {
-            eprintln!("  ✗ {}", one_line(&outcome.text, 160));
+            eprintln!("  ✗ {}", one_line(&printable(&outcome.text), 160));
         } else {
-            eprintln!("  ✓ {lines} {}", if lines == 1 { "line" } else { "lines" });
+            let images = match outcome.images.len() {
+                0 => String::new(),
+                1 => ", 1 image".into(),
+                n => format!(", {n} images"),
+            };
+            eprintln!(
+                "  ✓ {lines} {}{images}",
+                if lines == 1 { "line" } else { "lines" }
+            );
         }
         // A denial matters when it can be allowed or the call failed (a probe is noise).
         for d in outcome
@@ -533,14 +596,30 @@ impl Tools {
             match &d.fix {
                 Some(fix) => eprintln!(
                     "  sandbox: {} · to allow it: {}",
-                    d.text,
-                    fix.command(&server)
+                    printable(&d.text),
+                    printable(&fix.command(&server))
                 ),
-                None => eprintln!("  sandbox: {}", d.text),
+                None => eprintln!("  sandbox: {}", printable(&d.text)),
             }
         }
-        (outcome.text, outcome.is_error)
+        outcome
     }
+}
+
+/// Characters of a call's arguments shown before the question; `v` shows them all.
+const ARGS_SHOWN: usize = 200;
+
+/// Writes a piece of the reply: as it is into a file or pipe, [`printable`] on a terminal, where
+/// an escape sequence could redraw the question a tool call waits on.
+fn write_reply(text: &str) {
+    let mut out = std::io::stdout();
+    let shown = if out.is_terminal() {
+        printable(text)
+    } else {
+        text.into()
+    };
+    let _ = out.write_all(shown.as_bytes());
+    let _ = out.flush();
 }
 
 fn one_line(text: &str, max: usize) -> String {
@@ -614,7 +693,7 @@ impl<'a> Chat<'a> {
                 "" => continue,
                 "/exit" | "/quit" | "/bye" => return 0,
                 "/clear" => {
-                    self.request.messages.clear();
+                    self.drop_from(0);
                     if let Err(error) = self.handle.reset() {
                         eprintln!("error: {error}");
                         return 1;
@@ -635,11 +714,18 @@ impl<'a> Chat<'a> {
         }
     }
 
+    /// Forgets the messages from `start` on, with their images.
+    fn drop_from(&mut self, start: usize) {
+        self.request.messages.truncate(start);
+        self.request.images.retain(|i| i.message < start);
+    }
+
     /// One user turn: the reply, and while it calls tools, each call (asked first) and the
-    /// reply that follows (028, at most 20 rounds).
+    /// reply that follows (at most 20 rounds).
     fn turn(&mut self, text: &str) -> u8 {
         let start = self.request.messages.len();
         self.request.messages.push(Message::user_text(text));
+        let vision = self.handle.info().vision.map(|v| v.token_px());
         for _ in 0..ROUNDS {
             let calls = match self.reply(start) {
                 Ok(calls) => calls,
@@ -652,13 +738,8 @@ impl<'a> Chat<'a> {
                 return 0;
             };
             for (id, name, raw_args) in calls {
-                let (content, is_error) = tools.run(&name, &raw_args);
-                self.request.messages.push(Message::Tool(ToolResult {
-                    call_id: id,
-                    content,
-                    is_error,
-                    images_omitted: 0,
-                }));
+                let outcome = tools.run(&name, &raw_args);
+                push_result(&mut self.request, id, outcome, vision);
             }
         }
         eprintln!("(stopped after {ROUNDS} tool rounds; send a message to continue)");
@@ -677,12 +758,12 @@ impl<'a> Chat<'a> {
         let mut rendered = match render(&self.request, &ctx) {
             Ok(rendered) => rendered,
             Err(error) => {
-                self.request.messages.truncate(start);
+                self.drop_from(start);
                 eprintln!("error: {}", error.message);
                 return Err(1);
             }
         };
-        // D051: the current turn's replies come back as the ids the model generated.
+        // The current turn's replies come back as the ids the model generated.
         {
             let mut ledger = self
                 .handle
@@ -706,7 +787,7 @@ impl<'a> Chat<'a> {
         let generation = match self.handle.generate(request) {
             Ok(generation) => generation,
             Err(error) => {
-                self.request.messages.truncate(start);
+                self.drop_from(start);
                 eprintln!("error: {error}");
                 return Err(1);
             }
@@ -714,7 +795,6 @@ impl<'a> Chat<'a> {
         self.interrupt.running(Some(generation.ticket.clone()));
         let mut reply = String::new();
         let mut generated = Vec::new();
-        let mut out = std::io::stdout();
         // With tools, the server's own parser splits text from calls (as for agents).
         let mut parser = self.tools.as_ref().map(|_| {
             ChatSyntax::get(self.model.syntax()).new_parser(&ParserConfig {
@@ -731,9 +811,7 @@ impl<'a> Chat<'a> {
                 for event in parsed.events.drain(..) {
                     match event {
                         GenEvent::TextDelta(text) | GenEvent::ReasoningDelta(text) => {
-                            let mut out = std::io::stdout();
-                            let _ = out.write_all(text.as_bytes());
-                            let _ = out.flush();
+                            write_reply(&text);
                             reply.push_str(&text);
                         }
                         GenEvent::ToolStart { name, .. } => calls.push((name, String::new())),
@@ -762,8 +840,7 @@ impl<'a> Chat<'a> {
                 }
                 None => {
                     reply.push_str(&text);
-                    let _ = out.write_all(text.as_bytes());
-                    let _ = out.flush();
+                    write_reply(&text);
                 }
             }
         }
@@ -788,7 +865,7 @@ impl<'a> Chat<'a> {
         eprintln!("{}", stats_line(&finished));
         match finished.reason {
             FinishReason::Rejected(_) | FinishReason::Error(_) => {
-                self.request.messages.truncate(start);
+                self.drop_from(start);
                 Err(1)
             }
             reason => {
@@ -882,7 +959,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static ANSWER: AtomicUsize = AtomicUsize::new(0);
         fn scripted() -> Option<String> {
-            let answers = ["n", "y", "a"];
+            let answers = ["n", "y", "a", "a", "n", "v", "v", "n"];
             answers
                 .get(ANSWER.fetch_add(1, Ordering::SeqCst))
                 .map(|a| (*a).to_string())
@@ -907,25 +984,80 @@ mod tests {
                 .lines()
                 .count()
         };
-        assert_eq!(
-            tools.run("ws__read", "{}"),
-            ("The user declined this call.".into(), true)
-        );
+        let mut read = || {
+            let outcome = tools.run("ws__read", "{}");
+            (outcome.text, outcome.is_error)
+        };
+        assert_eq!(read(), ("The user declined this call.".into(), true));
         assert_eq!(calls(), 0, "no call before yes");
-        assert_eq!(tools.run("ws__read", "{}"), ("hi".into(), false));
-        assert_eq!(tools.run("ws__read", "{}"), ("hi".into(), false));
-        assert_eq!(
-            tools.run("ws__read", "{}"),
-            ("hi".into(), false),
-            "always: no question"
-        );
+        assert_eq!(read(), ("hi".into(), false));
+        assert_eq!(read(), ("hi".into(), false));
+        assert_eq!(read(), ("hi".into(), false), "always: no question");
         assert_eq!(ANSWER.load(Ordering::SeqCst), 3);
         assert_eq!(calls(), 3);
-        assert!(tools.run("other__x", "{}").1);
+        // For a call that takes a URL, "always" covers that host only.
+        let mut open = |url: &str| {
+            tools
+                .run("ws__read", &format!(r#"{{"url":"{url}"}}"#))
+                .is_error
+        };
+        assert!(!open("https://a.example/1") && !open("https://a.example/2"));
+        assert_eq!(ANSWER.load(Ordering::SeqCst), 4);
+        assert!(open("https://b.example/1"), "another host asks again");
+        assert_eq!((ANSWER.load(Ordering::SeqCst), calls()), (5, 5));
+        // A call longer than the line can be read whole before the answer; that runs nothing.
+        let long = format!(
+            r#"{{"url":"https://c.example/{}"}}"#,
+            "x".repeat(ARGS_SHOWN)
+        );
+        assert!(tools.run("ws__read", &long).is_error);
+        assert_eq!((ANSWER.load(Ordering::SeqCst), calls()), (8, 5));
+        assert!(tools.run("other__x", "{}").is_error);
         let missing = Tools::start_in(home.path().into(), &["nope".into()])
             .err()
             .unwrap_or_default();
         assert!(missing.contains("no server nope"), "{missing}");
+    }
+
+    #[test]
+    fn text_from_elsewhere_cannot_steer_the_terminal() {
+        let hostile = "a\u{1b}[2J\r\u{9b}1mb\u{202e}c";
+        assert_eq!(
+            printable(hostile),
+            "a\u{fffd}[2J\u{fffd}\u{fffd}1mb\u{fffd}c"
+        );
+        let plain = "fn main() {\n\tprintln!(\"ä 日本 🦀\");\n}";
+        assert!(matches!(printable(plain), std::borrow::Cow::Borrowed(text) if text == plain));
+    }
+
+    #[test]
+    fn a_results_images_reach_a_model_that_reads_them() {
+        use crate::mcp::client::Picture;
+        use base64::Engine;
+        let outcome = |bytes: &[u8]| Outcome {
+            text: "the page".into(),
+            images: vec![Picture {
+                media: "image/png",
+                data: base64::engine::general_purpose::STANDARD.encode(bytes),
+            }],
+            ..Default::default()
+        };
+        let png = crate::chat::image::tests::png(64, 64, [1, 2, 3, 255]);
+        let mut request = ChatRequest::new(ApiKind::Chat);
+        request.messages.push(Message::user_text("look"));
+        push_result(&mut request, "a".into(), outcome(&png), Some(32));
+        assert_eq!((request.images[0].message, request.images[0].at), (1, 8));
+        // Without vision, and past the chat's limit, the model reads why there is none.
+        push_result(&mut request, "b".into(), outcome(&png), None);
+        let much = vec![0; MAX_TOOL_IMAGE_BYTES + 3];
+        push_result(&mut request, "c".into(), outcome(&much), Some(32));
+        assert_eq!(request.images.len(), 1);
+        let text = |i: usize| match &request.messages[i] {
+            Message::Tool(result) => result.content.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(text(2).contains("the model reads no images"), "{}", text(2));
+        assert!(text(3).contains("[image not sent: this chat holds 12 MB"));
     }
 
     #[test]

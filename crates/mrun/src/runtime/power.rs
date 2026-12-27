@@ -1,4 +1,4 @@
-//! Keeps the Mac awake while requests run (008 FR-009): an idle-sleep assertion is taken when a
+//! Keeps the Mac awake while requests run: an idle-sleep assertion is taken when a
 //! request is queued or running and released 60 seconds after the last one ends, so a laptop
 //! does not sleep in the middle of a long prefill and still sleeps when mrun is idle.
 //!

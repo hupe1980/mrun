@@ -1,5 +1,5 @@
-//! `mrun serve --record <dir>` (002 FR-021): one JSON line per request with the body, the
-//! arrival time and allow-listed session headers, for `mrun bench` trace replay (005). Nothing
+//! `mrun serve --record <dir>`: one JSON line per request with the body, the
+//! arrival time and allow-listed session headers, for `mrun bench` trace replay. Nothing
 //! about the response is written. Files are created with mode 0600.
 //!
 //! The body is written as the client sent it (newlines, which valid JSON has only between
@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Session headers kept in records; values are cut at 256 bytes. `x-claude-code-request-class`
-/// tells main-loop turns from side requests (002 FR-021, 005 FR-020).
+/// tells main-loop turns from side requests.
 pub const SESSION_HEADERS: [&str; 5] = [
     "x-claude-code-session-id",
     "thread-id",

@@ -1,4 +1,4 @@
-//! Agent traces (005 data model): one JSON line per recorded request in arrival order, and the
+//! Agent traces (data model): one JSON line per recorded request in arrival order, and the
 //! maintainer step that builds them from `mrun serve --record` output (`mrun bench trace`):
 //! order, group into conversations, derive reply lengths, redact with one mapping per trace and
 //! refuse to write anything that looks like a secret.
@@ -17,11 +17,11 @@ pub struct TraceRecord<B = Value> {
     /// `chat`, `messages` or `responses`.
     pub api: String,
     pub conversation: String,
-    /// The conversation's client (`claude-code`, `opencode`, `codex`, `other`; FR-002, FR-022),
+    /// The conversation's client (`claude-code`, `opencode`, `codex`, `other`),
     /// from the recorded session header.
     #[serde(default = "other")]
     pub client: String,
-    /// From the recorded `x-claude-code-request-class` (absent: `main`; FR-020).
+    /// From the recorded `x-claude-code-request-class` (absent: `main`).
     #[serde(default)]
     pub class: TurnClass,
     /// Auxiliary requests: recorded arrival after the main request before them, in ms; replayed
@@ -91,7 +91,7 @@ pub fn rfc3339_ms(text: &str) -> Option<f64> {
 }
 
 /// Whether the request's current turn (after the last user text) already holds an assistant
-/// reply: a tool loop in progress, where mrun can splice its own earlier reply (FR-022).
+/// reply: a tool loop in progress, where mrun can splice its own earlier reply.
 pub fn holds_earlier_reply(api: ApiKind, body: &Value) -> bool {
     let tool_result_only = |content: &Value| {
         content.as_array().is_some_and(|blocks| {
@@ -188,7 +188,7 @@ pub fn load(path: &Path) -> Result<Vec<TraceRecord>, String> {
     Ok(rows)
 }
 
-/// A request's messages as API content (005 FR-017): role, visible text and tool calls as JSON,
+/// A request's messages as API content: role, visible text and tool calls as JSON,
 /// reasoning excluded. The leading system block is message 0 when present, as in mrun's miss
 /// reports.
 pub fn api_messages(api: ApiKind, body: &Value) -> Vec<Value> {
@@ -639,7 +639,7 @@ mod tests {
         assert_eq!(trace[1].conversation, "b");
     }
 
-    /// T032, T034: request class, auxiliary offsets and the client per conversation.
+    /// Request class, auxiliary offsets and the client per conversation.
     #[test]
     fn classes_offsets_and_clients_are_recorded() {
         let u = |text: &str| chat(json!([{"role": "user", "content": text}]));

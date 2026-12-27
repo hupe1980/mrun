@@ -1,8 +1,9 @@
 <script lang="ts">
-  // The window: a glass sidebar with six places, a toolbar with the model and its state, and
-  // the privacy line at the bottom (FR-001, FR-019). Keyboard-complete (FR-003): ⌘1–6 places,
+  // The window: a glass sidebar with six places (five on Linux: no pool), a toolbar with the model and its state, and
+  // the privacy line at the bottom. Keyboard-complete: ⌘1–6 places,
   // ⌘K palette, ⌘L models, ⌘, settings; the chat adds its own keys.
-  import { ask } from "./lib/ask.svelte";
+  import { here, isMac } from "./lib/machine";
+  import { ask, choose } from "./lib/ask.svelte";
   import { onMount } from "svelte";
   import ContextMenu from "./components/ContextMenu.svelte";
   import FirstRun from "./components/FirstRun.svelte";
@@ -10,9 +11,10 @@
   import Ask from "./components/Ask.svelte";
   import Symbol from "./components/Symbol.svelte";
   import { adoptToken, host } from "./lib/api";
-  import { bytes, stateWord } from "./lib/format";
+  import { bytes, perHour, stateWord } from "./lib/format";
   import { jobs } from "./lib/jobs.svelte";
   import { live } from "./lib/live.svelte";
+  import { stopPod } from "./lib/pod";
   import { tools } from "./lib/tools.svelte";
   import { isNative, post } from "./lib/native.svelte";
   import Agents from "./places/Agents.svelte";
@@ -28,7 +30,7 @@
     { id: "now", title: "Now", icon: "now" },
     { id: "chat", title: "Chat", icon: "chat" },
     { id: "sessions", title: "Sessions", icon: "sessions" },
-    { id: "pool", title: "Pool", icon: "pool" },
+    ...(isMac ? [{ id: "pool" as const, title: "Pool", icon: "pool" }] : []),
     { id: "models", title: "Models", icon: "models" },
     { id: "agents", title: "Agents", icon: "agents" },
   ];
@@ -44,7 +46,7 @@
   let firstRunDismissed = $state(false);
   let toast = $state<string | null>(null);
   let token = $state<string | null>(null);
-  /** A request Now asked Sessions to show (025). */
+  /** A request Now asked Sessions to show. */
   let focus = $state<number | null>(null);
 
   onMount(() => {
@@ -62,7 +64,7 @@
     !firstRunDismissed && live.models !== null && !live.models.some((m) => m.pulled) && live.state === "stopped",
   );
   const srv = $derived(live.state);
-  // A pool (026): prompts are processed on its Macs; the line says where.
+  // A pool: prompts are processed on its Macs; the line says where.
   const poolInfo = $derived(live.status?.pool ?? null);
   const pooled = $derived(Boolean(poolInfo && (poolInfo.role === "member" || (poolInfo.role === "host" && poolInfo.members.length))));
   const poolLine = $derived(
@@ -89,6 +91,12 @@
     if (kind === "pool") return void (place = "pool");
     if (kind === "open-log") return void host.open("log");
     if (kind === "notify") return void notify(target);
+    if (kind === "stop" && live.remote) {
+      // Ejecting only the relay would leave the pod billing.
+      const error = await stopPod();
+      if (error) notify(error);
+      return;
+    }
     let confirm = false;
     if (kind === "stop" && live.app?.server.started_by === "other") {
       // Agents in a terminal may use that server; say so before ejecting it.
@@ -103,12 +111,36 @@
     }
   }
 
+  /** The window asks before it quits while something runs that costs money or time. */
+  async function quit() {
+    const starting = live.app?.jobs.find((j) => j.kind === "cloud-up" && j.state === "running");
+    if (starting) {
+      if (!(await ask("Quit and cancel the start?", "Cancel Start and Quit", { detail: "The rented GPU is given back first.", destructive: true }))) return;
+      const job = await jobs.cancel("cloud-up", starting.target);
+      if (job?.state === "failed") return notify(job.error ?? "The pod did not stop.");
+      if (job?.state === "done") return void quit();
+    } else if (live.remote) {
+      const price = live.status?.pod?.cost_per_hr;
+      const choice = await choose("Quit while the pod runs?", ["Quit, Keep Pod", "Stop Pod and Quit"], {
+        detail: `The rented GPU bills${price ? ` ${perHour(price)}` : ""} until it is stopped${limits?.idle_stop ? `, or ${limits.idle_stop} after the last request` : ""}.`,
+        destructive: true,
+      });
+      if (!choice) return;
+      if (choice === "Stop Pod and Quit") {
+        const job = await jobs.run("cloud-down", "", true);
+        if (job.state === "failed") return notify(job.error ?? "The pod did not stop.");
+      }
+    } else if (!(await ask("Quit mrun?", "Quit", { detail: "A download is still running; it resumes next time." }))) return;
+    void host.quit();
+  }
+  const limits = $derived(live.cloud?.limits);
+
   /** Items of the native menu bar menu arrive as events from the window shell. */
   function onMenu(detail: { item: string; target?: string }) {
     if (detail.item === "new-chat") place = "chat";
     else if (detail.item === "connect" && detail.target) void action("connect", detail.target);
     else if (detail.item === "quit") {
-      void ask("Quit mrun?", "Quit", { detail: "A download is still running; it resumes next time." }).then((yes) => { if (yes) void host.quit(); });
+      void quit();
     }
     else if (detail.item === "settings") ((settingsPane = detail.target), (settings = true));
     else if (detail.item === "stop") void action("stop");
@@ -133,7 +165,7 @@
     })),
   ]);
 
-  // The window has no title bar of its own (019 FR-011): empty toolbar space and the sidebar's
+  // The window has no title bar of its own: empty toolbar space and the sidebar's
   // top strip move it, and a double-click does what the system setting says.
   function chrome(e: MouseEvent) {
     if (e.button !== 0 || !isNative()) return;
@@ -205,13 +237,13 @@
         {:else if tools.hosts.length}
           <span>Tools: {tools.hosts.join(", ")}</span>
         {:else}
-          <span>Runs on this Mac. Nothing leaves it.</span>
+          <span>Runs on {here}. Nothing leaves it.</span>
         {/if}
       </div>
     </nav>
 
     <main class="content">
-      <!-- Empty toolbar space is the window's title bar (FR-011); the controls in it stay controls. -->
+      <!-- Empty toolbar space is the window's title bar; the controls in it stay controls. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <header class="toolbar glass" onmousedown={chrome}>
         <h1 class="place-title">{places.find((p) => p.id === place)?.title}</h1>

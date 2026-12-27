@@ -1,6 +1,6 @@
 <script lang="ts">
   // The chat's inspector (⌥⌘I), a panel like Keynote's: the system prompt, thinking, and the
-  // full sampling panel (FR-010a). Every setting shows the model's own default; only changed
+  // full sampling panel. Every setting shows the model's own default; only changed
   // settings are sent, as fields of the public API request.
   import type { Chat, Sampling } from "../lib/types";
   import Symbol from "./Symbol.svelte";

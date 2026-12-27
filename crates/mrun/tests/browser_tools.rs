@@ -129,3 +129,38 @@ fn local_servers_open_only_when_allowed_and_origins_fence_the_rest() {
     assert!(fenced[0].starts_with("ok open"), "{}", fenced[0]);
     assert!(!fenced[1].starts_with("ok open"), "{}", fenced[1]);
 }
+
+/// A screenshot goes through mrun's own MCP client as an image a chat can pass on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_screenshot_reaches_the_chat_as_an_image() {
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::get(|| async {
+            axum::response::Html("<html><body style='background:red'><h1>red</h1></body></html>")
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("mcp.json"),
+        serde_json::json!({"mcpServers": {"browser": {
+            "command": env!("CARGO_BIN_EXE_mrun"),
+            "args": ["mcp", "serve", "browser", "--allow-local"],
+            "sandbox": false}}})
+        .to_string(),
+    )
+    .unwrap();
+    let registry = mrun::mcp::Registry::new(home.path().to_path_buf());
+    let opened = registry
+        .call("browser", "browser_open", serde_json::json!({"url": url}))
+        .await;
+    assert!(!opened.is_error, "{}", opened.text);
+    let shot = registry
+        .call("browser", "browser_screenshot", serde_json::json!({}))
+        .await;
+    assert!(!shot.is_error, "{}", shot.text);
+    assert_eq!(shot.images.len(), 1, "{}", shot.text);
+    assert!(!shot.text.contains("not shown"), "{}", shot.text);
+}

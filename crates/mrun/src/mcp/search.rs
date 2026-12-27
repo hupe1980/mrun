@@ -1,4 +1,4 @@
-//! mrun's `search` tool (029): web search through a service the user picks. Exa answers without a
+//! mrun's `search` tool: web search through a service the user picks. Exa answers without a
 //! key over its hosted MCP endpoint; Brave Search takes a key; SearXNG is the user's own instance.
 //! Keys travel in request headers only, and errors never carry URLs.
 
@@ -101,6 +101,7 @@ impl Provider {
         let count = count.clamp(1, MAX_RESULTS);
         let client = reqwest::Client::builder()
             .timeout(TIMEOUT)
+            .redirect(super::client::same_origin())
             .user_agent(concat!("mrun/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| e.without_url().to_string())?;

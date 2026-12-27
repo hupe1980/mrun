@@ -16,7 +16,7 @@ use mrun::hub::verify::{git_sha1_file, sha256_bytes};
 use mrun::hub::{Ctx, Hub, Manifest, Paths};
 use mrun_engine::budget::{DeviceMemory, GIB};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -55,10 +55,10 @@ struct Mock {
     /// (path, content, stored in LFS)
     files: Vec<(String, Vec<u8>, bool)>,
     token: Option<String>,
-    /// Files whose next download stops halfway.
-    cut_once: Mutex<HashSet<String>>,
-    /// Files whose next download has a flipped byte.
-    corrupt_once: Mutex<HashSet<String>>,
+    /// Files whose next so many downloads stop halfway.
+    cut: Mutex<HashMap<String, u32>>,
+    /// Files whose next so many downloads have a flipped byte.
+    corrupt: Mutex<HashMap<String, u32>>,
     /// `path [range]` of every request.
     log: Mutex<Vec<String>>,
     /// A hostile mirror: this commit id instead of [`COMMIT`] in the metadata.
@@ -97,6 +97,14 @@ fn git_blob_id(content: &[u8]) -> String {
     let path = dir.path().join("f");
     fs::write(&path, content).unwrap();
     git_sha1_file(&path).unwrap()
+}
+
+/// Whether `file` still has one of its bad downloads left.
+fn take(left: &Mutex<HashMap<String, u32>>, file: &str) -> bool {
+    left.lock()
+        .unwrap()
+        .get_mut(file)
+        .is_some_and(|n| std::mem::replace(n, n.saturating_sub(1)) > 0)
 }
 
 async fn handle(State(mock): State<Arc<Mock>>, request: Request) -> Response {
@@ -157,7 +165,7 @@ async fn handle(State(mock): State<Arc<Mock>>, request: Request) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut content = content.clone();
-    if mock.corrupt_once.lock().unwrap().remove(file) {
+    if take(&mock.corrupt, file) {
         content[0] ^= 1;
     }
     let from: usize = range
@@ -174,7 +182,7 @@ async fn handle(State(mock): State<Arc<Mock>>, request: Request) -> Response {
     } else {
         StatusCode::OK
     };
-    let body = if mock.cut_once.lock().unwrap().remove(file) {
+    let body = if take(&mock.cut, file) {
         let half = Bytes::from(body[..length / 2].to_vec());
         // The error comes after the headers and the first half are out.
         let cut = futures_util::stream::once(async {
@@ -233,7 +241,7 @@ fn ctx(root: &Path, url: &str) -> Ctx {
             physical: 48 * GIB,
             recommended_working_set: 48 * GIB,
             available: None,
-            estimated: false,
+            source: mrun_engine::budget::MemorySource::Metal,
         }),
         free_space: Some(u64::MAX),
     }
@@ -354,7 +362,7 @@ fn snapshot_of(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, std::time::Syste
     files
 }
 
-/// 022 FR-013: a model the Hugging Face cache holds is imported without downloading its files,
+/// A model the Hugging Face cache holds is imported without downloading its files,
 /// realigned into the store, and the cache is left byte for byte as it was.
 #[tokio::test]
 async fn a_model_in_the_hugging_face_cache_is_imported_without_a_download() {
@@ -401,7 +409,20 @@ async fn a_model_in_the_hugging_face_cache_is_imported_without_a_download() {
     );
     assert_eq!(verify_model(&ctx.paths, REPO).unwrap(), 3);
 
-    // A cached blob that does not match (here: the wrong size) is downloaded instead.
+    // Bytes of the right size but not the ones the name promises are downloaded instead.
+    let root = tempfile::tempdir().unwrap();
+    let ctx = self::ctx(root.path(), &url);
+    cache_like_huggingface_hub(&ctx.paths, &mock);
+    let mut wrong = mock.files[3].1.clone();
+    *wrong.last_mut().unwrap() ^= 1;
+    let blob = ctx.paths.repo_dir(REPO).join("blobs").join(&sha);
+    fs::write(&blob, wrong).unwrap();
+    let before = mock.weight_requests();
+    pull_tiny(&ctx).await.unwrap();
+    assert_eq!(mock.weight_requests(), before + 1);
+    assert_eq!(verify_model(&ctx.paths, REPO).unwrap(), 3);
+
+    // So is a blob of the wrong size.
     let root = tempfile::tempdir().unwrap();
     let ctx = self::ctx(root.path(), &url);
     cache_like_huggingface_hub(&ctx.paths, &mock);
@@ -465,10 +486,10 @@ async fn unsupported_quantization_mode_is_refused() {
 #[tokio::test]
 async fn an_interrupted_download_resumes_without_refetching_completed_bytes() {
     let mock = Arc::new(Mock::new("qwen3"));
-    mock.cut_once
+    mock.cut
         .lock()
         .unwrap()
-        .insert("model.safetensors".into());
+        .insert("model.safetensors".into(), 1);
     let url = serve(mock.clone()).await;
     let root = tempfile::tempdir().unwrap();
     let ctx = ctx(root.path(), &url);
@@ -493,10 +514,10 @@ async fn an_interrupted_download_resumes_without_refetching_completed_bytes() {
 #[tokio::test]
 async fn a_download_with_the_wrong_hash_is_removed_and_fetched_again() {
     let mock = Arc::new(Mock::new("qwen3"));
-    mock.corrupt_once
+    mock.corrupt
         .lock()
         .unwrap()
-        .insert("model.safetensors".into());
+        .insert("model.safetensors".into(), 1);
     let url = serve(mock.clone()).await;
     let root = tempfile::tempdir().unwrap();
     let ctx = ctx(root.path(), &url);
@@ -516,6 +537,35 @@ async fn a_download_with_the_wrong_hash_is_removed_and_fetched_again() {
             .ends_with(".incomplete")
     }));
     assert_eq!(verify_model(&ctx.paths, REPO).unwrap(), 3);
+}
+
+/// A mirror that serves wrong bytes is corruption (E032), not a network problem to retry.
+#[tokio::test]
+async fn a_file_that_never_matches_its_hash_is_fetched_twice_then_corrupt() {
+    let mock = Arc::new(Mock::new("qwen3"));
+    mock.corrupt
+        .lock()
+        .unwrap()
+        .insert("model.safetensors".into(), 100);
+    let url = serve(mock.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let error = pull_tiny(&ctx(root.path(), &url)).await.unwrap_err();
+    assert_eq!(error.code, Code::ModelCorrupt, "{error}");
+    assert_eq!(mock.weight_requests(), 2);
+}
+
+/// More interruptions than retries, each after some progress: the download still completes.
+#[tokio::test]
+async fn a_download_that_advances_between_interruptions_is_not_given_up() {
+    let mock = Arc::new(Mock::new("qwen3"));
+    mock.cut
+        .lock()
+        .unwrap()
+        .insert("model.safetensors".into(), 6);
+    let url = serve(mock.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    pull_tiny(&ctx(root.path(), &url)).await.unwrap();
+    assert_eq!(mock.weight_requests(), 7);
 }
 
 #[tokio::test]
@@ -549,7 +599,7 @@ async fn corruption_is_repaired_by_pulling_again() {
     assert!(mrun::hub::resolve(&ctx.paths, REPO).is_ok());
 }
 
-/// T012: a present file whose size and modification time match the manifest is trusted without
+/// A present file whose size and modification time match the manifest is trusted without
 /// hashing; one whose time changed is hashed again, alone, and its time is refreshed when it
 /// matches.
 #[tokio::test]
@@ -625,7 +675,7 @@ async fn present_blobs_are_hashed_only_when_their_time_changed() {
     assert!(fetched[0].contains("/model.safetensors"), "{fetched:?}");
 }
 
-/// T050: the plan line before, the result line after, and `already pulled` (exit 0) for an
+/// The plan line before, the result line after, and `already pulled` (exit 0) for an
 /// intact model, as `mrun pull` prints them.
 #[tokio::test]
 async fn pull_prints_the_plan_the_result_and_already_pulled() {
@@ -737,7 +787,7 @@ async fn a_model_that_does_not_fit_needs_confirmation() {
             physical: 5 * GIB / 2,
             recommended_working_set: 5 * GIB / 2,
             available: None,
-            estimated: false,
+            source: mrun_engine::budget::MemorySource::Metal,
         }),
         ..ctx(root.path(), &url)
     };
@@ -837,7 +887,7 @@ fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
     found
 }
 
-/// 020 FR-005, SC-004: `pull --dry-run` prints the plan (with the family) and writes nothing,
+/// `pull --dry-run` prints the plan (with the family) and writes nothing,
 /// with and without `--json`, and a model that does not fit still exits 0 without asking.
 #[tokio::test]
 async fn a_dry_run_prints_the_plan_and_writes_nothing() {
@@ -887,7 +937,7 @@ async fn a_dry_run_prints_the_plan_and_writes_nothing() {
             physical: 5 * GIB / 2,
             recommended_working_set: 5 * GIB / 2,
             available: None,
-            estimated: false,
+            source: mrun_engine::budget::MemorySource::Metal,
         }),
         ..ctx(root.path(), &url)
     };
@@ -984,7 +1034,7 @@ fn sharded() -> Mock {
     mock
 }
 
-/// 026 T029: a pool member downloads only the shards of its layers, kept as a part in the store
+/// A pool member downloads only the shards of its layers, kept as a part in the store
 /// (listed by `mrun ls`); a whole pull completes it with the files it has.
 #[tokio::test]
 async fn a_part_downloads_only_its_layers_and_a_pull_completes_it() {

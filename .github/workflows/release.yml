@@ -1,6 +1,6 @@
 name: release
 
-# One macOS archive per release (022 R4): mrun-X.Y.Z-macos-arm64.tar.gz, deployment target 15.0,
+# One macOS archive per release: mrun-X.Y.Z-macos-arm64.tar.gz, deployment target 15.0,
 # built on an SDK >= 26.2 so nuvec's NAX kernels are compiled in (nuvec runs them only where the
 # OS and GPU allow, and keeps them off until measured on an M5). The tap formula has one download
 # (packaging/homebrew/mrun.rb.in).
@@ -39,7 +39,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # nuvec (016 FR-009): a missing precompiled metallib, or missing NAX kernels, fail the build
+  # nuvec: a missing precompiled metallib, or missing NAX kernels, fail the build
   # instead of shipping shader sources compiled at start.
   NUVEC_REQUIRE_METALLIB: "1"
   NUVEC_REQUIRE_NAX: "1"
@@ -155,7 +155,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # The remote-GPU agent (013, D064): a Linux build of mrun without the engine that `mrun cloud up`
+  # The remote-GPU agent: a Linux build of mrun without the engine that `mrun cloud up`
   # has pods fetch and check by sha256. glibc 2.28 so it runs on every vLLM image.
   agent:
     needs: check

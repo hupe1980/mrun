@@ -1,8 +1,8 @@
-//! The native shell of `mrun ui` (macOS, feature `app`; 018 US5): one window with a WebKit view
+//! The native shell of `mrun ui` (macOS, feature `app`): one window with a WebKit view
 //! that loads only the UI host's page, a menu bar item with a real menu (HIG: a menu, not a
 //! popover), and the app menu so Copy, Paste and ⌘Q work. The page talks HTTP to its host; menu
 //! items reach it as `mrun:menu` events. The only IPC is the page asking for what a title bar
-//! and a right-click do natively: drag, zoom, and a context menu (019 contract).
+//! and a right-click do natively: drag, zoom, and a context menu (contract).
 
 use super::host::Host;
 use super::store::{self, Frame};
@@ -44,10 +44,10 @@ struct Snapshot {
     used: u64,
     budget: u64,
     menu_bar: bool,
-    /// A rented GPU's spend so far, in cents (024 FR-004), and its price.
+    /// A rented GPU's spend so far, in cents, and its price.
     spend_cents: Option<u64>,
     cost_per_hr: Option<String>,
-    /// In a pool (026): the Macs it runs on as host, `Some(0)` as a member.
+    /// In a pool: the Macs it runs on as host, `Some(0)` as a member.
     pool_macs: Option<usize>,
 }
 
@@ -56,7 +56,7 @@ enum Glyph {
     Ready,
     Busy,
     Stopped,
-    /// Reading a prompt: the bolt fills from the bottom, frame 0..3 (019 FR-014).
+    /// Reading a prompt: the bolt fills from the bottom, frame 0..3.
     Reading(u8),
 }
 
@@ -271,7 +271,7 @@ fn double_click(setting: Option<&str>) -> DoubleClick {
     }
 }
 
-/// One entry of a context menu the page asked for (019 contract: ≤ 32 items, titles ≤ 80).
+/// One entry of a context menu the page asked for (contract: ≤ 32 items, titles ≤ 80).
 #[derive(Debug, PartialEq)]
 enum Entry {
     Item {
@@ -415,7 +415,7 @@ pub fn run(runtime: tokio::runtime::Runtime, host: Host, url: String, background
         let _ = app_menu.append_items(&[&mrun, &edit, &window_menu]);
     }
 
-    // The menu bar item's menu (US5 AS2).
+    // The menu bar item's menu (AS2).
     let tray_menu = Menu::new();
     let state_item = MenuItem::new("mrun", false, None);
     let memory_item = MenuItem::new("", false, None);
@@ -446,7 +446,7 @@ pub fn run(runtime: tokio::runtime::Runtime, host: Host, url: String, background
         &tray_quit,
     ]);
 
-    // The unified title bar of Apple's own apps (019 FR-011): the content runs under it and the
+    // The unified title bar of Apple's own apps: the content runs under it and the
     // traffic lights sit centred in the page's 52 pt toolbar row, over the sidebar.
     let monitors: Vec<Frame> = event_loop
         .available_monitors()
@@ -548,14 +548,16 @@ pub fn run(runtime: tokio::runtime::Runtime, host: Host, url: String, background
             window.set_visible(true);
             window.set_focus();
         };
-        // Quitting asks first while a download runs (the page answers through /app/quit, FR-020),
-        // and stops the server this window started.
+        // Quitting asks first while a download or a cloud start runs or a pod bills (the page
+        // answers through /app/quit), and stops the server this window started.
         let quit = |target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
                     control_flow: &mut ControlFlow| {
-            let pulling = host_for_quit.jobs.list().iter().any(|j| {
-                j.kind == super::actions::Kind::Pull && j.state == super::actions::State::Running
-            });
-            if pulling {
+            use super::actions::{Kind, State};
+            let working =
+                host_for_quit.jobs.list().iter().any(|j| {
+                    matches!(j.kind, Kind::Pull | Kind::CloudUp) && j.state == State::Running
+                });
+            if working || snap.cost_per_hr.is_some() {
                 show(target);
                 let _ = webview.evaluate_script(&menu_script("quit", None));
             } else {
@@ -638,7 +640,7 @@ pub fn run(runtime: tokio::runtime::Runtime, host: Host, url: String, background
             }
             Event::UserEvent(UserEvent::Status(next)) => {
                 snap = next;
-                // The reading animation runs only while a prompt is read (FR-014).
+                // The reading animation runs only while a prompt is read.
                 next_frame = (snap.reading && snap.busy > 0 && !reduce_motion)
                     .then(|| next_frame.unwrap_or_else(|| Instant::now() + READING_STEP));
                 let glyph = snap.glyph((!reduce_motion).then_some(frame));

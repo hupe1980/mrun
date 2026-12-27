@@ -1,4 +1,4 @@
-//! The pipeline across a pool (026 T013): a tiny model split between this process (the host:
+//! The pipeline across a pool: a tiny model split between this process (the host:
 //! embeddings, layer 1, head) and a child process (a stage: layer 2), joined by the ring over
 //! loopback, does what the whole model does in one process: the same next-token log-probabilities
 //! bit for bit and the same greedy tokens, through every state operation the prefix cache uses
@@ -26,7 +26,7 @@ fn load(dir: &Path, part: Option<Part>) -> NuvecEngine {
                 physical: 16 * GIB,
                 recommended_working_set: 16 * GIB,
                 available: None,
-                estimated: false,
+                source: mrun_engine::budget::MemorySource::Metal,
             }),
             part,
             ..LoadOptions::default()
@@ -105,7 +105,9 @@ fn a_split_model_does_what_the_whole_model_does() {
                 head: false,
             }),
         );
-        stage.set_pipe(Some(connect(&nodes(&ports), 1, &[9; 32], false).unwrap()));
+        stage.set_pipe(Some(
+            connect(&nodes(&ports), 1, &[9; 32], false, || false).unwrap(),
+        ));
         serve_stage(&mut stage).unwrap();
         return;
     }
@@ -143,7 +145,7 @@ fn a_split_model_does_what_the_whole_model_does() {
             head: true,
         }),
     );
-    let pipe = connect(&nodes(&ports), 0, &[9; 32], false).unwrap();
+    let pipe = connect(&nodes(&ports), 0, &[9; 32], false, || false).unwrap();
     let mut pool = PoolEngine::new(host, pipe, u64::MAX, Default::default());
     let split = script(&mut pool);
     drop(pool); // stops the stage

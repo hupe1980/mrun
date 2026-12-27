@@ -1,6 +1,6 @@
 //! `mrun pull <alias|org/name[@rev]> [--yes] [--json] [--dry-run]`: the only command that uses
-//! the network (FR-013). `--json` prints the 018 pull progress lines on stdout instead of bars:
-//! `plan`, `progress`, `done`, or `confirm` and `error`. `--dry-run` stops after the plan (020).
+//! the network. `--json` prints the 018 pull progress lines on stdout instead of bars:
+//! `plan`, `progress`, `done`, or `confirm` and `error`. `--dry-run` stops after the plan.
 
 use crate::errors::{CliError, Code};
 use crate::hub::download::{self, Plan};
@@ -85,7 +85,7 @@ pub async fn pull_json(
     result
 }
 
-/// `pull --dry-run --json` (020 FR-005): one `plan` event, or an `error` event.
+/// `pull --dry-run --json`: one `plan` event, or an `error` event.
 pub async fn plan_json(ctx: &Ctx, model: &str, out: &JsonLines) -> Result<Plan, CliError> {
     let result = download::dry_run(ctx, model, &Report::Json(out.clone())).await;
     if let Err(error) = &result {

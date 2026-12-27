@@ -1,6 +1,6 @@
 +++
 title = "Mac pool"
-description = "Opt-in: several Macs on one network, colleagues' included, run one model none of them fits alone."
+description = "Run a model too big for one Mac across several Macs on your network, with encrypted traffic."
 weight = 66
 +++
 
@@ -29,6 +29,7 @@ Mac that hosts the pool.
 mrun pool start                 # on the Mac that hosts: announce a pool on this network
 mrun pool start --unencrypted   # the same, without encrypting the model's traffic (see Privacy)
 mrun pool join "Ben's pool"     # on another Mac: shows a code to compare
+mrun pool ls                    # this pool's Macs and the pools nearby, each with its id
 mrun pool admit                 # on the host: admit the Mac whose code matches
 mrun pool plan <org/name>       # layers, memory, context and speed per Mac
 mrun pool serve <org/name>      # every Mac loads its layers
@@ -39,8 +40,15 @@ mrun pool replan                # on the host: serve again on the Macs answering
 
 In the window: **Pool** (<kbd>⌘4</kbd>). Joining works like pairing AirDrop: both Macs show the
 same six digits, the host admits, the joining Mac confirms. A Mac in between would show other
-digits. Models marks a model too big for this Mac that the pool's Macs together hold: **Fits the
+digits, and cannot search for matching ones: both Macs' keys and random numbers go into the
+digits, and each is fixed before the other's is known. A wrong code ends the join, and a host
+answers 10 requests to join in 2 minutes. Models marks a model too big for this Mac that the pool's Macs together hold: **Fits the
 pool**, which opens the plan.
+
+Names can repeat, or be made to look alike, so the window's lists and `mrun pool ls` show the start
+of each Mac's id beside its name (`3f9a21c4`). `join`, `admit`, `decline` and `remove` take a name
+or an id, and refuse a name that two share. The id tells Macs apart; the code both Macs show is
+what proves who is joining.
 
 A member that lacks the model downloads only the files of its own layers when the pool starts;
 the plan says how much. They stay in its store as a part: `mrun ls` shows `layers 25–48 · for
@@ -54,8 +62,10 @@ from real pools are welcome.
 ## Privacy
 
 - Nothing listens beyond loopback until you start or join a pool.
-- Joining needs both owners. Each membership has its own key in the Keychain; traffic between the
-  Macs is authenticated and encrypted.
+- Joining needs both owners. Each Mac keeps its own key and the other's certificate in the
+  Keychain; traffic between the Macs is authenticated and encrypted.
+- Only the host of the pool a Mac is in can have it load layers. A member reaches the host's model
+  API and its own sessions, nothing else on that Mac.
 - A host may start its pool **unencrypted** (`--unencrypted`, or "Encrypt the model's traffic"
   off) for a cable or network it trusts: the numbers between layers then cross readable but
   authenticated; prompts, replies, joining and control stay encrypted. Members see this before
@@ -72,4 +82,6 @@ seconds) ends the requests it was part of, with error E060 naming it. If the oth
 the model, the pool serves it again on them by itself, with the same replies; agents need no
 restart. If they cannot, the pool waits for that Mac and offers the largest pulled model that fits
 the rest. A Mac that comes back joins with **Rejoin**, no new code, and **Re-plan** on the host
-takes it back in. When the host ends the pool, each member gets its own model back.
+takes it back in; one that comes back while the pool waits for it, or is loading again, is taken in
+by itself. A Mac that makes no progress loading its layers for 10 minutes fails the load, and the
+host says which. When the host ends the pool, each member gets its own model back.

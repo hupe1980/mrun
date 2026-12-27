@@ -7,9 +7,11 @@
 //! more (token, expert) pairs the pairs are sorted by expert first, as mlx-lm does, so each
 //! expert's weights are read once. An optional shared expert is added under a sigmoid gate.
 
+use serde_json::Value;
+
 use super::LoadError;
 use super::activations;
-use super::common::Mlp;
+use super::common::{Mlp, int};
 use crate::load::{Linear, Quantization, Weights, invalid};
 use crate::tensor::{self, Array};
 
@@ -114,6 +116,32 @@ pub struct SparseMoe {
     cfg: MoeConfig,
 }
 
+impl MoeConfig {
+    /// The router settings every MoE family names alike.
+    pub fn from_config(
+        config: &Value,
+        norm_topk_prob: bool,
+        shared_intermediate: Option<i32>,
+    ) -> Result<Self, LoadError> {
+        let experts = int(config, "num_experts")?;
+        let top_k = int(config, "num_experts_per_tok")?;
+        if top_k > experts {
+            return Err(invalid(
+                "num_experts_per_tok",
+                format!("must be in 1..={experts}"),
+            ));
+        }
+        Ok(Self {
+            hidden: int(config, "hidden_size")?,
+            experts,
+            top_k,
+            intermediate: int(config, "moe_intermediate_size")?,
+            norm_topk_prob,
+            shared_intermediate,
+        })
+    }
+}
+
 impl SparseMoe {
     /// Loads `<prefix>.gate`, `<prefix>.switch_mlp.*` and, with a shared expert,
     /// `<prefix>.shared_expert.*` and `<prefix>.shared_expert_gate`.
@@ -187,6 +215,14 @@ impl SparseMoe {
     }
 }
 
+/// Settings of a layer's feed-forward block.
+#[derive(Clone, Copy, Debug)]
+pub enum FfnConfig {
+    /// Dense MLP of this intermediate width.
+    Dense(i32),
+    Moe(MoeConfig),
+}
+
 /// A decoder layer's feed-forward block: the dense MLP or the sparse MoE.
 #[derive(Debug)]
 #[expect(
@@ -199,6 +235,21 @@ pub enum Ffn {
 }
 
 impl Ffn {
+    pub fn load(
+        weights: &mut Weights,
+        prefix: &str,
+        quant: &Quantization,
+        hidden: i32,
+        cfg: FfnConfig,
+    ) -> Result<Self, LoadError> {
+        Ok(match cfg {
+            FfnConfig::Dense(width) => {
+                Self::Dense(Mlp::load(weights, prefix, quant, hidden, width)?)
+            }
+            FfnConfig::Moe(moe) => Self::Moe(SparseMoe::load(weights, prefix, quant, moe)?),
+        })
+    }
+
     pub fn forward(&self, x: &Array) -> tensor::Result<Array> {
         match self {
             Self::Dense(mlp) => mlp.forward(x),

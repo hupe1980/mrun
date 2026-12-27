@@ -1,6 +1,6 @@
 +++
 title = "MCP and skills"
-description = "MCP servers, deferred tool loading and skills in your agents, and tools in mrun's own chats."
+description = "Use MCP servers and skills with local models: in Claude Code, Codex and OpenCode, and sandboxed in mrun's own chat."
 weight = 25
 +++
 
@@ -41,31 +41,18 @@ its skill catalog changes causes one miss; changes appended to the conversation 
 
 ### Add a skill in Chat
 
-Choose **Add skill**, open a local `SKILL.md` and choose **Review instructions**. Scroll with the arrow keys or jump to the end with **End**. **Done** or **Escape** returns to the draft. **Remove skill** drops the instructions and returns focus to the message. Ask your question and attach any inputs the skill needs. Use **Check fit** on a direct local model or remove the skill before sending.
+Choose **Add skill** and open a local `SKILL.md`. **Review instructions** shows the text that will be
+sent; **Remove skill** drops it. Then ask your question and attach the files the skill needs.
 
 <figure class="screenshot"><a href="../../screenshots/chat-skill.png" title="Open full size"><img src="../../screenshots/chat-skill.png" alt="A review-change instruction dialog showing the text to send, with Remove skill and Done buttons" width="1100" height="800" loading="lazy" decoding="async"></a><figcaption>Review the instructions while they are still part of the draft.</figcaption></figure>
 
-Try this file in a folder named `review-change` with a small diff attached.
+Try the [review-change example](https://github.com/hupe1980/mrun/blob/main/examples/skills/review-change/SKILL.md)
+with a small diff attached.
 
-```markdown
----
-name: review-change
-description: Review a proposed change for correctness and missing tests.
----
-
-Read the supplied diff and explain the intended behavior in one sentence.
-
-1. Look for an input that would produce a wrong result or lose data.
-2. Cite the affected file and the smallest example that shows the problem.
-3. Suggest a regression test with an expected outcome.
-
-If the diff is incomplete, say which part you need. Distinguish observed failures
-from possible risks. Never claim to have run a test you have only read.
-```
-
-Chat supports the single-file instructions in the [Agent Skills format](https://agentskills.io/specification). Use UTF-8, up to 64 KiB with up to 8 KiB of YAML metadata. Provide a lowercase name using letters, digits and single internal hyphens (up to 64 characters), a description up to 1,024 characters and a nonempty body. YAML aliases are unsupported.
-
-Chat reads only the file you choose. It sends the name and instructions as user content. The accepted message can appear in history, exports and subsequent turns. Open a new conversation for a clean context. Chat skips adjacent scripts, references and assets and ignores permission metadata such as `allowed-tools`. Instructions can influence the model's use of tools you already enabled. Review the text and existing tool permissions before sending, especially with a remote destination.
+Chat supports single-file skills in the [Agent Skills format](https://agentskills.io/specification), in
+UTF-8 and up to 64 KiB. It sends the name and instructions as part of your message, so they stay in the
+conversation. It reads no scripts or other files next to the skill and ignores `allowed-tools`: only the
+tools you turned on can run.
 
 ## Tools in mrun's chats
 
@@ -88,17 +75,27 @@ how many prompt tokens their definitions add; Settings › Tools adds, imports a
 <figure class="screenshot"><a href="../../screenshots/tools.png" title="Open full size"><img src="../../screenshots/tools.png" alt="Chat: the model asks to run cargo test in the workspace; Deny, Always Allow and Allow" width="1100" height="720" loading="lazy" decoding="async"></a><figcaption>Every call waits for you: Allow (<kbd>Return</kbd>), Always Allow in this chat (<kbd>⌥Return</kbd>) or Deny (<kbd>Esc</kbd>)</figcaption></figure>
 
 **Each call asks first.** The card says what will happen: the command, the file and its diff, or
-the host a call reaches. Deny sends the model an error result. A reply may call tools up to 20
-times; then it stops and says so. In `mrun run` the question is `[y]es / [a]lways / [n]o`.
+the host a call reaches. In `mrun run`, *always* for a tool that takes a URL covers that
+host only. Deny sends the model an error result. A reply may call tools up to 20
+times; then it stops and says so. In `mrun run` the question is `[y]es / [a]lways / [n]o`;
+if the call is too long to show, `[v]iew all of it` prints it and asks again.
+
+**Images.** A tool's images, such as the browser's screenshots, reach a model that reads images
+and show on the call's card; click the card to see them large. A model that reads none gets a short
+note in their place, and the card says so. mrun takes PNG, JPEG, WebP and GIF, sent inline, up to 4
+per result and 12 MB per chat, and never fetches an address a tool returns. An image it refuses is
+named in the result with the reason. `mrun run` passes images on too and prints how many came.
 
 **mrun's own tools.** `workspace` has `read`, `write`, `edit` (replaces one exact string),
-`glob`, `grep` and `bash` (120 s, 30,000 characters of output), every path inside its folder.
+`glob`, `grep` and `bash` (120 s, 30,000 characters of output: its start and end), every path inside its folder.
 `search` finds pages: up to 8 results with title, URL, date and a passage. Queries go to
 [Exa](https://exa.ai) without a key (`EXA_API_KEY` if set), or to a service you choose: `--provider brave` with
 `BRAVE_API_KEY`, or `--provider searxng --url http://127.0.0.1:8888` for your own SearXNG
 instance (`json` in its `search.formats`). The card and the privacy line name the service; keys stay in
 `mcp.json`. `fetch` reads a page as text; a redirect to another host is returned, not
-followed, so the next call names that host. `browser` ([pageon](https://github.com/hupe1980/pageon), built in)
+followed, so the next call names that host. It reaches public
+addresses only and uses no proxy; `mrun mcp add fetch --allow-local` also allows localhost and
+private networks. `browser` ([pageon](https://github.com/hupe1980/pageon), built in)
 is for pages that need JavaScript or interaction: it shows the page as elements with refs
 (`button e12 "Pay now"`) and clicks, types, scrolls, uses tabs and rewinds.
 Page content runs in a sandbox with no files, network or programs of its own; private-network addresses are
@@ -116,9 +113,11 @@ only the sites you name. All four are ordinary MCP servers (`mrun mcp serve work
 serve fetch`, `mrun mcp serve browser`, `mrun mcp serve search`), so any agent can use them.
 
 **Sandboxed by default.** Local servers run in a [procage](https://github.com/hupe1980/procage)
-sandbox (Seatbelt on macOS, Landlock on Linux): their folder (`cwd`, else your home) read-only,
-secrets and startup files denied, network only to npm, PyPI and GitHub so `npx` and `uvx` servers
-can start. Where the system cannot sandbox (Linux without Landlock), a sandboxed server does not
+sandbox (Seatbelt on macOS, Landlock on Linux). A server gets a private folder,
+`~/.mrun/mcp/<name>`, to work in; a `cwd` you set is read-only instead. Your secrets, startup files,
+Hugging Face token and the settings of mrun, Claude, Codex and OpenCode stay hidden. The network reaches only npm, PyPI and
+GitHub so `npx` and `uvx` servers can start; each server keeps its own package cache in its folder,
+so its first start downloads. Where the system cannot sandbox (Linux without Landlock), a sandboxed server does not
 start; the error says so. A `sandbox` block widens it:
 
 ```json
@@ -130,7 +129,8 @@ When the sandbox stops a call, the card shows what was denied and *Allow …*, w
 the server's block (`mrun mcp allow notes --write ~/notes/x` or `--host api.notes.app`).
 `"sandbox": false` runs a server unconfined; agents run all MCP servers that way.
 
-**Remote servers.** A `url` server receives your calls; its host shows on the card and on the
+**Remote servers.** A `url` server receives your calls; a redirect to another origin is not
+followed, so your headers stay with it; its host shows on the card and on the
 privacy line while a chat uses it. Env values and headers stay in `mcp.json` (mode 0600) and
 never appear in the window, logs or `mrun mcp ls`.
 

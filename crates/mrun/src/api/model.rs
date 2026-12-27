@@ -1,4 +1,4 @@
-//! The one internal request and event model behind the three APIs (002 data model).
+//! The one internal request and event model behind the three APIs (data model).
 //!
 //! Decoders turn each wire format into a [`ChatRequest`]; the generation worker turns engine
 //! events into [`GenEvent`]s; encoders fold those into each API's native body or SSE stream.
@@ -29,7 +29,7 @@ impl ApiKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatRequest {
     pub api: ApiKind,
-    /// Requested model id; informational while one model is served (FR-018).
+    /// Requested model id; informational while one model is served.
     pub model: String,
     /// Leading system, developer and instructions text, in order.
     pub system: Vec<String>,
@@ -44,7 +44,7 @@ pub struct ChatRequest {
     /// Sampling the request sets; the rest comes from the model's generation config.
     pub sampling: SamplingParams,
     /// `None`: the default limit, the remaining capacity, at most 32,768 (or `--max-output`),
-    /// for all three APIs (D052).
+    /// for all three APIs.
     pub max_output_tokens: Option<u32>,
     pub stop: Vec<String>,
     pub reasoning: ReasoningCtl,
@@ -53,20 +53,23 @@ pub struct ChatRequest {
     pub stream: bool,
     /// Chat `stream_options.include_usage`.
     pub include_usage: bool,
-    /// `x-mrun-ignore-eos: on` (FR-031): generate to the output limit.
+    /// `x-mrun-ignore-eos: on`: generate to the output limit.
     pub ignore_eos: bool,
-    /// Client class from the `User-Agent` (003 FR-020, `splice::client_class`): keys
+    /// Client class from the `User-Agent` (`splice::client_class`): keys
     /// `/mrun/status` `cache.splice`.
     pub client: String,
-    /// The pool member that sent it (026; `x-mrun-member`, set by this Mac's pool port from the
+    /// The pool member that sent it (`x-mrun-member`, set by this Mac's pool port from the
     /// member's certificate); `None` from this Mac.
     pub member: Option<String>,
-    /// A side request (011 FR-005): Claude Code's `x-claude-code-request-class` other than
+    /// A side request: Claude Code's `x-claude-code-request-class` other than
     /// `main` (titles, summaries, memory recall).
     pub auxiliary: bool,
-    /// Images of user messages and tool results, in order (009): where each sits in its
+    /// Images of user messages and tool results, in order: where each sits in its
     /// message's text.
     pub images: Vec<MessageImage>,
+    /// Responses: the fields its response object repeats (`tools`, `tool_choice`,
+    /// `parallel_tool_calls`, `metadata`).
+    pub echo: serde_json::Map<String, Value>,
 }
 
 /// An image placed in a message.
@@ -104,6 +107,7 @@ impl ChatRequest {
             member: None,
             auxiliary: false,
             images: Vec::new(),
+            echo: serde_json::Map::new(),
         }
     }
 
@@ -163,7 +167,7 @@ pub enum Message {
     User(String),
     Assistant(Vec<AssistantPart>),
     Tool(ToolResult),
-    /// A system or developer message after the first non-system message (FR-029).
+    /// A system or developer message after the first non-system message.
     System(String),
 }
 
@@ -176,7 +180,7 @@ impl Message {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AssistantPart {
     Text(String),
-    /// Reasoning restored from a signature or `encrypted_content` (FR-016).
+    /// Reasoning restored from a signature or `encrypted_content`.
     Reasoning(String),
     /// Arguments are kept verbatim as the model or client wrote them.
     ToolCall {
@@ -191,23 +195,25 @@ pub struct ToolResult {
     pub call_id: String,
     pub content: String,
     pub is_error: bool,
-    /// Images in the result that were replaced by a placeholder (FR-020).
+    /// Images in the result that were replaced by a placeholder.
     pub images_omitted: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolDef {
-    /// The name the model sees; for a namespaced tool `<namespace>__<tool>` (FR-027).
+    /// The name the model sees; for a namespaced tool `<namespace>__<tool>`.
     pub name: String,
     pub description: String,
     /// JSON Schema of the arguments (key order preserved).
     pub schema: Value,
     pub strict: bool,
-    /// `defer_loading` (FR-028): not rendered in the tools region; its definition appears
+    /// `defer_loading`: not rendered in the tools region; its definition appears
     /// inline where a tool search returns it.
     pub deferred: bool,
     /// Responses namespace the tool came from, restored on calls.
     pub namespace: Option<String>,
+    /// A Responses `custom` tool: its one argument, `input`, is free text for the client.
+    pub custom: bool,
 }
 
 /// Separator of flattened namespace tool names.
@@ -243,18 +249,15 @@ pub enum ToolChoice {
 pub enum ResponseFormat {
     Text,
     JsonObject,
-    JsonSchema {
-        name: String,
-        schema: Value,
-        strict: bool,
-    },
+    /// Always enforced, whatever the client's `strict` says.
+    JsonSchema(Value),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReasoningCtl {
     Off,
     On {
-        /// Anthropic `budget_tokens`: accepted, not enforced (D032).
+        /// Anthropic `budget_tokens`: at most this many reasoning tokens.
         budget: Option<u32>,
     },
 }
@@ -273,7 +276,7 @@ pub enum Finish {
     Length,
     /// The output limit was clamped by the context capacity and reached.
     ContextFull,
-    /// The loop guard ended a repeating reply (D033); reported like the length limit.
+    /// The loop guard ended a repeating reply; reported like the length limit.
     Repetition,
     ToolCalls,
 }
@@ -285,7 +288,7 @@ pub struct Usage {
     pub cached: u32,
     pub output: u32,
     pub reasoning: u32,
-    /// Speculative decoding (006): drafted, accepted, verify passes; `None` without a verify.
+    /// Speculative decoding: drafted, accepted, verify passes; `None` without a verify.
     /// mrun's metadata only (`x-mrun-speculation`, the closing `: mrun` comment).
     pub speculation: Option<[u32; 3]>,
 }
@@ -318,7 +321,7 @@ pub enum GenEvent {
         input: u32,
         cached: u32,
         max_tokens: u32,
-        /// The cache's miss report (003), when the server keeps a cache.
+        /// The cache's miss report, when the server keeps a cache.
         miss: Option<MissReport>,
     },
     ReasoningDelta(String),
@@ -364,9 +367,9 @@ pub enum ErrorKind {
     /// `ContextLengthExceeded`).
     Overloaded,
     PayloadTooLarge,
-    /// The loopback Host/Origin guard refused the request (FR-012).
+    /// The loopback Host/Origin guard refused the request.
     Forbidden,
-    /// No or a wrong bearer token (the remote agent, 013 FR-008).
+    /// No or a wrong bearer token (the remote agent).
     Unauthorized,
     Internal,
 }
@@ -379,6 +382,8 @@ pub struct ApiError {
     pub param: Option<String>,
     /// Seconds for `retry-after`, clamped to 1–60.
     pub retry_after: Option<u64>,
+    /// The same request fails the same way: clients are told not to retry it.
+    pub permanent: bool,
 }
 
 impl ApiError {
@@ -388,6 +393,14 @@ impl ApiError {
             message: message.into(),
             param: None,
             retry_after: None,
+            permanent: matches!(
+                kind,
+                ErrorKind::InvalidRequest
+                    | ErrorKind::ContextLengthExceeded
+                    | ErrorKind::PayloadTooLarge
+                    | ErrorKind::Forbidden
+                    | ErrorKind::Unauthorized
+            ),
         }
     }
 

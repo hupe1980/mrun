@@ -1,7 +1,8 @@
 <script lang="ts">
-  // Chat with the served model through the public Messages API, as any agent would (FR-007).
+  // Chat with the served model through the public Messages API, as any agent would.
   // A flat list of chats, a reply that streams and stops on Esc keeping what arrived, a stats
-  // line under each reply, and the inspector for the system prompt and sampling (FR-010a).
+  // line under each reply, and the inspector for the system prompt and sampling.
+  import { here } from "../lib/machine";
   import { onMount, tick } from "svelte";
   import SkillReview from "../components/SkillReview.svelte";
   import Attachments from "../components/Attachments.svelte";
@@ -11,7 +12,7 @@
   import ToolsPicker from "../components/ToolsPicker.svelte";
   import { ask as confirmAction, asking } from "../lib/ask.svelte";
   import { readSkill } from "../lib/skill";
-  import { blocks, fence, readAttachment } from "../lib/attach";
+  import { blocks, fence, keepResult, readAttachment, resultContent } from "../lib/attach";
   import { promptFit, type Fit, host, streamMessages } from "../lib/api";
   import { exportMarkdown, searchHit, tokens } from "../lib/format";
   import { copyText } from "../lib/clipboard";
@@ -43,9 +44,9 @@
   let currentId = $state(chats[0]!.id);
   let query = $state("");
   let streaming = $state<AbortController | null>(null);
-  /** The running reply, so Edit and Regenerate can stop it and wait (019 FR-004). */
+  /** The running reply, so Edit and Regenerate can stop it and wait. */
   let running: Promise<void> | null = null;
-  /** The served model reads images (009, `/v1/models` `input_modalities`). */
+  /** The served model reads images (`/v1/models` `input_modalities`). */
   let vision = $state(false);
 
   let picker: HTMLInputElement | undefined = $state();
@@ -54,17 +55,17 @@
   let defaults = $state<Record<string, any>>({ temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0 });
   let thinkingFamily = $state(false);
   let scroller: HTMLElement | undefined = $state();
-  /** Tools (028): the picker, the calls waiting for the user, and whether a reply's tools run. */
+  /** Tools: the picker, the calls waiting for the user, and whether a reply's tools run. */
   let toolsOpen = $state(false);
   let toolsBusy = $state(false);
   const decisions = new Map<string, (d: Decision) => void>();
   type Decision = "once" | "always" | "deny" | "retry" | "continue";
-  /** The most tool rounds one reply may take (FR-005). */
+  /** The most tool rounds one reply may take. */
   const ROUNDS = 20;
   let composer: HTMLTextAreaElement | undefined = $state();
 
   const current = $derived(chats.find((c) => c.id === currentId) ?? chats[0]!);
-  // Titles and message text, with the matching excerpt (020 FR-010).
+  // Titles and message text, with the matching excerpt.
   const visible = $derived(
     chats
       .map((c) => ({ c, hit: searchHit(c, query) }))
@@ -205,7 +206,7 @@
     composer?.focus();
   }
 
-  // The privacy line names the remote hosts this chat's tools reach (FR-008).
+  // The privacy line names the remote hosts this chat's tools reach.
   $effect(() => {
     tools.hosts = toolsOn
       .map((n) => tools.server(n))
@@ -298,7 +299,7 @@
         content: m.tools.map((t) => ({
           type: "tool_result",
           tool_use_id: t.id,
-          content: t.result ?? "The call did not run.",
+          content: resultContent(t, vision),
           is_error: t.state !== "done",
         })),
       },
@@ -384,7 +385,7 @@
     return running;
   }
 
-  /** Replies, runs the tools a reply calls (each allowed first), and replies again (FR-005). */
+  /** Replies, runs the tools a reply calls (each allowed first), and replies again. */
   async function converse(chat: Chat, submission?: Submission) {
     const target = destination;
     for (let round = 1; ; round++) {
@@ -450,8 +451,8 @@
         if (d === "always") chat.always = [...(chat.always ?? []), call.name];
         for (;;) {
           call.state = "running";
-          const r = await host.mcpCall(found.server.name, found.tool, call.input).catch((e) => ({ text: String((e as Error).message), is_error: true, denials: [] }));
-          call.result = r.text;
+          const r = await host.mcpCall(found.server.name, found.tool, call.input).catch((e) => ({ text: String((e as Error).message), is_error: true, images: [], denials: [] }));
+          keepResult(chat.messages, call, r.text, r.images);
           call.denials = r.denials;
           call.state = r.is_error ? "failed" : "done";
           if (!toolsBusy) return false;
@@ -516,7 +517,7 @@
             first ??= performance.now();
             thinkStart ??= performance.now();
             msg.reasoning_started ??= Date.now();
-            // mrun streams one delta per token (019 research R2).
+            // mrun streams one delta per token.
             msg.reasoning_tokens = (msg.reasoning_tokens ?? 0) + 1;
             msg.reasoning = (msg.reasoning ?? "") + ev.text;
             break;
@@ -768,7 +769,7 @@
     {#if keep === false}<p class="hint">Chats are not kept. Settings › General changes this.</p>{/if}
   </nav>
 
-  <!-- Files dropped anywhere on the conversation are attached (020 FR-001). -->
+  <!-- Files dropped anywhere on the conversation are attached. -->
   <section
     class="conversation"
     class:dragging
@@ -802,6 +803,7 @@
               oncancel={cancelEdit}
               onregenerate={() => void regenerate()}
               tools={toolsOn}
+              {vision}
               ondecide={onDecide}
               onallow={(id, i) => void onAllow(id, i)}
             />
@@ -813,7 +815,7 @@
     {#if ask}
       <div class="ask" role="group" aria-label="Keep chats">
         <Symbol name="lock" size={14} />
-        <span>Keep chats on this Mac?</span>
+        <span>Keep chats on {here}?</span>
         <button class="btn" onclick={() => choose(false)}>Don’t Keep</button>
         <button class="btn primary" onclick={() => choose(true)}>Keep</button>
       </div>

@@ -1,29 +1,38 @@
 // Confirmations in the window's own sheet: the native window's webview has no `confirm()` (it
 // returns false at once), so every question goes through here, in the browser too.
 
-export interface Question {
-  title: string;
+interface Options {
   detail?: string;
-  /** The confirming button's label, e.g. "Eject". */
-  ok: string;
-  /** Red, for what cannot be undone or ends something others use. */
+  /** For what cannot be undone or ends something others use: red, and Enter cancels. */
   destructive?: boolean;
-  answer: (yes: boolean) => void;
+}
+
+export interface Question extends Options {
+  title: string;
+  /** The buttons after Cancel, the main one last, e.g. "Eject". */
+  choices: string[];
+  /** The button picked; `null` on Cancel or Esc. */
+  answer: (choice: string | null) => void;
 }
 
 export const asking = $state<{ question: Question | null }>({ question: null });
 
-/** Asks and resolves `true` on the confirming button, `false` on Cancel or Esc. */
-export function ask(title: string, ok: string, options: { detail?: string; destructive?: boolean } = {}): Promise<boolean> {
+/** Asks and resolves the button picked, `null` on Cancel or Esc. */
+export function choose(title: string, choices: string[], options: Options = {}): Promise<string | null> {
   return new Promise((resolve) => {
     asking.question = {
       title,
-      ok,
+      choices,
       ...options,
-      answer: (yes) => {
+      answer: (choice) => {
         asking.question = null;
-        resolve(yes);
+        resolve(choice);
       },
     };
   });
+}
+
+/** Asks and resolves `true` on the confirming button, `false` on Cancel or Esc. */
+export async function ask(title: string, ok: string, options: Options = {}): Promise<boolean> {
+  return (await choose(title, [ok], options)) !== null;
 }

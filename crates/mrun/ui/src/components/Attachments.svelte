@@ -1,6 +1,6 @@
 <script lang="ts">
-  // Files waiting to be sent (020 US1): name and token count, each removable; refusals stay in
-  // view with their reason until dismissed (SC-003: never silent).
+  // Files waiting to be sent: name and token count, each removable; refusals stay in
+  // view with their reason until dismissed (never silent).
   import { tokens } from "../lib/format";
   import type { Attachment } from "../lib/types";
   import Symbol from "./Symbol.svelte";

@@ -1,4 +1,4 @@
-//! Cost guards inside the pod (013 FR-010): the agent stops its own pod after the idle period
+//! Cost guards inside the pod: the agent stops its own pod after the idle period
 //! (no request running or started) and after the maximum runtime (running responses get up to
 //! [`GRACE`] to finish), through the v2 pod action with the pod-scoped key RunPod injects.
 

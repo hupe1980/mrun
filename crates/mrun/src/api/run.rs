@@ -1,13 +1,13 @@
 //! One API request end to end: render, splice, admit, generate, parse, and stream `GenEvent`s
-//! to the encoder, with the queue deadline and cancellation (002 FR-009–FR-011). Keepalives are
-//! the stream writer's: they follow the bytes sent (D033).
+//! to the encoder, with the queue deadline and cancellation. Keepalives are
+//! the stream writer's: they follow the bytes sent.
 //!
 //! The request runs on the engine worker; a tokio task relays its events and keeps the
-//! request's tracker entry and metrics (012). When the response is dropped (client gone,
+//! request's tracker entry and metrics. When the response is dropped (client gone,
 //! streaming or not) the relay cancels the request, whether it is still queued, prefilling or
 //! generating. Only non-streaming requests have a queue deadline: streaming ones receive
-//! keepalives while they wait (D052). A reply that ends with EOS is recorded in the splice
-//! ledger (D030).
+//! keepalives while they wait. A reply that ends with EOS is recorded in the splice
+//! ledger.
 
 use crate::api::log;
 use crate::api::metrics::Outcome;
@@ -18,8 +18,8 @@ use crate::api::model::{
 use crate::api::sessions::{Fingerprint, Finished};
 use crate::api::status::{Entry, Phase, Round, Rounds, Stage, Tracker};
 use crate::cache::miss::MissReport;
-use crate::chat::constrain;
-use crate::chat::hook::{Arm, Constraint, RequestHook, SingleCall};
+use crate::chat::constrain::{self, STRICT};
+use crate::chat::hook::{Arm, Constraint, RequestHook, SingleCall, ThinkingBudget};
 use crate::chat::render::{self, RenderContext};
 use crate::chat::splice::{self, Ledger, Reply, ReplyParts, Spliced};
 use crate::chat::syntax::registry::ChatSyntax;
@@ -37,7 +37,7 @@ use tokio::sync::mpsc;
 /// Silence after which a keepalive is sent, in every phase.
 pub const KEEPALIVE: Duration = Duration::from_secs(10);
 /// The most output a request without a limit gets, below the remaining capacity, in all three
-/// APIs (D052; `--max-output` replaces it). Anthropic requires `max_tokens`; mrun accepts its
+/// APIs (`--max-output` replaces it). Anthropic requires `max_tokens`; mrun accepts its
 /// absence (documented leniency).
 pub const DEFAULT_MAX_OUTPUT: u32 = 32_768;
 
@@ -50,7 +50,7 @@ pub struct Turn {
     /// The client sent the limit (only then is clamping it worth a warning).
     pub explicit_max: bool,
     pub warnings: Vec<Warning>,
-    /// Prompt tokens taken from earlier replies (D030).
+    /// Prompt tokens taken from earlier replies.
     pub spliced: u32,
 }
 
@@ -71,7 +71,7 @@ impl Timing {
     }
 }
 
-/// The model id responses report: the requested one (D033), else the served model's.
+/// The model id responses report: the requested one, else the served model's.
 pub fn model_id(loaded: &Loaded, request: &ChatRequest) -> String {
     if request.model.is_empty() {
         loaded.model_id.clone()
@@ -116,7 +116,7 @@ pub async fn start(
         (capacity - prompt_tokens).min(args.max_output.unwrap_or(DEFAULT_MAX_OUTPUT).max(1))
     });
     // A non-streaming request has no keepalive to hold its client: refuse it now when it
-    // would wait past the deadline (D052).
+    // would wait past the deadline.
     let queue = loaded.handle.queue();
     if !request.stream && queue.estimated_wait() > timing.queue_wait {
         let retry = queue.estimated_wait().as_secs();
@@ -277,42 +277,51 @@ pub(super) async fn prepare_inner(
     .map_err(|_| ApiError::new(ErrorKind::Internal, "rendering failed"))?
 }
 
-/// The decode hook: the answer grammar (`required`/named calls, JSON formats), the `none` ban,
-/// a single call when parallel calls are off, and `ignore_eos`. A grammar that fails to compile
-/// leaves the request unconstrained (logged `unenforced` with the field).
+/// The decode hook: the grammar (`required`/named calls, JSON formats, `strict` tools), the
+/// `none` ban, a single call when parallel calls are off, the thinking budget and `ignore_eos`.
+/// A request whose grammar does not compile is unconstrained (logged `unenforced` with the
+/// fields).
 fn hook(loaded: &Loaded, request: &ChatRequest, reasoning_open: bool) -> RequestHook {
     let tokenizer = &loaded.tokenizer;
+    let (open, end) = (
+        tokenizer.token_id("<think>"),
+        tokenizer.token_id("</think>"),
+    );
+    let call = tokenizer
+        .token_id(constrain::OPENER)
+        .zip(tokenizer.token_id(constrain::CLOSER));
     let mut constraint = None;
     let mut ban = None;
     if let Some(env) = loaded.grammar.clone() {
-        let plan = constrain::plan(request, loaded.syntax, &env);
-        for path in &plan.unenforced {
-            log::unenforced(path);
+        let mut plan = constrain::plan(request, loaded.syntax, &env, true);
+        // An error can quote the schema: log the fields only.
+        let compile = |plan: &constrain::Plan| {
+            let lark = plan.answer.as_deref().or(plan.call.as_deref())?;
+            env.matcher(lark).ok()
+        };
+        let mut grammar = compile(&plan);
+        if grammar.is_none() && plan.fields.contains(&STRICT) {
+            // One strict schema must not cost the tool choice or the response format.
+            log::unenforced(STRICT);
+            plan = constrain::plan(request, loaded.syntax, &env, false);
+            plan.fields.retain(|field| *field != STRICT);
+            grammar = compile(&plan);
         }
-        let answer = plan
-            .answer
-            .as_deref()
-            .and_then(|lark| match env.matcher(lark) {
-                Ok(matcher) => Some(matcher),
-                // The error can quote the schema: log the field only (FR-014).
-                Err(_) => {
-                    log::unenforced(plan.answer_field);
-                    None
-                }
-            });
-        let (open, end) = (
-            tokenizer.token_id("<think>"),
-            tokenizer.token_id("</think>"),
-        );
+        if grammar.is_none() {
+            plan.fields.iter().for_each(|field| log::unenforced(field));
+        }
         let thinking = request.reasoning.is_on() && loaded.supports_thinking;
         let arm = match (reasoning_open, thinking, open, end) {
+            _ if plan.call.is_some() => {
+                call.map_or(Arm::Now, |(open, close)| Arm::EachCall { open, close })
+            }
             (true, _, _, Some(end)) => Arm::AfterReasoning { end },
             (false, true, Some(open), Some(end)) => Arm::OptionalThink { open, end },
             _ => Arm::Now,
         };
-        constraint = answer.map(|answer| Constraint {
+        constraint = grammar.map(|grammar| Constraint {
             env: env.clone(),
-            answer,
+            grammar,
             arm,
         });
         ban = plan
@@ -336,17 +345,34 @@ fn hook(loaded: &Loaded, request: &ChatRequest, reasoning_open: bool) -> Request
             }
             SingleCall { closer, eos_only }
         });
-    if let ReasoningCtl::On {
-        budget: Some(_), ..
-    } = request.reasoning
-    {
-        log::unenforced("thinking.budget_tokens");
-    }
-    RequestHook::new(request.ignore_eos, constraint, ban, single_call)
+    // A budget that cannot end the reasoning before the output limit does (Claude Code's
+    // default is one below it) needs no mask, which would turn speculation off.
+    let budget = match (request.reasoning, open, end) {
+        (ReasoningCtl::On { budget: Some(left) }, Some(open), Some(end))
+            if loaded.supports_thinking
+                && request
+                    .max_output_tokens
+                    .is_none_or(|max| left.saturating_add(1) < max) =>
+        {
+            let mut end_only = TokenMask::none_allowed(tokenizer.vocab_size());
+            end_only.allow(end);
+            Some(ThinkingBudget {
+                open,
+                ends: [Some(end), call.map(|c| c.0)],
+                end_only,
+                left,
+                thinking: reasoning_open,
+            })
+        }
+        _ => None,
+    };
+    let mut hook = RequestHook::new(request.ignore_eos, constraint, ban, single_call);
+    hook.budget = budget;
+    hook
 }
 
-/// The tool-call delimiters of the model's syntax, and its reasoning's, for the loop guard
-/// (D052); `thinking`: the prompt opened the reasoning.
+/// The tool-call delimiters of the model's syntax, and its reasoning's, for the loop guard;
+/// `thinking`: the prompt opened the reasoning.
 fn call_fence(loaded: &Loaded, thinking: bool) -> Option<CallFence> {
     let token = |text: &str| loaded.tokenizer.token_id(text);
     Some(CallFence {
@@ -383,7 +409,7 @@ fn rejected(rejection: Rejection) -> ApiError {
 fn failed(failure: Failure) -> ApiError {
     match failure {
         Failure::OutOfMemory(message) => ApiError::new(ErrorKind::ContextLengthExceeded, message),
-        // A broken image (009) is the client's: the header read but the pixels did not.
+        // A broken image is the client's: the header read but the pixels did not.
         Failure::Image(message) => ApiError::invalid(message, "messages"),
         other => ApiError::new(ErrorKind::Internal, other.to_string()),
     }
@@ -414,7 +440,7 @@ struct Relay {
     tx: mpsc::Sender<GenEvent>,
     parser: Box<dyn crate::chat::syntax::SyntaxParser>,
     api: ApiKind,
-    /// Streaming requests have no queue deadline (D052).
+    /// Streaming requests have no queue deadline.
     stream: bool,
     requested_max: u32,
     prompt_tokens: u32,
@@ -428,7 +454,7 @@ struct Relay {
     generating: bool,
     rounds: Option<Rounds>,
     miss: Option<MissReport>,
-    /// What session replay keeps of the request (025).
+    /// What session replay keeps of the request.
     replay: Option<Finished>,
     spliced: u32,
     record: Option<Recording>,
@@ -470,7 +496,7 @@ impl Relay {
         let mut started = false;
         let mut stage = self.tracker.watch_stage();
         loop {
-            // Shutting down: a request that has not started ends now (D052).
+            // Shutting down: a request that has not started ends now.
             if *stage.borrow_and_update() != Stage::Serving && !started {
                 ticket.cancel();
                 return self.fail(shutting_down()).await;
@@ -700,7 +726,7 @@ impl Relay {
     /// events on; with a single call allowed, nothing after its end.
     async fn forward(&mut self, out: ParseOut, ticket: &Ticket) -> bool {
         for entry in &out.logs {
-            // Names come from the model's output: log the field only (FR-014).
+            // Names come from the model's output: log the field only.
             match entry {
                 ParseLog::ToolUnknown(_) => log::unenforced("tools"),
             }
@@ -729,7 +755,7 @@ impl Relay {
                     if let Some(call) = self.reply.calls.last_mut() {
                         call.1 = raw_args.clone();
                     }
-                    // Anthropic shows a call whose arguments do not parse as text (FR-004).
+                    // Anthropic shows a call whose arguments do not parse as text.
                     if self.api == ApiKind::Messages && !*valid {
                         let text = self.reply.calls.pop().map(|c| c.1).unwrap_or_default();
                         self.reply.text.push_str(&text);

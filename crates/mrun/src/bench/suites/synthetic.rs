@@ -1,4 +1,4 @@
-//! Synthetic prefill and decode cells (005 FR-001, FR-004, FR-007, FR-014): prompts of 1K, 8K
+//! Synthetic prefill and decode cells: prompts of 1K, 8K
 //! and 32K tokens and the common maximum context, each starting with a per-repetition nonce so
 //! no cache can serve it, one warm-up then the repetitions; temperature 0 and a fixed output
 //! length with ignore-EOS where supported. The maximum context is timed once ([`MAX_REPS`]). One
@@ -7,7 +7,7 @@
 //!
 //! Prompts are common English words, one token each in the usual BPE vocabularies; a one-word
 //! calibration request measures the system's template overhead so prompts land on their size.
-//! Truncation (D038): the warm-up carries the canary, each repetition does not; a repetition
+//! Truncation: the warm-up carries the canary, each repetition does not; a repetition
 //! whose count is not a canary below the warm-up's was truncated and gives no sample (see
 //! `bench::canary`). Short replies (no ignore-EOS) are counted, not hidden.
 
@@ -29,7 +29,7 @@ const WORDS: [&str; 32] = [
     "had", "they", "you", "were", "their",
 ];
 
-/// Repetitions of the maximum-context cell, whatever `--reps` asks (022 R7): at about 262K tokens
+/// Repetitions of the maximum-context cell, whatever `--reps` asks: at about 262K tokens
 /// one repetition takes about half an hour and is an average in itself.
 pub const MAX_REPS: u32 = 1;
 

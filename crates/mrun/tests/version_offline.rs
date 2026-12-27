@@ -1,4 +1,4 @@
-//! `mrun --version` works without a network (008 FR-004, FR-011): it is embedded at build time,
+//! `mrun --version` works without a network: it is embedded at build time,
 //! so the binary prints it with networking unavailable (`unshare -rn` where permitted).
 
 use std::process::Command;
@@ -19,7 +19,7 @@ fn version_prints_without_a_network() {
         text.starts_with(&format!("mrun {}", env!("CARGO_PKG_VERSION"))),
         "{text}"
     );
-    // The engine, its kernels and the NAX state (022 contract `cli-output`); no MLX wording.
+    // The engine, its kernels and the NAX state (contract `cli-output`); no MLX wording.
     if cfg!(feature = "engine") {
         assert!(text.contains(" nuvec "), "{text}");
         assert!(

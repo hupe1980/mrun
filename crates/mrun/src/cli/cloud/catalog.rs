@@ -1,11 +1,11 @@
-//! Curated models for remote mode (013 FR-006, research R12): weights size (Hugging Face API,
+//! Curated models for remote mode: weights size (Hugging Face API,
 //! 2026-10-19), an estimate of KV bytes per token, the context vLLM is started with, and the
 //! vLLM tool and reasoning parsers. The fit rule: weights + 64K tokens of KV + 2 GiB of
 //! activations within 90 % of the GPU's memory (vLLM's `--gpu-memory-utilization 0.9`).
 
 use mrun_runpod::{CloudType, GpuType};
 
-/// Tokens of KV every curated model must hold (Claude Code's and OpenCode's minimum, 004).
+/// Tokens of KV every curated model must hold (Claude Code's and OpenCode's minimum).
 pub const FIT_TOKENS: u64 = 65_536;
 const GIB: f64 = (1u64 << 30) as f64;
 const OVERHEAD_GIB: f64 = 2.0;
@@ -81,7 +81,7 @@ pub const OFFERS: [Offer; 6] = [
         repo: "Qwen/Qwen3-Coder-Next-FP8",
         weights_bytes: 80_380_000_000,
         kv_bytes_per_token: 24_576,
-        // 64K is what passed the client gate (R15); a 131K start failed in engine init on a
+        // 64K is what passed the client gate; a 131K start failed in engine init on a
         // 96 GB card (2026-10-19, root cause not captured).
         max_model_len: 65_536,
         tool_parser: "qwen3_coder",
@@ -129,6 +129,8 @@ pub const OFFERS: [Offer; 6] = [
         vllm_env: &[
             ("VLLM_PLE_CPU_OFFLOAD", "1"),
             ("VLLM_PLE_OFFLOAD_READY_TIMEOUT", "1800"),
+            // Moving the table to host RAM logs nothing for minutes.
+            ("MRUN_LOAD_STALL", "30m"),
         ],
         vllm_args: &[
             "--distributed-executor-backend",
@@ -192,29 +194,6 @@ pub fn fitting<'a>(
         let sold_out = |g: &GpuType| any_stock && g.stock(cloud).is_none();
         sold_out(a.0).cmp(&sold_out(b.0)).then(a.1.total_cmp(&b.1))
     });
-    out
-}
-
-/// In-stock alternatives for `offer` after `failed` (in `cloud`) could not be rented: every GPU
-/// that fits, in either cloud, that reports stock, cheapest first, without the one that failed.
-/// Same-class cards (other variants of a 96 GB card, the other cloud) usually come first because
-/// they cost less than the next larger GPU.
-pub fn alternatives<'a>(
-    offer: &Offer,
-    gpus: &'a [GpuType],
-    failed: &str,
-    cloud: CloudType,
-) -> Vec<(&'a GpuType, CloudType, f64)> {
-    let mut out: Vec<(&GpuType, CloudType, f64)> = [CloudType::Secure, CloudType::Community]
-        .into_iter()
-        .flat_map(|c| {
-            gpus.iter()
-                .filter(move |g| g.is_nvidia() && offer.fits(g) && g.stock(c).is_some())
-                .filter(move |g| !(c == cloud && (g.id == failed || g.display_name == failed)))
-                .filter_map(move |g| g.price(c).map(|p| (g, c, p)))
-        })
-        .collect();
-    out.sort_by(|a, b| a.2.total_cmp(&b.2));
     out
 }
 
@@ -292,42 +271,5 @@ mod tests {
         assert!(!flash.fits(&h200), "NVFP4 experts need Blackwell");
         assert!(!flash.fits(&h100));
         assert_eq!(flash.disk_gb(), 224, "the download holds the whole table");
-    }
-
-    #[test]
-    fn sold_out_alternatives_include_the_same_card_in_the_other_cloud() {
-        use mrun_runpod::Stock;
-        let stocked = |mut g: GpuType, secure: Option<&str>, community: Option<&str>| {
-            g.secure_stock = secure.map(|s| Stock {
-                stock_status: Some(s.into()),
-            });
-            g.community_stock = community.map(|s| Stock {
-                stock_status: Some(s.into()),
-            });
-            g
-        };
-        let offer = Offer {
-            weights_bytes: 80_400_000_000,
-            kv_bytes_per_token: 24_576,
-            ..STUB
-        };
-        let gpus = vec![
-            stocked(gpu("RTX PRO 6000", 96, 2.49, 1.69), Some("Medium"), None),
-            stocked(gpu("RTX PRO 6000 WK", 96, 2.59, 1.69), None, Some("Low")),
-            stocked(gpu("H200 SXM", 141, 5.29, 3.59), Some("Medium"), None),
-            stocked(gpu("RTX 4090", 24, 0.89, 0.34), Some("High"), Some("High")),
-        ];
-        let alt = alternatives(&offer, &gpus, "NVIDIA RTX PRO 6000", CloudType::Secure);
-        let names: Vec<_> = alt
-            .iter()
-            .map(|(g, c, _)| (g.display_name.as_str(), *c))
-            .collect();
-        assert_eq!(
-            names,
-            [
-                ("RTX PRO 6000 WK", CloudType::Community),
-                ("H200 SXM", CloudType::Secure)
-            ]
-        );
     }
 }

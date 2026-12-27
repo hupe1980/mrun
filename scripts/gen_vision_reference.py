@@ -1,4 +1,4 @@
-"""Vision tower reference from mlx-vlm for `crates/mrun-engine/tests/vision.rs` (009 SC-001).
+"""Vision tower reference from mlx-vlm for `crates/mrun-engine/tests/vision.rs`.
 
 Run with mlx-vlm 0.7.12 on MLX 0.32.4, from the repository root:
 
