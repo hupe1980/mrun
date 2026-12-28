@@ -61,8 +61,8 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 # procage cages the local MCP servers mrun's chats start (Seatbelt on macOS, Landlock on Linux);
 # pageon is the `browser` feature.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-procage = { version = "=0.16.0", features = ["tokio"] }
-pageon = { version = "=0.14.0", optional = true }
+procage = { version = "=0.17.1", features = ["tokio"] }
+pageon = { version = "=0.15.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tao = { version = "0.37.2", optional = true }

@@ -28,14 +28,15 @@ pub const RING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 
 /// and encrypted unless the pool is `unencrypted`, its host's choice (constitution IV). The host
 /// passes the mode to every stage, so all ranks agree.
 ///
-/// [`RING_TIMEOUT`] also bounds nuvec's wait for the other ranks, a day too long when one never
-/// comes; so this returns once `give_up` says so, and leaves that wait to its own thread.
+/// The ring must form within `wait`. nuvec's wait cannot be interrupted, so it runs on its own
+/// thread, and this returns early once `stopped` says so.
 pub fn connect(
     nodes: &[Vec<String>],
     rank: usize,
     secret: &[u8; 32],
     unencrypted: bool,
-    give_up: impl Fn() -> bool,
+    wait: std::time::Duration,
+    stopped: impl Fn() -> bool,
 ) -> Result<Pipe, String> {
     let (nodes, secret) = (nodes.to_vec(), *secret);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -45,14 +46,17 @@ pub fn connect(
             rank,
             &secret,
             !unencrypted,
+            wait,
             RING_TIMEOUT,
         ));
     });
     loop {
         match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok(pipe) => return pipe.map_err(|e| e.to_string()),
-            Err(RecvTimeoutError::Timeout) if !give_up() => {}
-            Err(_) => return Err("the ring between the Macs did not form".into()),
+            Ok(pipe) => {
+                return pipe.map_err(|e| format!("the ring between the Macs did not form: {e}"));
+            }
+            Err(RecvTimeoutError::Timeout) if !stopped() => {}
+            Err(_) => return Err("the ring between the Macs was given up".into()),
         }
     }
 }
@@ -479,8 +483,8 @@ mod tests {
                 std::thread::spawn(move || {
                     // Run these test ranks on CPU threads. GPU ranks use separate processes.
                     mrun_engine::tensor::use_device(mrun_engine::tensor::Device::Cpu);
-                    let got =
-                        Pipe::connect(&nodes, rank, &[7; 32], modes[rank], timeout).map(|pipe| {
+                    let got = Pipe::connect(&nodes, rank, &[7; 32], modes[rank], timeout, timeout)
+                        .map(|pipe| {
                             let got = if rank == 0 {
                                 pipe.send_words(&[1, 2, 3, 4]).map(|()| Vec::new())
                             } else {
@@ -512,9 +516,12 @@ mod tests {
     #[test]
     fn a_ring_whose_other_end_never_comes_is_given_up() {
         let start = std::time::Instant::now();
-        let give_up = || start.elapsed() > std::time::Duration::from_millis(300);
-        let e = connect(&ports(), 0, &[7; 32], false, give_up).unwrap_err();
+        let short = std::time::Duration::from_millis(300);
+        let e = connect(&ports(), 0, &[7; 32], false, short, || false).unwrap_err();
         assert!(e.contains("did not form"), "{e}");
+        let stopped = || start.elapsed() > short;
+        let e = connect(&ports(), 0, &[7; 32], false, RING_TIMEOUT, stopped).unwrap_err();
+        assert!(e.contains("given up"), "{e}");
     }
 
     #[test]

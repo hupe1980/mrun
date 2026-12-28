@@ -309,7 +309,7 @@ fn has_weights(dir: &Path) -> bool {
 }
 
 /// `repo` as `mrun pull` stored it.
-fn in_mrun_store(repo: &str) -> Option<PathBuf> {
+pub fn in_mrun_store(repo: &str) -> Option<PathBuf> {
     let home = std::env::var_os("MRUN_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".mrun")))?;
@@ -345,6 +345,11 @@ pub fn hf_snapshot(repo: &str) -> Option<PathBuf> {
 
 /// Loads a real model on Metal with mrun's own calibration file (the chunk plan mrun uses).
 pub fn load_real(dir: &Path) -> NuvecEngine {
+    load_real_with(dir, None)
+}
+
+/// [`load_real`] with the drafter in `drafter`.
+pub fn load_real_with(dir: &Path, drafter: Option<PathBuf>) -> NuvecEngine {
     let identity = mrun_engine::identity::identify(
         dir,
         &mrun_engine::calibration::default_path()
@@ -359,6 +364,7 @@ pub fn load_real(dir: &Path) -> NuvecEngine {
             identity,
             calibration: mrun_engine::calibration::default_path(),
             no_vision: std::env::var("MRUN_TEST_NO_VISION").is_ok(),
+            drafter,
             ..LoadOptions::default()
         },
     )

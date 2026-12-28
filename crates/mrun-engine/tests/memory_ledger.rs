@@ -64,3 +64,48 @@ fn the_allocator_holds_what_the_ledger_counts() {
         e.drop_checkpoint(checkpoint.id);
     }
 }
+
+/// A long prompt read beside a drafter, then drafted rounds: the allocator's peak stays within what
+/// the budget set aside for state, scratch and the drafter.
+#[test]
+#[ignore = "about a minute on the GPU: Qwen3.5-9B with its pulled drafter"]
+fn a_drafted_32k_prompt_stays_in_its_budget() {
+    let pulled = |repo| common::in_mrun_store(repo).unwrap_or_else(|| panic!("pull {repo} first"));
+    let drafter = pulled("z-lab/Qwen3.5-9B-DFlash");
+    let mut e = common::load_real_with(&pulled("mlx-community/Qwen3.5-9B-4bit"), Some(drafter));
+    let drafter = e.info().drafter.clone().expect("a drafter");
+    e.set_limit(33_000).unwrap();
+    memory::clear_cache();
+    let loaded = memory::active_allocated();
+    memory::reset_peak();
+    let tokens: Vec<u32> = (0..32_768)
+        .map(|i| 1000 + (i * 7919 + 13) % 30_000)
+        .collect();
+    common::prefill_plan(&mut e, &tokens[..32_767], None);
+    let read = memory::peak_allocated() - loaded;
+    let mut last = tokens[32_767];
+    let mut drafted = 0;
+    for _ in 0..16 {
+        let draft = e.draft(last, 3).unwrap();
+        drafted += draft.len();
+        let kept = e.verify(last, &draft, &Sampling::GREEDY).unwrap();
+        last = *kept.tokens.last().unwrap();
+    }
+    assert!(drafted > 0, "the drafter proposed nothing");
+    let peak = memory::peak_allocated() - loaded;
+    let budget = e.budget();
+    let planned = e.allocated() + budget.scratch;
+    let total = budget.weights + planned;
+    eprintln!(
+        "peak above the loaded model: {} MiB read, {} MiB with drafts; state {} MiB + scratch {} MiB \
+         planned; drafter context {} MiB; whole plan {} MiB, {:.1} % above the peak",
+        read >> 20,
+        peak >> 20,
+        e.allocated() >> 20,
+        budget.scratch >> 20,
+        drafter.context_bytes >> 20,
+        total >> 20,
+        (planned as f64 - peak as f64) / (budget.weights + peak) as f64 * 100.0,
+    );
+    assert!(peak <= planned, "{peak} bytes held, {planned} planned");
+}

@@ -7,7 +7,6 @@ mod common;
 #[cfg(feature = "engine")]
 mod decoder;
 #[cfg(feature = "engine")]
-mod delta_blocks;
 #[cfg(feature = "engine")]
 pub mod dflash;
 #[cfg(feature = "engine")]

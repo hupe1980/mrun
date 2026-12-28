@@ -435,18 +435,20 @@ impl std::fmt::Debug for Pipe {
 
 impl Pipe {
     /// Connects rank `rank` of the ring over `nodes` (one address list per rank, in stage
-    /// order), sealing every frame when `encrypt` (every rank must agree). Every transfer fails
-    /// after `timeout` without progress from its peer, and a peer gone without closing (asleep,
-    /// unplugged) within about 15 s (nuvec's keepalive).
+    /// order), sealing every frame when `encrypt` (every rank must agree). The ring must form
+    /// within `connect`. Every transfer fails after `timeout` without progress from its peer, and
+    /// a peer gone without closing (asleep, unplugged) within about 15 s (nuvec's keepalive).
     pub fn connect(
         nodes: &[Vec<String>],
         rank: usize,
         key: &[u8],
         encrypt: bool,
+        connect: std::time::Duration,
         timeout: std::time::Duration,
     ) -> Result<Self> {
         let options = nv::distributed::Options::default()
             .timeout(timeout)
+            .connect_timeout(connect)
             .key(key)
             .encrypt(encrypt);
         Ok(Self {
@@ -1030,65 +1032,14 @@ pub mod memory {
     }
 
     /// Returns freed buffers to the system. On CUDA the cache keeps up to its limit, which the
-    /// scratch figure counts, unless [`Trim`] says that it is full of blocks nothing asks for.
+    /// scratch figure counts.
     pub fn clear_cache() {
-        if let Some(stats) = memory::cuda_stats() {
-            let limit = memory::stats().cache_limit;
-            let full = stats.cached_bytes > limit / 8 * 7;
-            if TRIM.with_borrow_mut(|trim| trim.due(full, stats.system_allocations)) {
-                memory::set_cache_limit(limit / 2);
-                memory::set_cache_limit(limit);
-            }
+        if memory::cuda_stats().is_some() {
             return;
         }
         // CPU streams on a Metal Mac also use the shared buffer allocator. Retaining
         // oversized free blocks here can exceed the transient bound on the next KV move.
         memory::clear_cache();
-    }
-
-    thread_local! {
-        static TRIM: std::cell::RefCell<Trim> = const { std::cell::RefCell::new(Trim::new()) };
-    }
-
-    /// When to halve nuvec's CUDA cache. At its limit nuvec waits for the GPU on every buffer it
-    /// frees, and gives back blocks that the next step allocates again: after a checkpoint went, each
-    /// later step of Qwen3.6 on an L40S took twice as long. Halving costs one wait and new
-    /// allocations, so it runs only while steps allocate, and ever more rarely when that goes on.
-    #[derive(Debug)]
-    struct Trim {
-        allocations: u64,
-        /// Looks until the next halving may run, and how many follow the one after it.
-        wait: u32,
-        next: u32,
-    }
-
-    impl Trim {
-        const fn new() -> Self {
-            Self {
-                allocations: 0,
-                wait: 0,
-                next: 1,
-            }
-        }
-
-        /// One look: `full`, and nuvec's count of driver allocations so far.
-        fn due(&mut self, full: bool, allocations: u64) -> bool {
-            let grew = std::mem::replace(&mut self.allocations, allocations) != allocations;
-            if !(full && grew) {
-                self.wait = self.wait.saturating_sub(1);
-                if self.wait == 0 {
-                    self.next = 1;
-                }
-                return false;
-            }
-            if self.wait > 0 {
-                self.wait -= 1;
-                return false;
-            }
-            self.wait = self.next;
-            self.next = (self.next * 2).min(256);
-            true
-        }
     }
 
     /// Sets the limit and returns the previous one.
@@ -1121,10 +1072,12 @@ pub fn device_memory() -> Option<DeviceMemory> {
     let info = nv::memory::cuda_device_info().ok()?;
     // nuvec's allocator takes at most this share (its initial memory limit).
     let limit = info.total_bytes / 20 * 19;
-    // The driver does not say whether the memory is shared. NVIDIA's arm64 machines share it.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let shared = DeviceMemory::read_linux().ok();
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[cfg(target_os = "linux")]
+    let shared = info
+        .integrated
+        .then(DeviceMemory::read_linux)
+        .and_then(std::io::Result::ok);
+    #[cfg(not(target_os = "linux"))]
     let shared = None;
     Some(DeviceMemory::from_cuda(
         info.total_bytes,

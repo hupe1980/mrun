@@ -12,7 +12,7 @@ NVIDIA GPU. It is one binary with a server, a terminal chat and a window.
 
 ## How do I install mrun?
 
-On a Mac, `brew install hupe1980/tap/mrun`. On Linux, `cargo install mrun`. See
+`brew install hupe1980/tap/mrun`, on a Mac or on Linux. See
 [Getting started](@/docs/getting-started.md).
 
 ## Can I use Claude Code with a local model?

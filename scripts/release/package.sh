@@ -2,14 +2,22 @@
 # Packages a release tarball (data model ReleaseArtifact):
 #   mrun-X.Y.Z/{bin/mrun, LICENSE-MIT, LICENSE-APACHE, NOTICE,
 #               completions/{mrun.bash, _mrun, mrun.fish}}
-# plus SHA256SUMS. Usage: scripts/release/package.sh <version> <target-dir> <out-dir>
+# plus its .sha256. Usage: scripts/release/package.sh <version> <platform> <target-dir> <out-dir>
 #
-# The binary contains the engine's Metal kernels, so nothing else ships next to it.
+# <platform> is macos-arm64, linux-x86_64 or linux-aarch64 (`uname -m`). The Linux names carry no
+# version, so releases/latest/download/ has one address for each. The binary contains the engine's
+# kernels, so nothing else ships next to it.
 set -euo pipefail
 
 version="$1"
-target_dir="$2"   # e.g. target/aarch64-apple-darwin/release
-out_dir="$3"
+platform="$2"
+target_dir="$3"   # e.g. target/aarch64-apple-darwin/release
+out_dir="$4"
+case "${platform}" in
+  macos-arm64) archive="mrun-${version}-macos-arm64.tar.gz" ;;
+  linux-x86_64 | linux-aarch64) archive="mrun-${platform}.tar.gz" ;;
+  *) echo "package: unknown platform ${platform}" >&2; exit 1 ;;
+esac
 
 name="mrun-${version}"
 stage="$(mktemp -d)/${name}"
@@ -22,7 +30,7 @@ cp LICENSE-MIT LICENSE-APACHE NOTICE "${stage}/"
 "${stage}/bin/mrun" completions zsh > "${stage}/completions/_mrun"
 "${stage}/bin/mrun" completions fish > "${stage}/completions/mrun.fish"
 
-tarball="${out_dir}/${name}-macos-arm64.tar.gz"
+tarball="${out_dir}/${archive}"
 # No extended attributes (macOS tags every file with com.apple.provenance, which bsdtar would
 # archive and restore on the user's Mac), no AppleDouble `._` files, and root:wheel as the owner
 # instead of the build user (local release dry run).
@@ -32,5 +40,5 @@ else
   owner=(--no-xattrs --owner 0 --group 0)
 fi
 COPYFILE_DISABLE=1 tar "${owner[@]}" -C "$(dirname "${stage}")" -czf "${tarball}" "${name}"
-(cd "${out_dir}" && shasum -a 256 "$(basename "${tarball}")" > SHA256SUMS)
+(cd "${out_dir}" && shasum -a 256 "${archive}" > "${archive}.sha256")
 echo "${tarball}"

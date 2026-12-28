@@ -17,17 +17,22 @@ context: `qwen3.6` (Qwen3.6-35B-A3B, ≈ 20 GB on disk) where it fits, else `qwe
 
 ## Install
 
-On a Mac:
+With [Homebrew](https://brew.sh), on a Mac or on Linux:
 
 ```sh
 brew install hupe1980/tap/mrun
 ```
 
-On Linux, with [Rust](https://rustup.rs):
+On Linux without Homebrew, this puts `mrun` in `~/.local/bin`:
 
 ```sh
-cargo install mrun
+mkdir -p ~/.local
+curl -fsSL https://github.com/hupe1980/mrun/releases/latest/download/mrun-linux-$(uname -m).tar.gz |
+  tar -xz -C ~/.local --strip-components 1 --wildcards '*/bin/mrun'
 ```
+
+The Linux builds are for x86-64 and arm64 with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36).
+On an older system, build with [Rust](https://rustup.rs): `cargo install mrun`.
 
 `mrun doctor` then names the GPU, or why it is not used.
 

@@ -3,10 +3,9 @@
 //! scalar per-head gates). Fused q/k/v projection → causal depthwise conv1d over the last `K − 1`
 //! inputs plus the chunk → SiLU → L2-normalized q/k → gated delta rule → gated RMSNorm with `z` →
 //! `out_proj`. The recurrence itself is one backend operation, `tensor::fast::gated_delta`
-//! (mlx-lm's kernels on Metal, the per-step reference elsewhere); CUDA computes a chunk's by blocks
-//! ([`delta_blocks`]).
+//! (mlx-lm's kernels on Metal, nuvec's own on CUDA, the per-step reference on the CPU).
 
-use super::{LoadError, activations, delta_blocks, invalid};
+use super::{LoadError, activations, invalid};
 use crate::load::{Linear, Quantization, RmsNorm, Weights};
 use crate::state::Recurrent;
 use crate::tensor::{self, Array, Dtype, fast};
@@ -188,12 +187,7 @@ impl GatedDeltaNet {
             None => tensor::zeros(&[1, c.v_heads, c.v_dim, c.k_dim], Dtype::Float32)?,
         };
         let Some(captured) = captured else {
-            let update = if by_blocks(len as u32) {
-                delta_blocks::gated_delta
-            } else {
-                fast::gated_delta
-            };
-            let (out, next) = update(&q, &k, &v, &g, &beta, &before)?;
+            let (out, next) = fast::gated_delta(&q, &k, &v, &g, &beta, &before)?;
             state.state = Some(next);
             return Ok(out);
         };
@@ -245,23 +239,12 @@ impl GatedDeltaNet {
     }
 
     /// Activation bytes of a chunk of `len` tokens, f32 at worst: the projection, conv input and output, the
-    /// normalized q/k/v, `z`, the output and its gated norm. On CUDA also the blocks.
+    /// normalized q/k/v, `z`, the output and its gated norm.
     pub fn scratch(&self, len: u32) -> u64 {
         let c = &self.cfg;
         let per_token = (4 * c.conv_dim() as u64 + 4 * c.value_dim() as u64) * 4;
-        let blocks = if by_blocks(len) {
-            delta_blocks::scratch(len, c.v_heads, c.v_dim, c.k_dim)
-        } else {
-            0
-        };
-        u64::from(len) * per_token + blocks
+        u64::from(len) * per_token
     }
-}
-
-/// Whether a chunk of `len` positions takes [`delta_blocks`]: nuvec has no CUDA kernel for the
-/// recurrence.
-fn by_blocks(len: u32) -> bool {
-    len >= delta_blocks::MIN_POSITIONS as u32 && tensor::on_cuda()
 }
 
 /// mlx-lm `normalize_qk`: L2-normalizes q and k and folds the `Dk^−0.5` readout scale into q.

@@ -17,9 +17,10 @@ mrun keeps the conversation in an exact prompt cache, so each turn reads only wh
 | Computer | Command |
 | --- | --- |
 | Mac with Apple Silicon, macOS 15 or later | `brew install hupe1980/tap/mrun` |
-| Linux with an NVIDIA GPU (Ampere or newer, driver 535 or newer) | `cargo install mrun` |
+| Linux with an NVIDIA GPU (Ampere or newer, driver 535 or newer) | `brew install hupe1980/tap/mrun`, or [without Homebrew](https://hupe1980.github.io/mrun/docs/getting-started/#install) |
 
-The CUDA toolkit is not needed. On a Mac, `cargo install mrun` works too, with Xcode's Metal toolchain.
+The CUDA toolkit is not needed. `cargo install mrun` builds it from source, on a Mac with Xcode's Metal
+toolchain.
 
 ## Quick start
 

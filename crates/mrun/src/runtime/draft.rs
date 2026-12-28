@@ -1,5 +1,5 @@
 //! Speculative decoding's runtime side: the prompt-lookup [`Drafter`] and the [`Pace`]
-//! that decides whether drafting pays on this request.
+//! that decides how much of a draft pays on this request.
 //!
 //! Agents resend their history, so the prompt holds the files and replies a reply copies from.
 //! The drafter finds the latest, longest earlier occurrence of the text's end in the prompt and
@@ -77,18 +77,16 @@ impl Drafter {
         self.tokens.push(token);
     }
 
-    /// Up to `max` tokens proposed after the text's end: the continuation of its longest earlier
-    /// match (at least 2 tokens; the newest wins a tie), `match − 1` tokens at most. Empty when
-    /// nothing matches or `max` is 0.
-    pub fn draft(&self, max: usize) -> Vec<u32> {
+    /// The longest earlier match of the text's end (at least 2 tokens; the newest wins a tie).
+    pub fn find(&self) -> Option<Match> {
         let n = self.tokens.len();
-        if max == 0 || n < 2 {
-            return Vec::new();
+        if n < 2 {
+            return None;
         }
-        let Some(slots) = self.index.get(&key(self.tokens[n - 2], self.tokens[n - 1])) else {
-            return Vec::new();
-        };
-        let mut best: Option<(usize, usize)> = None;
+        let slots = self
+            .index
+            .get(&key(self.tokens[n - 2], self.tokens[n - 1]))?;
+        let mut best: Option<Match> = None;
         for end in slots.latest().map(|e| e as usize) {
             // The end itself, and matches with nothing after them, propose nothing.
             if end + 1 >= n {
@@ -97,110 +95,174 @@ impl Drafter {
             let matched = (0..MATCH_LIMIT.min(end + 1))
                 .take_while(|&back| self.tokens[end - back] == self.tokens[n - 1 - back])
                 .count();
-            if best.is_none_or(|(_, m)| matched > m) {
-                best = Some((end, matched));
+            if best.is_none_or(|b| matched > b.matched) {
+                best = Some(Match { end, matched });
             }
         }
-        let Some((end, matched)) = best else {
-            return Vec::new();
-        };
-        let len = (matched - 1).clamp(1, max).min(n - 1 - end);
+        best
+    }
+
+    /// Up to `len` tokens that followed `found`.
+    pub fn draft(&self, found: Match, len: usize) -> Vec<u32> {
         // Image tokens are inputs only: a draft ends before one.
-        self.tokens[end + 1..end + 1 + len]
+        self.tokens[found.end + 1..]
             .iter()
             .copied()
+            .take(len)
             .take_while(|&t| !crate::chat::media::is_image(t))
             .collect()
     }
 }
 
-/// Plain steps skipped after a losing speculative round: the first back-off, and the most.
-const BACKOFF_FIRST: u32 = 16;
-const BACKOFF_MAX: u32 = 256;
-/// Weight of a new sample in the moving rates.
-const WEIGHT: f64 = 0.25;
-/// Speculative rounds a probe averages before it decides (acceptance comes in bursts).
-const PROBE: u32 = 4;
+/// An earlier occurrence of the text's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Match {
+    /// Position of its last token.
+    end: usize,
+    /// Tokens that match, up to [`MATCH_LIMIT`].
+    pub matched: usize,
+}
 
-/// Whether speculating pays on this request: moving rates (tokens per second) of plain steps
-/// and of speculative rounds. Drafting starts once a plain step has run and goes on while the
-/// speculative rate, averaged over at least four rounds, keeps up with the plain one; when it
-/// falls behind, drafting pauses for a back-off of plain steps that doubles each time.
+/// Where a draft comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Prompt lookup, with the number of matching tokens.
+    Lookup(usize),
+    /// The engine's drafter model.
+    Model,
+}
+
+/// Longest draft with a cost of its own; an engine verifies at most this many.
+const LONGEST: usize = 7;
+/// Match lengths from which a longer class of lookups begins.
+const CLASSES: [usize; 3] = [3, 5, 9];
+/// Expected chance that a drafted token is kept: per class of lookup, then the drafter model.
+const CHANCE: [f64; 5] = [0.35, 0.5, 0.7, 0.85, 0.75];
+/// Drafted tokens the expectation counts as, and the most a class remembers.
+const EXPECTED: f64 = 6.0;
+const REMEMBERED: f64 = 24.0;
+/// How far a refused class returns to its expectation each time, so that it is tried again.
+const RETURN: f64 = 0.01;
+/// Expected cost of a round in plain steps, without and with a plain step before it (whose next
+/// step is under way already), and of each drafted token.
+const ROUND: [f64; 2] = [0.9, 1.9];
+const TOKEN: f64 = 0.25;
+/// Weight of a new time in the moving ones, and what a neighbouring length takes of it.
+const WEIGHT: f64 = 0.3;
+const NEAR: f64 = 0.6;
+
+/// How much of a draft pays on this request. It learns how long a plain step and a round with each
+/// draft length take, and how often each [`Source`]'s tokens are kept, and drafts the length with
+/// the most expected tokens per second, or none when a plain step has more.
 #[derive(Debug)]
 pub struct Pace {
-    plain: Option<f64>,
-    spec: Option<f64>,
-    /// Rounds in `spec` since the last probe began.
-    rounds: u32,
-    skip: u32,
-    backoff: u32,
+    /// Seconds of a plain step.
+    step: Option<f64>,
+    /// Cost of a round in plain steps, by source (lookup, model), by whether a plain step came
+    /// before it, and by drafted tokens.
+    cost: [[[f64; LONGEST + 1]; 2]; 2],
+    /// Drafted tokens per class that were kept, and that were decided.
+    kept: [(f64, f64); CHANCE.len()],
+    /// The last round was a plain step.
+    after_step: bool,
 }
 
 impl Default for Pace {
     fn default() -> Self {
+        let cost = ROUND.map(|round| std::array::from_fn(|n| round + TOKEN * n as f64));
         Self {
-            plain: None,
-            spec: None,
-            rounds: 0,
-            skip: 0,
-            backoff: BACKOFF_FIRST,
+            step: None,
+            cost: [cost; 2],
+            kept: CHANCE.map(|p| (p * EXPECTED, EXPECTED)),
+            after_step: false,
         }
     }
 }
 
-fn mix(average: Option<f64>, sample: f64) -> f64 {
-    average.map_or(sample, |a| a + WEIGHT * (sample - a))
+impl Source {
+    fn class(self) -> usize {
+        match self {
+            Self::Lookup(matched) => CLASSES.iter().filter(|&&from| matched >= from).count(),
+            Self::Model => CHANCE.len() - 1,
+        }
+    }
 }
 
 impl Pace {
-    /// Whether to draft now: once a plain step has set the rate to beat (a drafter
-    /// drafts every round, so no plain step would come otherwise), and not while paused.
-    pub fn drafting(&self) -> bool {
-        self.skip == 0 && self.plain.is_some()
+    /// Whether drafting may start: once a plain step has set the time to beat.
+    pub fn ready(&self) -> bool {
+        self.step.is_some()
+    }
+
+    /// The draft length up to `max` that pays best, with its expected speed over plain decoding;
+    /// `None` when none pays.
+    pub fn choose(&mut self, source: Source, max: usize) -> Option<(usize, f64)> {
+        let class = source.class();
+        let cost = &self.cost[usize::from(source == Source::Model)][usize::from(self.after_step)];
+        let (kept, decided) = self.kept[class];
+        let chance = kept / decided;
+        let (mut tokens, mut all) = (1.0, 1.0);
+        let mut best = None;
+        for (n, cost) in cost.iter().enumerate().take(max + 1).skip(1) {
+            all *= chance;
+            tokens += all;
+            let gain = tokens / cost;
+            if gain > best.map_or(1.0, |(_, g)| g) {
+                best = Some((n, gain));
+            }
+        }
+        if best.is_none() {
+            self.kept[class].0 += RETURN * (CHANCE[class] * decided - kept);
+        }
+        best
     }
 
     /// A plain step of `took`.
     pub fn plain(&mut self, took: Duration) {
-        self.skip = self.skip.saturating_sub(1);
-        if let Some(rate) = rate(1, took) {
-            self.plain = Some(mix(self.plain, rate));
+        let took = took.as_secs_f64();
+        // The step after a round could not start early: it says nothing about the others.
+        if took > 0.0 && (self.after_step || self.step.is_none()) {
+            self.step = Some(self.step.map_or(took, |step| mix(step, took)));
         }
+        self.after_step = true;
     }
 
-    /// A speculative round that committed `tokens` in `took`.
-    pub fn round(&mut self, tokens: usize, took: Duration) {
-        let Some(rate) = rate(tokens, took) else {
+    /// A round that kept `kept` of `drafted` tokens in `took`.
+    pub fn round(&mut self, source: Source, drafted: usize, kept: usize, took: Duration) {
+        let (before, now) = &mut self.kept[source.class()];
+        *before += kept as f64;
+        // What follows the first wrong token is undecided.
+        *now += (kept + 1).min(drafted) as f64;
+        if *now > REMEMBERED {
+            *before *= REMEMBERED / *now;
+            *now = REMEMBERED;
+        }
+        let cost =
+            &mut self.cost[usize::from(source == Source::Model)][usize::from(self.after_step)];
+        self.after_step = false;
+        let (Some(step), took) = (self.step, took.as_secs_f64()) else {
             return;
         };
-        self.spec = Some(mix(self.spec, rate));
-        self.rounds += 1;
-        if let (Some(plain), Some(spec)) = (self.plain, self.spec)
-            && self.rounds >= PROBE
-        {
-            if spec < plain {
-                self.skip = self.backoff;
-                self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
-                // Probe afresh after the pause.
-                self.spec = None;
-                self.rounds = 0;
-            } else {
-                self.backoff = BACKOFF_FIRST;
-            }
+        let drafted = drafted.min(LONGEST);
+        let off = mix(cost[drafted], took / step) - cost[drafted];
+        for (n, cost) in cost.iter_mut().enumerate() {
+            *cost += off * NEAR.powi(n.abs_diff(drafted) as i32);
         }
     }
 }
 
-fn rate(tokens: usize, took: Duration) -> Option<f64> {
-    let secs = took.as_secs_f64();
-    (secs > 0.0).then(|| tokens as f64 / secs)
+/// The moving average with a new `sample`, of which an outlier counts as twice the average.
+fn mix(average: f64, sample: f64) -> f64 {
+    average + WEIGHT * (sample.min(2.0 * average) - average)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn drafter(tokens: &[u32]) -> Drafter {
-        Drafter::new(tokens)
+    /// Up to `max` tokens after the text's end.
+    fn draft(d: &Drafter, max: usize) -> Vec<u32> {
+        d.find().map_or_else(Vec::new, |found| d.draft(found, max))
     }
 
     #[test]
@@ -208,113 +270,113 @@ mod tests {
         let key = crate::chat::media::FIRST_KEY;
         // "a b" then an image, later "a b" again: the continuation would be the image.
         let d = Drafter::new(&[1, 2, key, key + 1, 3, 1, 2]);
-        assert!(d.draft(4).is_empty(), "no image token is ever drafted");
+        assert!(draft(&d, 4).is_empty(), "no image token is ever drafted");
         let d = Drafter::new(&[1, 2, 7, key, 3, 1, 2]);
-        assert_eq!(d.draft(4), [7]);
+        assert_eq!(draft(&d, 4), [7]);
     }
 
     #[test]
     fn a_copy_is_found_and_continued() {
-        // "1 2 3 4 5 6 … 1 2 3": the end matches 3 tokens, so 2 tokens follow (match − 1).
-        let d = drafter(&[1, 2, 3, 4, 5, 6, 9, 1, 2, 3]);
-        assert_eq!(d.draft(7), [4, 5]);
+        let d = Drafter::new(&[1, 2, 3, 4, 5, 6, 9, 1, 2, 3]);
+        assert_eq!(d.find().unwrap().matched, 3);
+        assert_eq!(draft(&d, 3), [4, 5, 6]);
         // The cap.
-        assert_eq!(d.draft(1), [4]);
-        assert!(d.draft(0).is_empty());
+        assert_eq!(draft(&d, 1), [4]);
+        assert!(draft(&d, 0).is_empty());
     }
 
     #[test]
     fn the_longest_match_wins_and_the_newest_breaks_ties() {
         // "7 1 2" then "8 1 2 …" earlier; the end "8 1 2" matches the second one longer.
-        let d = drafter(&[7, 1, 2, 3, 8, 1, 2, 4, 9, 8, 1, 2]);
-        assert_eq!(d.draft(7)[0], 4);
+        let d = Drafter::new(&[7, 1, 2, 3, 8, 1, 2, 4, 9, 8, 1, 2]);
+        assert_eq!(draft(&d, 7)[0], 4);
         // Equal matches: the newest.
-        let d = drafter(&[1, 2, 3, 1, 2, 4, 1, 2]);
-        assert_eq!(d.draft(1), [4]);
+        let d = Drafter::new(&[1, 2, 3, 1, 2, 4, 1, 2]);
+        assert_eq!(draft(&d, 1), [4]);
     }
 
     #[test]
     fn nothing_below_two_tokens_and_appends_extend_the_index() {
-        let mut d = drafter(&[1, 2, 3, 4]);
-        assert!(d.draft(7).is_empty(), "the end is new");
+        let mut d = Drafter::new(&[1, 2, 3, 4]);
+        assert!(draft(&d, 7).is_empty(), "the end is new");
         d.push(1);
-        assert!(d.draft(7).is_empty(), "one matching token is not enough");
+        assert!(draft(&d, 7).is_empty(), "one matching token is not enough");
         d.push(2);
-        assert_eq!(d.draft(7), [3], "2 matched: 1 token");
+        assert_eq!(draft(&d, 7), [3, 4, 1, 2], "as far as known");
         d.push(3);
-        assert_eq!(d.draft(7), [4, 1], "3 matched: 2 tokens, as far as known");
+        assert_eq!(draft(&d, 7), [4, 1, 2, 3]);
     }
 
     #[test]
     fn long_matches_draft_up_to_the_cap() {
         let text: Vec<u32> = (0..40).collect();
-        let mut d = drafter(&text);
+        let mut d = Drafter::new(&text);
         for t in 0..20 {
             d.push(t);
         }
-        assert_eq!(d.draft(7), (20..27).collect::<Vec<_>>());
+        assert_eq!(draft(&d, 7), (20..27).collect::<Vec<_>>());
     }
 
     const MS: Duration = Duration::from_millis(1);
 
-    #[test]
-    fn the_pace_keeps_drafting_while_it_pays() {
+    fn paced() -> Pace {
         let mut pace = Pace::default();
-        assert!(!pace.drafting(), "a plain step first sets the rate to beat");
-        pace.plain(20 * MS); // 50 tok/s
-        assert!(pace.drafting(), "then it probes");
-        pace.round(3, 30 * MS); // 100 tok/s
-        assert!(pace.drafting());
-    }
-
-    #[test]
-    fn one_bad_round_in_a_probe_does_not_stop_it() {
-        let mut pace = Pace::default();
-        pace.plain(20 * MS); // 50 tok/s
-        pace.round(1, 40 * MS); // 25 tok/s
-        for _ in 1..PROBE {
-            pace.round(6, 40 * MS); // 150 tok/s
-        }
-        assert!(pace.drafting());
-    }
-
-    #[test]
-    fn a_losing_round_pauses_drafting_with_a_growing_backoff() {
-        let mut pace = Pace::default();
-        pace.plain(20 * MS); // 50 tok/s
-        let lose = |pace: &mut Pace| {
-            for _ in 0..PROBE {
-                assert!(pace.drafting(), "a probe takes {PROBE} rounds");
-                pace.round(1, 40 * MS); // 25 tok/s: loses
-            }
-        };
-        lose(&mut pace);
-        assert!(!pace.drafting());
-        for _ in 0..BACKOFF_FIRST {
-            pace.plain(20 * MS);
-        }
-        assert!(pace.drafting(), "a probe after 16 plain steps");
-        lose(&mut pace);
-        for _ in 0..2 * BACKOFF_FIRST - 1 {
-            pace.plain(20 * MS);
-        }
-        assert!(!pace.drafting(), "the second pause is 32 steps");
+        assert!(!pace.ready(), "a plain step first sets the time to beat");
         pace.plain(20 * MS);
-        assert!(pace.drafting());
-        // Winning rounds reset the back-off; the moving rate then needs several losing
-        // rounds to fall below plain decoding's, and the next pause is 16 steps again.
-        for _ in 0..PROBE {
-            pace.round(4, 40 * MS);
-        }
-        let mut losing = 0;
-        while pace.drafting() {
-            pace.round(1, 40 * MS);
-            losing += 1;
-        }
-        assert!(losing > 1, "one bad round does not stop it");
-        for _ in 0..BACKOFF_FIRST {
+        assert!(pace.ready());
+        pace
+    }
+
+    #[test]
+    fn longer_matches_draft_more() {
+        let mut pace = paced();
+        let mut len = |matched| {
+            pace.choose(Source::Lookup(matched), 7)
+                .map_or(0, |(n, _)| n)
+        };
+        assert_eq!(len(2), 0, "a short match is not worth a round after a step");
+        assert!(len(5) < len(32), "{} {}", len(5), len(32));
+        assert_eq!(pace.choose(Source::Lookup(32), 2).unwrap().0, 2, "the cap");
+        assert_eq!(pace.choose(Source::Lookup(32), 0), None);
+    }
+
+    #[test]
+    fn a_round_after_a_round_is_cheaper() {
+        let mut pace = paced();
+        let after_step = pace.choose(Source::Lookup(9), 7).unwrap().1;
+        pace.round(Source::Lookup(9), 7, 7, 60 * MS);
+        assert!(pace.choose(Source::Lookup(9), 7).unwrap().1 > after_step);
+    }
+
+    #[test]
+    fn a_class_that_misses_stops_and_is_tried_again() {
+        let mut pace = paced();
+        let mut rounds = 0;
+        while let Some((n, _)) = pace.choose(Source::Lookup(9), 7) {
+            pace.round(Source::Lookup(9), n, 0, 60 * MS);
             pace.plain(20 * MS);
+            rounds += 1;
         }
-        assert!(pace.drafting());
+        assert!((1..=8).contains(&rounds), "{rounds}");
+        assert!(pace.choose(Source::Model, 3).is_some(), "the others go on");
+        let refused = (1..).find(|_| pace.choose(Source::Lookup(9), 7).is_some());
+        assert!((10..200).contains(&refused.unwrap()), "{refused:?}");
+    }
+
+    #[test]
+    fn rounds_that_cost_too_much_stop() {
+        let mut pace = paced();
+        let mut rounds = 0;
+        while let Some((n, _)) = pace.choose(Source::Lookup(4), 7) {
+            // One of two kept, at the cost of six steps.
+            pace.round(Source::Lookup(4), n, n / 2, 120 * MS);
+            rounds += 1;
+            assert!(rounds < 10);
+        }
+        // One slow round does not stop a source that pays.
+        let mut pace = paced();
+        pace.round(Source::Lookup(9), 7, 7, 60 * MS);
+        pace.round(Source::Lookup(9), 7, 7, 2000 * MS);
+        assert!(pace.choose(Source::Lookup(9), 7).is_some());
     }
 }

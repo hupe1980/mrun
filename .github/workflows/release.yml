@@ -1,11 +1,12 @@
 name: release
 
-# One macOS archive per release: mrun-X.Y.Z-macos-arm64.tar.gz, deployment target 15.0,
-# built on an SDK >= 26.2 so nuvec's NAX kernels are compiled in (nuvec runs them only where the
-# OS and GPU allow, and keeps them off until measured on an M5). The tap formula has one download
-# (packaging/homebrew/mrun.rb.in).
+# Three archives per release (the tap formula, packaging/homebrew/mrun.rb.in, installs each):
+# - mrun-X.Y.Z-macos-arm64.tar.gz, deployment target 15.0, built on an SDK >= 26.2 so nuvec's NAX
+#   kernels are compiled in (nuvec runs them only where the OS and GPU allow, and keeps them off
+#   until measured on an M5);
+# - mrun-linux-x86_64.tar.gz and mrun-linux-aarch64.tar.gz, for glibc 2.35 or later, with CUDA.
 #
-# That needs a hosted image with Xcode 26.2 or later (`macos-26`). If GitHub's image ships an
+# The macOS one needs a hosted image with Xcode 26.2 or later (`macos-26`). If GitHub's image ships an
 # older SDK, nuvec's build fails (NUVEC_REQUIRE_NAX); run it on a self-hosted Apple Silicon runner
 # with Xcode >= 26.2 instead by setting the repository variable NAX_RUNNER (for example
 # `self-hosted`), which replaces `macos-26` below.
@@ -143,15 +144,48 @@ jobs:
       - name: Package
         run: |
           version="${{ needs.check.outputs.version }}"
-          tarball="$(scripts/release/package.sh "${version}" target/aarch64-apple-darwin/release staging)"
-          name="$(basename "${tarball}")"
-          mkdir -p dist
-          mv "${tarball}" "dist/${name}"
-          (cd dist && shasum -a 256 "${name}" > "${name}.sha256")
+          tarball="$(scripts/release/package.sh "${version}" macos-arm64 target/aarch64-apple-darwin/release dist)"
+          (cd dist && shasum -a 256 -c "$(basename "${tarball}").sha256")
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mrun-macos
+          path: dist/*
+          if-no-files-found: error
+
+  # mrun for Linux with the engine and CUDA, which opens the driver at run time. Built on the oldest
+  # hosted image, whose glibc (2.35) is the oldest the archive runs on.
+  linux:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, arch: x86_64 }
+          - { os: ubuntu-22.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: Build
+        run: MRUN_BUILD_COMMIT="${GITHUB_SHA::7}" cargo build --release --locked -p mrun
+      - name: Package
+        run: scripts/release/package.sh "${{ needs.check.outputs.version }}" "linux-${{ matrix.arch }}" target/release dist
+      # Without a GPU here, doctor has to say so; the GPU suites run by hand (CONTRIBUTING.md).
+      - name: Smoke-test the archive
+        run: |
+          alone="$(mktemp -d)"
+          tar -xzf "dist/mrun-linux-${{ matrix.arch }}.tar.gz" -C "${alone}" --strip-components 1
+          "${alone}/bin/mrun" --version | tee version.txt
+          grep -q ' nuvec ' version.txt
+          HOME="$(mktemp -d)" "${alone}/bin/mrun" doctor | tee doctor.txt || true
+          grep -q 'no NVIDIA GPU is visible' doctor.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mrun-linux-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
@@ -190,7 +224,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [check, build, agent]
+    needs: [check, build, linux, agent]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -212,7 +246,7 @@ jobs:
       # which `mrun cloud up` fetches beside it.
       - run: |
           cd dist
-          cat ./*-arm64.tar.gz.sha256 > SHA256SUMS
+          cat ./*.tar.gz.sha256 > SHA256SUMS
           shasum -a 256 -c SHA256SUMS
           shasum -a 256 -c ./*-x86_64-unknown-linux-gnu.sha256
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -329,13 +363,13 @@ jobs:
           fi
 
   # Installs the release from the tap on clean runners (final releases, after the tap update):
-  # the one archive on macOS 15 and 26.
+  # macOS 15 and 26, and Linux.
   smoke:
     needs: [check, tap]
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        os: [macos-15, macos-26, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     permissions:
@@ -345,6 +379,8 @@ jobs:
     steps:
       - name: Homebrew
         run: |
+          # On the Linux image Homebrew is installed but not on the path.
+          [ "${RUNNER_OS}" = macOS ] || eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           brew install hupe1980/tap/mrun
           brew test mrun
           mrun --version | grep -q "^mrun ${VERSION} "
