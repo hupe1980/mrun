@@ -6,7 +6,7 @@ All notable changes to mrun are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.12.0] - 2026-12-28
+## [0.12.0] - 2026-12-29
 
 Ready-made Linux builds with NVIDIA support, and faster replies.
 

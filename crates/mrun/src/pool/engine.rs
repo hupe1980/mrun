@@ -517,6 +517,7 @@ mod tests {
     fn a_ring_whose_other_end_never_comes_is_given_up() {
         let start = std::time::Instant::now();
         let short = std::time::Duration::from_millis(300);
+        // Only the waiting thread reports this, as its last act: it does not outlive the limit.
         let e = connect(&ports(), 0, &[7; 32], false, short, || false).unwrap_err();
         assert!(e.contains("did not form"), "{e}");
         let stopped = || start.elapsed() > short;
