@@ -6,6 +6,31 @@ All notable changes to mrun are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
+Ready-made Linux builds with NVIDIA support, and faster replies.
+
+### Added
+
+- **Linux** — Prebuilt archives with NVIDIA support for x86-64 and arm64 (glibc 2.35 or later). `brew install hupe1980/tap/mrun` installs them on Linux too.
+- **Tools** — On Linux, a file that the sandbox refused to a tool server is shown with a button that allows it, as on a Mac.
+
+### Changed
+
+- **Engine** — Nuvec 0.31.0. On an NVIDIA L40S, Qwen3.5 and Qwen3.6 reply about twice as fast.
+- **Speculative decoding** — mrun learns what a draft costs and how often it is kept, and drafts only as much as pays. Replies that copy get faster, and replies that copy nothing lose almost no speed to prompt lookup.
+- **Engine** — Whether a GPU shares the computer's memory comes from the driver, so an arm64 server with an NVIDIA card gets the card's whole memory.
+- **Pool** — The host gives up a ring that does not form after one minute and says so.
+- **Rust API** — `Pipe::connect` takes a limit for connecting beside the one for transfers.
+
+### Fixed
+
+- **Tools** — A chat no longer stops after every call of a tool server once the sandbox has refused it something. A refusal is shown with the call it belongs to.
+
+### Security
+
+- **Tools** — procage 0.17.1 fixes several ways out of the sandbox on macOS and Linux, and denies the login files of more tools, Hugging Face's among them. A tool server that needs your Hugging Face login gets it with `HF_TOKEN` in its `env`. The built-in `browser` still uses procage 0.16.
+
 ## [0.11.0] - 2026-12-27
 
 mrun runs on Linux with NVIDIA GPUs.
@@ -341,7 +366,8 @@ The first release.
 - One release archive for macOS 15 and later, a Homebrew formula, and three crates on
   crates.io.
 
-[Unreleased]: https://github.com/hupe1980/mrun/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/hupe1980/mrun/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/hupe1980/mrun/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/hupe1980/mrun/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/hupe1980/mrun/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/hupe1980/mrun/compare/v0.8.0...v0.9.0

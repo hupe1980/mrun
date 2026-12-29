@@ -1,6 +1,6 @@
 # Tests packaging/homebrew/mrun.rb.in without Homebrew: the formula is rendered by
 # scripts/release/formula.sh from a stand-in SHA256SUMS and evaluated against a stub of the
-# formula DSL: one archive for every supported macOS, its checksum, and the `test do` block.
+# formula DSL: the archive of each platform, its checksum, and the `test do` block.
 # Run: ruby packaging/homebrew/formula_test.rb
 require "minitest/autorun"
 require "open3"
@@ -9,6 +9,7 @@ require "tmpdir"
 # The parts of Homebrew's Formula DSL the template uses; `url` and `sha256` are recorded.
 class Formula
   class << self
+    attr_accessor :platform
     attr_reader :chosen_url, :chosen_sha, :test_block
 
     def url(value)
@@ -25,7 +26,19 @@ class Formula
     def license(*) end
     def depends_on(*) end
     def on_macos
-      yield
+      yield if Formula.platform == :macos
+    end
+
+    def on_linux
+      yield unless Formula.platform == :macos
+    end
+
+    def on_intel
+      yield if Formula.platform == :linux_x86_64
+    end
+
+    def on_arm
+      yield if Formula.platform == :linux_aarch64
     end
 
     def test(&block)
@@ -60,8 +73,13 @@ end
 
 class FormulaTemplateTest < Minitest::Test
   SCRIPT = File.expand_path("../../scripts/release/formula.sh", __dir__)
-  URL = "https://github.com/hupe1980/mrun/releases/download/v0.1.0/mrun-0.1.0-macos-arm64.tar.gz"
-  SHA = "a" * 64
+  URL = "https://github.com/hupe1980/mrun/releases/download/v0.1.0/"
+  ARCHIVES = {
+    macos: ["mrun-0.1.0-macos-arm64.tar.gz", "a" * 64],
+    linux_x86_64: ["mrun-linux-x86_64.tar.gz", "b" * 64],
+    linux_aarch64: ["mrun-linux-aarch64.tar.gz", "c" * 64],
+  }.freeze
+  SUMS = ARCHIVES.values.map { |name, sha| "#{sha}  #{name}\n" }.join
 
   # formula.sh's output for 0.1.0 with `sums` as SHA256SUMS: [stdout, stderr, status].
   def render(sums)
@@ -74,21 +92,23 @@ class FormulaTemplateTest < Minitest::Test
 
   def rendered
     @rendered ||= begin
-      out, err, status = render("#{SHA}  mrun-0.1.0-macos-arm64.tar.gz\n")
+      out, err, status = render(SUMS)
       assert status.success?, err
       out
     end
   end
 
-  def formula
+  def formula(platform = :macos)
+    Formula.platform = platform
     eval(rendered.sub("class Mrun < Formula", "Class.new(Formula) do"), binding, "mrun.rb") # rubocop:disable Security/Eval
   end
 
-  def test_one_archive_with_its_checksum
-    f = formula
-    assert_equal URL, f.chosen_url
-    assert_equal SHA, f.chosen_sha
-    refute_match(/full_version|macos15|macos26/, rendered)
+  def test_each_platform_gets_its_archive_and_checksum
+    ARCHIVES.each do |platform, (name, sha)|
+      f = formula(platform)
+      assert_equal URL + name, f.chosen_url
+      assert_equal sha, f.chosen_sha
+    end
   end
 
   def test_the_rendered_formula_has_no_placeholder
@@ -97,11 +117,13 @@ class FormulaTemplateTest < Minitest::Test
   end
 
   def test_a_missing_or_malformed_checksum_fails
-    _, err, status = render("#{SHA}  mrun-0.1.0-macos26-arm64.tar.gz\n")
-    refute status.success?
-    assert_match "no checksum for mrun-0.1.0-macos-arm64.tar.gz", err
-    _, _, status = render("xyz  mrun-0.1.0-macos-arm64.tar.gz\n")
-    refute status.success?
+    ARCHIVES.each_value do |name, sha|
+      _, err, status = render(SUMS.sub(name, "other.tar.gz"))
+      refute status.success?
+      assert_match "no checksum for #{name}", err
+      _, _, status = render(SUMS.sub(sha, "xyz"))
+      refute status.success?
+    end
   end
 
   def test_the_formula_test_checks_the_engine

@@ -59,10 +59,10 @@ the prompt, as edits do. On the same Mac, against plain decoding:
 
 | Reply | Qwen3.5-9B, DFlash drafter | Qwen3.6-35B-A3B, prompt lookup |
 | --- | ---: | ---: |
-| Code copied with one change | 2.12× | 1.36× |
-| New code | 1.19× | 0.94× |
-| Prose | 0.98× | 0.96× |
-| Short arithmetic answer | 1.78× | 0.93× |
+| Code copied with one change | 2.04× | 1.47× |
+| New code | 1.18× | 0.98× |
+| Prose | 1.03× | 1.00× |
+| Short arithmetic answer | 1.73× | 1.00× |
 
 For speeds on an NVIDIA GPU, see [NVIDIA GPUs](@/docs/nvidia.md#tested-on). For how often each
 coding agent finishes its tasks, see the [client gate](@/docs/clients.md#client-gate).

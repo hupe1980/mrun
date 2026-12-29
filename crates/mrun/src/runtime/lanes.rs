@@ -351,7 +351,7 @@ impl<'a, T> Lanes<'a, T> {
                         continue;
                     };
                     let next = match token {
-                        Ok(token) => running.job.commit(&[token], false, began),
+                        Ok(token) => running.job.commit(&[token], None, began),
                         Err(e) => Err(Failure::from(e)),
                     };
                     self.settle(engine, store, lane, next);

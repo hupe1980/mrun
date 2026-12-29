@@ -12,15 +12,15 @@ use crate::cache::{PrefixStore, Prepared};
 use crate::chat::prompt::RenderedPrompt;
 use crate::chat::stop::{Fed, StopMatcher};
 use crate::chat::tokenizer::StreamDecoder;
-use crate::runtime::draft::{Drafter, Pace};
+use crate::runtime::draft::{Drafter, Pace, Source};
 use crate::runtime::pressure::PressureGauge;
 use mrun_engine::{CancelToken, Engine, EngineError, Sampling, TokenMask};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Tokens the engine's drafter drafts per round: verifying up to 4 rows reads each weight
+/// Most tokens the engine's drafter drafts per round: verifying up to 4 rows reads each weight
 /// once with row-exact products, so 3 drafts cost little more than a step (measured on Qwen3.5-9B
-/// against 5 and 7). A full prompt-lookup draft still takes the engine's maximum.
+/// against 5 and 7).
 const MODEL_DRAFT: usize = 3;
 /// Loop guard: the last `LOOP_WINDOW` output tokens repeating with a period up to
 /// `LOOP_MAX_PERIOD` (two full copies at least: a looping paragraph, not only a phrase) end
@@ -780,33 +780,37 @@ impl<'a> Job<'a> {
         // included.
         let room = (d.limit - self.turn.stats.generated_tokens).saturating_sub(1) as usize;
         let last = d.last;
-        let mut model_draft = false;
         // Never at the first step (the pace needs a plain one first), so indexing the prompt does
         // not delay the first token.
-        let drafting = solo && d.max_draft > 0 && d.mask.is_none() && d.pace.drafting();
-        let mut draft = if drafting {
+        let drafting = solo && d.max_draft > 0 && d.mask.is_none() && d.pace.ready();
+        let (mut source, mut draft) = (Source::Model, Vec::new());
+        if drafting {
             let drafter = d.drafter.get_or_insert_with(|| {
                 Drafter::new(&[&self.request.prompt.tokens[..], &self.turn.output].concat())
             });
-            // A full prompt-lookup match costs nothing to make; otherwise the engine's own
-            // drafter, when it has one. Either way the verify keeps only what plain
-            // decoding samples.
-            let n = d.max_draft.min(room);
-            let lookup = drafter.draft(n);
-            if lookup.len() >= n || engine.info().drafter.is_none() {
-                lookup
-            } else {
-                match engine.draft(last, n.min(MODEL_DRAFT) as u32) {
-                    Ok(model) if !model.is_empty() => {
-                        model_draft = true;
-                        model
-                    }
-                    _ => lookup,
-                }
+            // Prompt lookup or the engine's own drafter, whichever promises more. Either way the
+            // verify keeps only what plain decoding samples.
+            let max = d.max_draft.min(room);
+            let lookup = drafter.find().and_then(|found| {
+                let source = Source::Lookup(found.matched);
+                let (n, gain) = d.pace.choose(source, max)?;
+                Some((source, drafter.draft(found, n), gain))
+            });
+            let model = match engine.info().drafter {
+                Some(_) => d.pace.choose(Source::Model, max.min(MODEL_DRAFT)),
+                None => None,
+            };
+            if let Some((n, gain)) = model
+                && lookup.as_ref().is_none_or(|(.., other)| gain > *other)
+            {
+                draft = engine.draft(last, n as u32).unwrap_or_default();
             }
-        } else {
-            Vec::new()
-        };
+            if draft.is_empty()
+                && let Some((from, tokens, _)) = lookup
+            {
+                (source, draft) = (from, tokens);
+            }
+        }
         if let Some(hook) = &d.hook {
             draft.truncate(hook.unmasked(&draft));
         }
@@ -824,7 +828,7 @@ impl<'a> Job<'a> {
             self.turn.stats.accepted += committed.len() as u32 - 1;
             self.turn.stats.passes += 1;
             if !self.sink.send(Event::Verified {
-                model: model_draft,
+                model: source == Source::Model,
                 checked: verification.checked,
                 rows: verification.rows,
                 drafted: draft.len() as u32,
@@ -834,11 +838,17 @@ impl<'a> Job<'a> {
             }
             committed
         };
-        self.commit(&committed, !draft.is_empty(), round)
+        let drafted = (!draft.is_empty()).then_some((source, draft.len()));
+        self.commit(&committed, drafted, round)
     }
 
     /// Takes the tokens a step (one) or a verify (the kept drafts and a sample) committed.
-    pub fn commit(&mut self, committed: &[u32], verified: bool, round: Instant) -> Next {
+    pub fn commit(
+        &mut self,
+        committed: &[u32],
+        drafted: Option<(Source, usize)>,
+        round: Instant,
+    ) -> Next {
         let len = self.request.prompt.len();
         // `last` is fed now; it is an output token after the first step.
         if self.turn.decoding {
@@ -876,10 +886,9 @@ impl<'a> Job<'a> {
         let d = self.decoding.as_mut().expect("decoding");
         // The first step (the prompt's) is not a decode step; the rest time the pace.
         if self.turn.stats.generated_tokens > committed.len() as u32 {
-            if verified {
-                d.pace.round(committed.len(), round.elapsed());
-            } else {
-                d.pace.plain(round.elapsed());
+            match drafted {
+                Some((source, n)) => d.pace.round(source, n, kept, round.elapsed()),
+                None => d.pace.plain(round.elapsed()),
             }
         }
         d.last = committed[kept];
@@ -1621,11 +1630,11 @@ mod tests {
             "the receiver left after acceptance and before delivery"
         );
         // EOS as an accepted draft token: the prompt holds it after the copied text.
-        let mut prompt = ids("ab");
+        let mut prompt = ids("the quick brown fox");
         prompt.push(SCRIPT_EOS);
-        prompt.extend(ids("xyz. ab"));
-        let (drafted, _) = same_with_speculation(&ids("ab"), &prompt, 100, None, |_| {});
-        assert!(drafted > 0);
+        prompt.extend(ids("xyz. the quick"));
+        let (_, accepted) = same_with_speculation(&ids(" brown fox"), &prompt, 100, None, |_| {});
+        assert!(accepted > 0);
         // The loop guard, fed from the reply's own repetition.
         let script: Vec<u32> = ids("ab").into_iter().cycle().take(2_000).collect();
         let (drafted, accepted) = same_with_speculation(&script, &ids("x"), 1_500, None, |_| {});

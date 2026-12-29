@@ -1146,9 +1146,9 @@ impl NuvecEngine {
     }
 
     /// After `n` decoded positions were committed: as mlx-lm, returns decode's freed buffers
-    /// every [`DECODE_CLEAR_INTERVAL`] positions. On CUDA that is only a look at the cache.
+    /// every [`DECODE_CLEAR_INTERVAL`] positions.
     fn after_decode_step(&self, n: u32) {
-        if tensor::on_cuda() || self.ledger.len() % DECODE_CLEAR_INTERVAL < n {
+        if self.ledger.len() % DECODE_CLEAR_INTERVAL < n {
             tensor::memory::clear_cache();
         }
     }
@@ -1257,7 +1257,7 @@ fn analytic_scratch(
         chunk = chunk.max(model.chunk_scratch(len, at) + 2 * taps * u64::from(len));
         at = at.saturating_add(len);
     }
-    // The few rows of a decode step or a verify take another path on CUDA.
+    // The few rows of a decode step or a verify take another kernel.
     chunk = chunk.max(model.chunk_scratch(tensor::ROW_INDEPENDENT_ROWS as u32, depth));
     let attention = part_kinds(&info.layer_kinds, part)
         .filter(|k| *k == LayerKind::FullAttention)
@@ -1588,39 +1588,8 @@ impl Engine for NuvecEngine {
             self.seq.set_recurrent(states[kept + 1].clone());
             self.verified = states;
         }
-        // Pipeline the final sample as `sample` does. With a drafter the next round's
-        // verify takes it as its first row instead: a pass of its own would cost a whole step
-        // per round, and the drafter drafts from the positions before it.
-        if self.ledger.has_room() && self.pipe.is_none() && self.drafter.is_none() {
-            let before = hybrid.then(|| self.seq.recurrent());
-            let fed = Array::try_from_u32(&[next], &[1, 1])
-                .map_err(backend)
-                .and_then(|ids| self.feed(&ids))
-                .and_then(|logits| {
-                    tensor::async_eval(&[&logits])
-                        .map_err(backend)
-                        .map(|()| logits)
-                });
-            match fed {
-                Ok(logits) => {
-                    let id = self.ledger.id();
-                    self.ledger.push_pending(Pending {
-                        token: next,
-                        id,
-                        logits,
-                        before,
-                    });
-                    self.record(self.ledger.len() - 1, &[next]);
-                }
-                // The verified tokens stand; the next call feeds `next` and reports a failure
-                // that lasts.
-                Err(_) => {
-                    if let Some(before) = before {
-                        self.seq.set_recurrent(before);
-                    }
-                }
-            }
-        }
+        // Unlike `sample`, no step for the final sample starts here: when a draft follows, its
+        // verify takes that sample as its first row, and a pass of its own costs a whole step.
         self.ledger.open_window(start);
         self.after_decode_step(self.ledger.len() - start);
         let mut committed = draft[..kept].to_vec();

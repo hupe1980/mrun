@@ -297,13 +297,17 @@ impl Client {
         Ok(tools)
     }
 
-    /// Calls `tool`; failures, timeouts and sandbox denials come back as error outcomes.
+    /// Calls `tool`; failures and timeouts come back as error outcomes. What the sandbox refused
+    /// during the call comes with it, and with a failed call everything refused since the start.
     pub async fn call(&mut self, tool: &str, arguments: Value) -> Outcome {
         let args = if arguments.is_object() {
             arguments
         } else {
             json!({})
         };
+        if let Conn::Stdio { proc, .. } = &mut self.conn {
+            proc.denials(false);
+        }
         let result = self
             .request("tools/call", json!({"name": tool, "arguments": args}))
             .await;
@@ -323,7 +327,7 @@ impl Client {
             Err(e) => Outcome::error(e),
         };
         if let Conn::Stdio { proc, .. } = &mut self.conn {
-            outcome.denials = proc.denials();
+            outcome.denials = proc.denials(outcome.is_error);
         }
         outcome
     }

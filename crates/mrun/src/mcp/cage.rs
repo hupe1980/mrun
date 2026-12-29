@@ -59,11 +59,19 @@ impl Fix {
     }
 }
 
+/// Most denials one call shows: a program that searches for its files can be refused hundreds.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SHOWN: usize = 6;
+
+/// How often each denial (process, operation, target) had been reported.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type Seen = std::collections::HashMap<(u32, String, Option<String>), u32>;
+
 /// A started server process: caged, or uncaged when its block says `"sandbox": false`.
 #[derive(Debug)]
 pub enum Proc {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Caged(Box<procage::AsyncChild>, Box<procage::policy::Policy>),
+    Caged(Box<procage::AsyncChild>, Box<procage::policy::Policy>, Seen),
     Open(tokio::process::Child),
 }
 
@@ -72,28 +80,39 @@ impl Proc {
     pub fn pipes(&mut self) -> (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>) {
         match self {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            Proc::Caged(c, _) => (c.take_stdin(), c.take_stdout(), c.take_stderr()),
+            Proc::Caged(c, ..) => (c.take_stdin(), c.take_stdout(), c.take_stderr()),
             Proc::Open(c) => (c.stdin.take(), c.stdout.take(), c.stderr.take()),
         }
     }
 
-    /// The denials so far, each once, with a fix where one exists.
-    pub fn denials(&mut self) -> Vec<Denial> {
+    /// The denials since the last look, or every one so far (`all`): each fix and each text once,
+    /// those with a fix first, at most [`SHOWN`].
+    pub fn denials(&mut self, all: bool) -> Vec<Denial> {
         match self {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            Proc::Caged(child, policy) => {
+            Proc::Caged(child, policy, seen) => {
                 let mut out: Vec<Denial> = Vec::new();
                 for v in child.violations().iter() {
+                    let key = (v.pid, v.operation.clone(), v.target.clone());
+                    let new = seen.insert(key, v.repeats) != Some(v.repeats);
+                    if !(new || all) {
+                        continue;
+                    }
                     let fix = fix(policy, v);
                     let denial = Denial {
                         text: v.to_string(),
                         label: fix.as_ref().map(Fix::label),
                         fix,
                     };
-                    if !out.contains(&denial) {
+                    let known = |d: &Denial| {
+                        d.text == denial.text || (d.fix.is_some() && d.fix == denial.fix)
+                    };
+                    if !out.iter().any(known) {
                         out.push(denial);
                     }
                 }
+                out.sort_by_key(|d| d.fix.is_none());
+                out.truncate(SHOWN);
                 out
             }
             Proc::Open(_) => Vec::new(),
@@ -186,15 +205,12 @@ fn project(args: &[PathBuf], home: &Path) -> Option<PathBuf> {
     Some(found.unwrap_or(dir).to_path_buf())
 }
 
-/// Existing files that hold secrets or steer the user's agents and lie inside `opened`: all of
-/// mrun's home but the server's own folder and the models, the files of the clients mrun starts,
-/// and the Hugging Face tokens.
+/// Existing files that lie inside `opened` and belong to the user's agents: all of mrun's home but
+/// the server's own folder and the models, and the folders of the clients mrun starts, whose
+/// conversations are as private as their logins. procage itself denies the login files.
 fn hidden(sandbox: &Sandbox, opened: &[PathBuf], home: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = [
-        ".cache/huggingface/stored_tokens",
-        ".cache/huggingface/token",
         ".claude",
-        ".claude.json",
         ".codex",
         ".config/opencode",
         ".local/share/opencode",
@@ -307,6 +323,25 @@ fn create_private(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cage(policy: &procage::policy::Policy) -> Result<procage::Cage, String> {
+    let options = procage::CageOptions::default().with_file_violations();
+    // Landlock matches the program's own file and the trust-handoff paths as they are at
+    // spawn; accept that (macOS enforces both exactly).
+    #[cfg(target_os = "linux")]
+    let options = {
+        use procage::policy::{Construct, LowerOptions};
+        options.with_lower(
+            LowerOptions::default()
+                .allow(Construct::FsLiteral)
+                .allow(Construct::FsHide)
+                .accept_spawn_snapshot(),
+        )
+    };
+    procage::Cage::with_options(policy, &options)
+        .map_err(|e| format!("sandbox: {e} ({UNCAGED_HINT})"))
+}
+
 /// Starts `command` in the cage of `sandbox`, or uncaged without one.
 pub fn spawn(
     command: &mut tokio::process::Command,
@@ -322,7 +357,6 @@ pub fn spawn(
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        use procage::{Cage, CageOptions};
         create_private(&sandbox.private)?;
         let args: Vec<PathBuf> = command.as_std().get_args().map(PathBuf::from).collect();
         let policy = policy(sandbox, program, &args, env_names)?;
@@ -331,26 +365,12 @@ pub fn spawn(
                 command.env(name, dir);
             }
         }
-        let options = CageOptions::default().with_violations();
-        // Landlock matches the program's own file and the trust-handoff paths as they are at
-        // spawn; accept that (macOS enforces both exactly).
-        #[cfg(target_os = "linux")]
-        let options = {
-            use procage::policy::{Construct, LowerOptions};
-            options.with_lower(
-                LowerOptions::default()
-                    .allow(Construct::FsLiteral)
-                    .allow(Construct::FsHide)
-                    .accept_spawn_snapshot(),
-            )
-        };
-        let cage = Cage::with_options(&policy, &options)
-            .map_err(|e| format!("sandbox: {e} ({UNCAGED_HINT})"))?;
+        let cage = cage(&policy)?;
         command.current_dir(real(sandbox.root()));
         let child = cage
             .spawn_async(command)
             .map_err(|e| format!("sandbox: {e}"))?;
-        Ok(Proc::Caged(Box::new(child), Box::new(policy)))
+        Ok(Proc::Caged(Box::new(child), Box::new(policy), Seen::new()))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -447,7 +467,7 @@ mod tests {
         let (_, stdout, _) = proc.pipes();
         stdout.unwrap().read_to_string(&mut out).await.unwrap();
         match &mut proc {
-            Proc::Caged(child, _) => child.wait().await.unwrap(),
+            Proc::Caged(child, ..) => child.wait().await.unwrap(),
             Proc::Open(child) => child.wait().await.unwrap(),
         };
         (out, proc)
@@ -561,14 +581,13 @@ mod tests {
     }
 
     #[test]
-    fn credentials_in_an_opened_home_are_hidden() {
+    fn agents_files_in_an_opened_home_are_hidden() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let secrets = [
-            ".claude.json",
+            ".claude/history.jsonl",
             ".codex/auth.json",
             ".local/share/opencode/auth.json",
-            ".cache/huggingface/token",
             ".mrun/mcp.json",
         ];
         for file in secrets.iter().chain(&["code/main.rs"]) {
@@ -590,6 +609,38 @@ mod tests {
         assert!(!covered(&all, "code/main.rs"), "{all:?}");
         // Nothing to hide when none of it was opened.
         assert!(hidden(&sandbox, &[home.join("code")], home).is_empty());
+    }
+
+    #[test]
+    fn login_files_in_an_opened_home_are_denied() {
+        use procage::policy::explain::{Decision, Op};
+        if !available() {
+            eprintln!("skipped: this system cannot cage children");
+            return;
+        }
+        let home = std::env::home_dir().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let sandbox = Sandbox {
+            private: own.path().join("mcp/x"),
+            workspace: Some(home.clone()),
+            ..Sandbox::default()
+        };
+        std::fs::create_dir_all(&sandbox.private).unwrap();
+        let policy = policy(&sandbox, Path::new("/bin/sh"), &[], &[]).unwrap();
+        let cage = cage(&policy).unwrap();
+        let read = |file: &str| cage.explain(Op::Read, home.join(file)).unwrap().decision;
+        for file in [
+            ".cache/huggingface/token",
+            ".claude.json",
+            ".codex/auth.json",
+            ".config/gh/hosts.yml",
+            ".local/share/opencode/auth.json",
+            ".netrc",
+            ".ssh/id_ed25519",
+        ] {
+            assert_eq!(read(file), Decision::Denied, "{file}");
+        }
+        assert_eq!(read("mrun-test-file"), Decision::Allowed);
     }
 
     #[test]
@@ -649,7 +700,7 @@ mod tests {
             return;
         }
         assert!(out.contains("refused") || out.starts_with("000"), "{out}");
-        let denials = proc.denials();
+        let denials = proc.denials(false);
         assert!(
             denials.iter().any(|d| d.fix
                 == Some(Fix::Host {
@@ -657,6 +708,9 @@ mod tests {
                 })),
             "{denials:?}"
         );
+        // The next call does not show it again, unless it fails.
+        assert_eq!(proc.denials(false), []);
+        assert_eq!(proc.denials(true), denials);
     }
 
     #[test]

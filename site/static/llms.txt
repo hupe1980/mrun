@@ -2,7 +2,7 @@
 
 > mrun runs AI models on your own computer, for chat and for coding agents such as Claude Code, Codex and OpenCode. It runs on Macs with Apple Silicon and on Linux with an NVIDIA GPU. It is free and open source (MIT or Apache-2.0).
 
-- Install on a Mac: `brew install hupe1980/tap/mrun`. On Linux: `cargo install mrun`.
+- Install on a Mac or on Linux: `brew install hupe1980/tap/mrun`. Linux archives without Homebrew: https://hupe1980.github.io/mrun/docs/getting-started/#install
 - Start a coding agent with a local model: `mrun launch claude-code` (or `codex`, `opencode`).
 - APIs on http://127.0.0.1:8484: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages.
 

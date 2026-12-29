@@ -96,8 +96,8 @@ Each decode step reads every weight once to produce one token. mrun drafts token
 in one pass. Drafts come from two places:
 
 - **Prompt lookup.** Agent replies copy a lot (an `Edit`'s old text, a rewritten file, repeated
-  paths). When the reply's last tokens appear earlier, mrun drafts the 7 that followed there. A
-  full match goes first, since it costs nothing to make.
+  paths). When the reply's last tokens appear earlier, mrun drafts up to 7 of the tokens that
+  followed there.
 - **The DFlash drafter.** `qwen3.5` comes with a small second model (`z-lab/Qwen3.5-9B-DFlash`, quantized
   to 4 bits at load). It reads the hidden states of some of the model's layers and proposes the next 3
   tokens in one forward pass. It keeps the last 4,096 positions of context per lane (about 100 MB), and
@@ -107,11 +107,13 @@ in one pass. Drafts come from two places:
 Each position is sampled exactly as plain decoding samples it, with the same random draw, and a
 drafted token is kept only where it equals that sample, so the reply is the same token for token
 whoever drafted. The pass runs nuvec's row-exact kernels: each row has the bits of a one-token
-step; up to 4 rows read each weight once, which is why the drafter proposes 3. A request drafts
-only while its speculative rounds, averaged over 4, are faster than its plain steps, and only
-while it decodes alone. A draft ends where a grammar or a thinking budget may restrict the next token.
-`mrun ps`, Now and each chat reply show who drafted and the tokens per
-pass. Pools decode plainly.
+step; up to 4 rows read each weight once, which is why the drafter proposes at most 3.
+
+mrun measures how long steps and checks take and how often drafts are kept, separately for long and
+short matches and for the drafter. Before each step it takes the draft that promises the most tokens
+per second, or none. A request drafts only while it decodes alone. A draft ends where a grammar or a
+thinking budget may restrict the next token. `mrun ps`, Now and each chat reply show who drafted and
+the tokens per pass. Pools decode plainly.
 
 ## Design rules
 

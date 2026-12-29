@@ -10,7 +10,7 @@
 //! meanwhile makes it start over after; a member that forgot its part or stops making progress
 //! fails the load instead of holding it up.
 
-use super::engine::{PoolEngine, connect, serve_stage};
+use super::engine::{PoolEngine, RING_TIMEOUT, connect, serve_stage};
 use super::link;
 use super::plan::{self, Holds, LayerCost, MacSpec, ModelCost, Plan};
 use super::{Pool, PoolError};
@@ -409,6 +409,7 @@ pub async fn load(
             request.rank,
             &key,
             request.unencrypted,
+            RING_TIMEOUT,
             stopped,
         ) {
             Ok(pipe) => {
@@ -727,9 +728,7 @@ impl Pool {
             )?;
             // Every member loaded and connecting: the ring forms when the host connects.
             let tokens = runtime.block_on(ready(&watch, STALLED))?;
-            let start = Instant::now();
-            let give_up = || start.elapsed() > RING_FORMS;
-            let pipe = connect(&nodes, 0, &key, unencrypted, give_up)?;
+            let pipe = connect(&nodes, 0, &key, unencrypted, RING_FORMS, || false)?;
             *ring.lock().unwrap_or_else(PoisonError::into_inner) = Some(pipe.clone());
             Ok(PoolEngine::new(
                 host,

@@ -5,13 +5,22 @@ class Mrun < Formula
   version "@VERSION@"
   license any_of: ["MIT", "Apache-2.0"]
 
-  depends_on arch: :arm64
-  depends_on macos: :sequoia
-
-  # `on_macos` keeps `brew audit --strict` (FormulaAudit/MacOSOnLinux) quiet; mrun is macOS-only.
   on_macos do
+    depends_on arch: :arm64
+    depends_on macos: :sequoia
     url "https://github.com/hupe1980/mrun/releases/download/v@VERSION@/mrun-@VERSION@-macos-arm64.tar.gz"
     sha256 "@SHA256_macos@"
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/hupe1980/mrun/releases/download/v@VERSION@/mrun-linux-x86_64.tar.gz"
+      sha256 "@SHA256_linux_x86_64@"
+    end
+    on_arm do
+      url "https://github.com/hupe1980/mrun/releases/download/v@VERSION@/mrun-linux-aarch64.tar.gz"
+      sha256 "@SHA256_linux_aarch64@"
+    end
   end
 
   def install

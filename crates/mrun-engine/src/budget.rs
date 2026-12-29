@@ -38,7 +38,7 @@ pub enum MemorySource {
     Metal,
     /// An NVIDIA GPU with its own memory.
     Cuda,
-    /// An NVIDIA GPU that uses the system's memory (arm64: DGX Spark, Jetson).
+    /// An NVIDIA GPU that uses the system's memory (DGX Spark, Jetson).
     CudaShared,
     /// No GPU answered: the system's memory, the working set estimated.
     System,

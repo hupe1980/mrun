@@ -14,6 +14,8 @@ use mrun_engine::{CancelToken, Engine, LoadOptions, NuvecEngine, Part, Sampling}
 use std::process::Command;
 
 const STAGE: &str = "MRUN_TEST_POOL_EXACT_STAGE";
+/// How long the ring may take to form while both processes load.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 const TEST: &str = "a_split_real_model_replies_as_the_whole_model";
 
 fn model_name() -> String {
@@ -99,7 +101,7 @@ fn a_split_real_model_replies_as_the_whole_model() {
             head: false,
         }));
         stage.set_pipe(Some(
-            connect(&nodes(&ports), 1, &[5; 32], false, || false).unwrap(),
+            connect(&nodes(&ports), 1, &[5; 32], false, WAIT, || false).unwrap(),
         ));
         serve_stage(&mut stage).unwrap();
         return;
@@ -140,7 +142,7 @@ fn a_split_real_model_replies_as_the_whole_model() {
         end: half,
         head: true,
     }));
-    let pipe = connect(&nodes(&ports), 0, &[5; 32], false, || false).unwrap();
+    let pipe = connect(&nodes(&ports), 0, &[5; 32], false, WAIT, || false).unwrap();
     let mut pool = PoolEngine::new(host, pipe, u64::MAX, Default::default());
     let split = script(&mut pool);
     drop(pool);
